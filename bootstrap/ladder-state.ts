@@ -19,7 +19,7 @@ import {
 } from "./model-ladder.ts";
 import type { ResolvedModelRung } from "./model-utils.ts";
 import { ownershipPath, ownershipRecord, parseOwnershipRecord } from "./ownership.ts";
-import { attemptNumber, fallbackAttemptNumber, readFinalization, reviewBudgetSummary, reviewLoopFor, reviewVerdict, type ReviewLoop, type ReviewPlan } from "./review-loop.ts";
+import { attemptNumber, fallbackAttemptNumber, fallbackMaxReviewAttempt, readEscalation, readFinalization, reviewBudgetSummary, reviewLoopFor, reviewVerdict, type ReviewLoop, type ReviewPlan } from "./review-loop.ts";
 import { explicitReviewForBuilder, reviewedBuilderAttempt } from "./review-pairing.ts";
 import { parseStructuredFindings } from "./structured-review.ts";
 import {
@@ -548,12 +548,15 @@ export function collectLadderAttempts(params: {
 	reviewPlan?: ReviewPlan;
 	version?: number;
 	runLockHeld?: boolean;
+	/** Optional starting attempt number for a persona-fallback ladder root (defaults to 1). */
+	startAttempt?: number;
 }): LadderCollectedState {
-	const { sessionDir, runId, nodeId, personaName, rootInstanceId, ladder, hasReviewPlan, reviewPlan, version, runLockHeld = false } = params;
-	const rootKey = hasReviewPlan ? `${rootInstanceId}.1` : rootInstanceId;
+	const { sessionDir, runId, nodeId, personaName, rootInstanceId, ladder, hasReviewPlan, reviewPlan, version, runLockHeld = false, startAttempt: initialAttempt = 1 } = params;
+	const rootKey = hasReviewPlan ? `${rootInstanceId}.${initialAttempt}` : rootInstanceId;
 	const finalRecord = readLadderFinal(sessionDir, runId, rootInstanceId);
 	const resolvedLoop = reviewPlan ? reviewLoopFor(reviewPlan, rootInstanceId) : undefined;
-	const builderLoop = resolvedLoop?.target === rootInstanceId ? resolvedLoop : undefined;
+	const isFallbackRoot = Boolean(resolvedLoop?.fallback?.instance_id === rootInstanceId);
+	const builderLoop = resolvedLoop && (resolvedLoop.target === rootInstanceId || isFallbackRoot) ? resolvedLoop : undefined;
 	const attempts: LadderAttemptRecord[] = [];
 	const runCancelled = existsSync(runCancelPath(sessionDir));
 	let rootBlocked = false;
@@ -907,12 +910,22 @@ export function collectLadderAttempts(params: {
 		succRec?: SuccessionRecord,
 	): { done: boolean; waitingHuman: boolean; operatorCancelled: boolean } => {
 		let last = { done: false, waitingHuman: false, operatorCancelled: false };
+		const reviewerEsc = !builderLoop && resolvedLoop?.reviewer === rootInstanceId && resolvedLoop.fallback?.instance_id
+			? (() => { try { return readEscalation(sessionDir, runId, resolvedLoop); } catch { return undefined; } })()
+			: undefined;
 		const maxScan = endAttempt ?? (builderLoop ? startAttempt + totalLadderTries(ladder) + 2
-			: resolvedLoop ? resolvedLoop.max_revisions + (resolvedLoop.fallback ? 2 : 1) : startAttempt);
+			: resolvedLoop ? Math.max(
+				resolvedLoop.max_revisions + (resolvedLoop.fallback ? 2 : 1),
+				resolvedLoop.reviewer === rootInstanceId && resolvedLoop.fallback?.instance_id
+					? fallbackMaxReviewAttempt(resolvedLoop, reviewerEsc)
+					: 0,
+			) : startAttempt);
 		const rootConfig = readRootWorkerConfigSafe(sessionDir, rootInstanceId);
 		const defaultSource = builderLoop?.reviewer ?? (rootConfig && inboundEdgesOf(rootConfig)[0]);
 		const sourceForAttempt = (n: number): string | undefined =>
-			!builderLoop && resolvedLoop?.reviewer === rootInstanceId && resolvedLoop.fallback?.instance_id && n === fallbackAttemptNumber(resolvedLoop)
+			!builderLoop && resolvedLoop?.reviewer === rootInstanceId && resolvedLoop.fallback?.instance_id &&
+			n >= (reviewerEsc?.fallback_attempt ?? fallbackAttemptNumber(resolvedLoop)) &&
+			n <= fallbackMaxReviewAttempt(resolvedLoop, reviewerEsc)
 				? resolvedLoop.fallback.instance_id
 				: defaultSource;
 		for (let n = startAttempt; n <= maxScan; n++) {
@@ -932,7 +945,7 @@ export function collectLadderAttempts(params: {
 	};
 
 	const rootEnd = chain.length > 0 ? attemptNumber(chain[0]!.predecessor_attempt_id) : undefined;
-	let latestStatus = walkSegment(rootInstanceId, 1, rootEnd, ladder[0]?.model, ladder[0]?.thinking);
+	let latestStatus = walkSegment(rootInstanceId, initialAttempt, rootEnd, ladder[0]?.model, ladder[0]?.thinking);
 	let waitingHuman = latestStatus.waitingHuman;
 	let cancelled = latestStatus.operatorCancelled;
 	for (let i = 0; i < chain.length; i++) {
@@ -1023,7 +1036,9 @@ export function workerLadderNextStep(cfg: WorkerConfig, completedResult: { statu
 	const rootInstanceId = cfg.succession?.root_instance_id ?? cfg.instance_id;
 	const hasReviewPlan = Boolean(cfg.review_plan);
 	const loop = cfg.review_plan ? reviewLoopFor(cfg.review_plan, rootInstanceId) : undefined;
-	const isLoopBuilder = Boolean(loop && loop.target === rootInstanceId);
+	const isFallbackRoot = Boolean(loop?.fallback?.instance_id === rootInstanceId);
+	const isLoopBuilder = Boolean(loop && (loop.target === rootInstanceId || isFallbackRoot));
+	const fbEsc = isFallbackRoot && loop ? readEscalation(cfg.session_dir, cfg.task_id, loop) : undefined;
 	const collected = collectLadderAttempts({
 		sessionDir: cfg.session_dir,
 		runId: cfg.task_id,
@@ -1035,6 +1050,7 @@ export function workerLadderNextStep(cfg: WorkerConfig, completedResult: { statu
 		reviewPlan: cfg.review_plan,
 		version: cfg.version,
 		runLockHeld: true,
+		...(fbEsc ? { startAttempt: fbEsc.fallback_attempt } : {}),
 	});
 	// Ensure the just-completed attempt is represented even if its file wasn't flushed to the expected slot yet.
 	const attemptNum = hasReviewPlan && cfg.attempt_id ? attemptNumber(cfg.attempt_id) : (cfg.succession?.sequence ?? 0) + 1;
@@ -1062,18 +1078,29 @@ export function workerLadderNextStep(cfg: WorkerConfig, completedResult: { statu
 			reason: completedResult.summary,
 		});
 	}
-	const { remaining, cap_label } = workerRunAttemptBudgetInfo(cfg);
+	const { remaining, cap_label } = isFallbackRoot && cfg.review_plan
+		? (() => {
+			const budget = cfg.review_plan.max_total_attempts;
+			const source = cfg.review_plan.max_total_attempts_source ?? "built-in";
+			const summary = reviewBudgetSummary(cfg.session_dir, cfg.task_id, cfg.review_plan);
+			return {
+				remaining: Math.max(0, budget - summary.reserved_attempts),
+				cap_label: `max_total_attempts (${budget} from ${source})`,
+			};
+		})()
+		: workerRunAttemptBudgetInfo(cfg);
 	return decideLadderStep({
 		ladder: cfg.model_ladder,
 		attempts: collected.attempts,
 		remaining_run_budget: remaining,
 		cap_label,
+		has_persona_fallback: Boolean(loop?.target === rootInstanceId && loop.fallback?.instance_id),
 		in_review_loop: isLoopBuilder,
 	});
 }
 
 /**
- * Shared reviewer-side ladder evaluation after a review verdict rejects the builder.
+ * Shared reviewer-side ladder evaluation after a review verdict rejects the builder (or fallback).
  * Used by BOTH agent reviewers (`bootstrap/worker.ts`) and command reviewers (`bootstrap/node-runner.ts`).
  */
 export function evaluateBuilderRejectionStep(params: {
@@ -1084,31 +1111,38 @@ export function evaluateBuilderRejectionStep(params: {
 	reviewAttempt: number;
 	rejectionSummary: string;
 	version?: number;
+	/** Optional target root override when reviewing a persona-fallback ladder. */
+	targetRootOverride?: string;
 }): {
 	isLadderBuilder: boolean;
 	step?: LadderNextStep;
 	remainingTries?: number;
 	collected?: LadderCollectedState;
 	builderCfg?: WorkerConfig;
+	targetRoot?: string;
 } {
-	const { sessionDir, runId, reviewPlan, loop, reviewAttempt, rejectionSummary, version } = params;
-	const builderCfg = readRootWorkerConfigSafe(sessionDir, loop.target);
-	if (!builderCfg?.model_ladder?.length) return { isLadderBuilder: false };
+	const { sessionDir, runId, reviewPlan, loop, reviewAttempt, rejectionSummary, version, targetRootOverride } = params;
+	const targetRoot = targetRootOverride ?? loop.target;
+	const isFallbackTarget = loop.fallback?.instance_id === targetRoot;
+	const builderCfg = readRootWorkerConfigSafe(sessionDir, targetRoot);
+	if (!builderCfg?.model_ladder?.length) return { isLadderBuilder: false, targetRoot };
+	const fbEsc = isFallbackTarget ? readEscalation(sessionDir, runId, loop) : undefined;
 	const collected = collectLadderAttempts({
 		sessionDir,
 		runId,
 		nodeId: builderCfg.node_id,
 		personaName: builderCfg.persona_name,
-		rootInstanceId: loop.target,
+		rootInstanceId: targetRoot,
 		ladder: builderCfg.model_ladder,
 		hasReviewPlan: true,
 		reviewPlan,
 		version: version ?? builderCfg.version,
 		runLockHeld: true,
+		...(fbEsc ? { startAttempt: fbEsc.fallback_attempt } : {}),
 	});
 	// Ensure the just-saved rejection is represented as "rejected" on the paired builder attempt.
 	const paired = reviewedBuilderAttempt(sessionDir, runId, loop, reviewAttempt);
-	if (paired && paired.instance === loop.target) {
+	if (paired && paired.instance === targetRoot) {
 		const idx = collected.attempts.findIndex(a => a.attempt === paired.attempt);
 		if (idx >= 0) {
 			collected.attempts[idx] = {
@@ -1122,13 +1156,14 @@ export function evaluateBuilderRejectionStep(params: {
 	const step = decideLadderStep({
 		ladder: builderCfg.model_ladder,
 		attempts: collected.attempts,
+		has_persona_fallback: !isFallbackTarget && Boolean(loop.fallback?.instance_id),
 		in_review_loop: true,
 	});
 	const remainingTries = remainingLadderTries(builderCfg.model_ladder, collected.attempts);
-	return { isLadderBuilder: true, step, remainingTries, collected, builderCfg };
+	return { isLadderBuilder: true, step, remainingTries, collected, builderCfg, targetRoot };
 }
 
-/** Finalize a ladder builder's `<root>.ladder-final.json` on review approval or exhaustion (idempotent exclusive write). */
+/** Finalize a ladder builder's (or fallback's) `<root>.ladder-final.json` on review approval or exhaustion (idempotent exclusive write). */
 export function writeBuilderLadderFinalFromReview(params: {
 	sessionDir: string;
 	runId: string;
@@ -1137,22 +1172,27 @@ export function writeBuilderLadderFinalFromReview(params: {
 	finalOutcome: "success" | "failure" | "exhausted";
 	reason: string;
 	version?: number;
+	targetRootOverride?: string;
 }): boolean {
-	const { sessionDir, runId, reviewPlan, loop, finalOutcome, reason, version } = params;
-	const builderCfg = readRootWorkerConfigSafe(sessionDir, loop.target);
+	const { sessionDir, runId, reviewPlan, loop, finalOutcome, reason, version, targetRootOverride } = params;
+	const targetRoot = targetRootOverride ?? loop.target;
+	const isFallbackTarget = loop.fallback?.instance_id === targetRoot;
+	const builderCfg = readRootWorkerConfigSafe(sessionDir, targetRoot);
 	if (!builderCfg?.model_ladder?.length) return false;
-	if (existsSync(ladderFinalPath(sessionDir, loop.target))) return false;
+	if (existsSync(ladderFinalPath(sessionDir, targetRoot))) return false;
+	const fbEsc = isFallbackTarget ? readEscalation(sessionDir, runId, loop) : undefined;
 	const collected = collectLadderAttempts({
 		sessionDir,
 		runId,
 		nodeId: builderCfg.node_id,
 		personaName: builderCfg.persona_name,
-		rootInstanceId: loop.target,
+		rootInstanceId: targetRoot,
 		ladder: builderCfg.model_ladder,
 		hasReviewPlan: true,
 		reviewPlan,
 		version: version ?? builderCfg.version,
 		runLockHeld: true,
+		...(fbEsc ? { startAttempt: fbEsc.fallback_attempt } : {}),
 	});
 	const last = collected.attempts.at(-1);
 	if (!last) return false;
@@ -1160,7 +1200,7 @@ export function writeBuilderLadderFinalFromReview(params: {
 		version: 1,
 		run_id: runId,
 		node_id: builderCfg.node_id,
-		root_instance_id: loop.target,
+		root_instance_id: targetRoot,
 		final_outcome: finalOutcome,
 		last_attempt: last.attempt,
 		last_instance_id: last.instance_id,
@@ -1201,9 +1241,9 @@ export function writeBuilderLadderFinalFromReview(params: {
 				/* leave unreadable ownership untouched so it fails closed */
 			}
 		};
-		releaseOne(loop.target, `${loop.target}.1`);
+		releaseOne(targetRoot, `${targetRoot}.1`);
 		for (const att of collected.attempts) {
-			if (att.instance_id !== loop.target) releaseOne(att.instance_id, `${att.instance_id}.1`);
+			if (att.instance_id !== targetRoot) releaseOne(att.instance_id, `${att.instance_id}.1`);
 		}
 	}
 	return wrote;
@@ -1219,7 +1259,8 @@ export function loadLoopReviewHistory(
 	loop: ReviewLoop,
 	version?: number,
 ): string {
-	const maxRev = loop.max_revisions + 1;
+	const esc = loop.fallback?.instance_id ? (() => { try { return readEscalation(sessionDir, runId, loop); } catch { return undefined; } })() : undefined;
+	const maxRev = fallbackMaxReviewAttempt(loop, esc);
 	const sections: string[] = [];
 	for (let r = 1; r <= maxRev; r++) {
 		const review = resolveLadderAttemptRecord(sessionDir, runId, loop.reviewer, r, true);
@@ -1286,7 +1327,11 @@ export function isParkedBuilderUnavailable(
 }
 
 /** Whether a manifest entry's ladder still has work to advance (commit next succession or finalize). */
-export function ladderEntryNeedsAdvance(manifest: BootstrapManifest, entry: AgentLaunch): boolean {
+export function ladderEntryNeedsAdvance(
+	manifest: BootstrapManifest,
+	entry: AgentLaunch,
+	options?: { startAttempt?: number },
+): boolean {
 	if (!entry.model_ladder?.length) return false;
 	try {
 		if (readLadderFinal(manifest.session_dir, manifest.task_id, entry.instance_id)) return false;
@@ -1300,6 +1345,7 @@ export function ladderEntryNeedsAdvance(manifest: BootstrapManifest, entry: Agen
 			hasReviewPlan: Boolean(manifest.review_plan),
 			reviewPlan: manifest.review_plan,
 			version: manifest.version,
+			...(options?.startAttempt !== undefined ? { startAttempt: options.startAttempt } : {}),
 		});
 		if (collected.pending || collected.waiting_for_human || collected.attempts.length === 0) return false;
 		// Never auto-advance or cancel-release when any attempt stopped for attention (Finding 10).
@@ -1324,13 +1370,25 @@ export function ladderEntryNeedsAdvance(manifest: BootstrapManifest, entry: Agen
 		}
 		const last = collected.attempts[collected.attempts.length - 1]!;
 		const loop = manifest.review_plan ? reviewLoopFor(manifest.review_plan, entry.instance_id) : undefined;
-		const isLoopBuilder = Boolean(loop && loop.target === entry.instance_id);
-		const { remaining, cap_label } = runAttemptBudgetInfo(manifest);
+		const isFallbackRoot = Boolean(loop?.fallback?.instance_id === entry.instance_id);
+		const isLoopBuilder = Boolean(loop && (loop.target === entry.instance_id || isFallbackRoot));
+		const { remaining, cap_label } = isFallbackRoot && manifest.review_plan
+			? (() => {
+				const budget = manifest.review_plan.max_total_attempts;
+				const source = manifest.review_plan.max_total_attempts_source ?? "built-in";
+				const summary = reviewBudgetSummary(manifest.session_dir, manifest.task_id, manifest.review_plan);
+				return {
+					remaining: Math.max(0, budget - summary.reserved_attempts),
+					cap_label: `max_total_attempts (${budget} from ${source})`,
+				};
+			})()
+			: runAttemptBudgetInfo(manifest);
 		const step = decideLadderStep({
 			ladder: entry.model_ladder,
 			attempts: collected.attempts,
 			remaining_run_budget: last.outcome === "rejected" ? undefined : remaining,
 			cap_label,
+			has_persona_fallback: !isFallbackRoot && isLoopBuilder && Boolean(loop?.fallback?.instance_id),
 			in_review_loop: isLoopBuilder,
 		});
 		if (step.action === "continue_in_session") {
@@ -1346,7 +1404,27 @@ export function ladderEntryNeedsAdvance(manifest: BootstrapManifest, entry: Agen
 
 export function needsAnyLadderAdvance(manifest: BootstrapManifest): boolean {
 	if (manifest.session_dir_removed || manifest.status !== "applied") return false;
-	return manifest.pane_manifest.some(entry => ladderEntryNeedsAdvance(manifest, entry));
+	if (manifest.pane_manifest.some(entry => ladderEntryNeedsAdvance(manifest, entry))) return true;
+	if (manifest.review_plan) {
+		for (const loop of manifest.review_plan.loops) {
+			if (!loop.fallback?.instance_id || !loop.fallback.model_ladder?.length) continue;
+			try {
+				const esc = readEscalation(manifest.session_dir, manifest.task_id, loop);
+				if (!esc) continue;
+				const targetEntry = manifest.pane_manifest.find(e => e.instance_id === loop.target);
+				if (!targetEntry) continue;
+				const fbEntry: AgentLaunch = {
+					...targetEntry,
+					instance_id: loop.fallback.instance_id,
+					persona_name: loop.fallback.persona,
+					attempt_id: `${loop.fallback.instance_id}.${esc.fallback_attempt}`,
+					model_ladder: loop.fallback.model_ladder,
+				};
+				if (ladderEntryNeedsAdvance(manifest, fbEntry, { startAttempt: esc.fallback_attempt })) return true;
+			} catch { /* ignore unreadable escalation */ }
+		}
+	}
+	return false;
 }
 
 /** Compute the expected successor instance ID for the next ladder attempt. */

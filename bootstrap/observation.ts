@@ -55,7 +55,7 @@ import { resolveStubDelegateCapabilities } from "./delegate-stub.ts";
 import { instanceForNode } from "./planning.ts";
 import {
 	attemptAuthorized, attemptClaimedOrStarted, attemptKey, attemptNumber, blockedReviewForwardEdge,
-	fallbackAttemptNumber, finalizedReviewRejection, finalizePath, reviewFeedbackDestination, revisionSourceForAttempt,
+	fallbackAttemptNumber, fallbackMaxReviewAttempt, fallbackTriesOf, finalizedReviewRejection, finalizePath, reviewBudgetSummary, reviewFeedbackDestination, revisionSourceForAttempt,
 	readEscalation, readFinalization, readLoopTransition, revisionCapacity, revisionExhaustionReason,
 	revisionReserved, reviewLoopFor, reviewRoutes, reviewVerdict, type EscalationRecord, type ReviewLoop,
 } from "./review-loop.ts";
@@ -1749,12 +1749,18 @@ export function observeRunStatus(
 									workerErrors.push(`${label}: ${state.execution_reason}`);
 									pending.push(entry.node_id);
 								} else if (activeEsc.phase === "failed") {
-									deadFeedback = true;
-									state.execution = "failed";
-									state.execution_reason = activeEsc.error ?? "Fallback escalation failed to start";
-									state.error ??= state.execution_reason;
-									state.parked = false;
-									workerErrors.push(`${label}: ${state.execution_reason}`);
+									const fbLadderStillOpen = Boolean(
+										loop.fallback?.model_ladder?.length &&
+										!existsSync(ladderFinalPath(manifest.session_dir, activeEsc.fallback_instance_id)),
+									);
+									if (!fbLadderStillOpen) {
+										deadFeedback = true;
+										state.execution = "failed";
+										state.execution_reason = activeEsc.error ?? "Fallback escalation failed to start";
+										state.error ??= state.execution_reason;
+										state.parked = false;
+										workerErrors.push(`${loop.on_reject} (persona ${activeEsc.fallback_persona}): ${state.execution_reason}`);
+									}
 								} else {
 									const fbReadyPath = readyPath(manifest.session_dir, activeEsc.fallback_instance_id);
 									const fbAttKey = `${activeEsc.fallback_instance_id}.${activeEsc.fallback_attempt}`;
@@ -2174,8 +2180,29 @@ export function observeRunStatus(
 					if (!pending.includes(revState.node_id)) pending.push(revState.node_id);
 					workerErrors.push(`${nodeLabel(revEntry)}: ${escError}`);
 				}
+				const fbLadder = loop.fallback.model_ladder;
+				const fbCollected = esc && fbLadder?.length
+					? (() => {
+						try {
+							return collectLadderAttempts({
+								sessionDir: manifest.session_dir,
+								runId: manifest.task_id,
+								nodeId: targetEntry?.node_id ?? loop.on_reject,
+								personaName: esc.fallback_persona,
+								rootInstanceId: esc.fallback_instance_id,
+								ladder: fbLadder,
+								hasReviewPlan: true,
+								reviewPlan: manifest.review_plan,
+								version: manifest.version,
+								startAttempt: esc.fallback_attempt,
+							});
+						} catch { return undefined; }
+					})()
+					: undefined;
 				if (esc && targetEntry && targetState) {
-					const fbAttKey = attemptKey(manifest.review_plan, esc.fallback_instance_id, esc.fallback_attempt);
+					const fbLast = fbCollected?.attempts.at(-1);
+					const fbAttKey = fbLast ? fbLast.attempt_id : attemptKey(manifest.review_plan, esc.fallback_instance_id, esc.fallback_attempt);
+					const fbInstForFile = fbLast ? fbLast.instance_id : esc.fallback_instance_id;
 					const fbResFile = resultPath(manifest.session_dir, fbAttKey);
 					const fbDispFile = dispositionPath(manifest.session_dir, fbAttKey);
 					const fbErrFile = join(manifest.session_dir, `${fbAttKey}.error.json`);
@@ -2189,7 +2216,7 @@ export function observeRunStatus(
 						try {
 							const fbComp = parseCompletion(readJson<unknown>(fbResFile), {
 								...expectationFor(manifest, targetEntry),
-								instance_id: esc.fallback_instance_id,
+								instance_id: fbInstForFile,
 								persona_name: esc.fallback_persona,
 								attempt_id: fbAttKey,
 							});
@@ -2203,6 +2230,12 @@ export function observeRunStatus(
 							targetState.delivery = fbComp.delivery;
 							targetState.execution = executionFromResult(fbComp.result.status).state;
 							targetState.execution_reason = fbComp.result.summary;
+							if (revDecision) {
+								targetState.finalized = true;
+								targetState.parked = false;
+								unsettledReviews.delete(targetState.node_id);
+								settledPending.add(targetState.node_id);
+							}
 						} catch (error) {
 							const reason = `${nodeLabel(targetEntry)} attempt ${esc.fallback_attempt}: ${errorMessage(error)}`;
 							workerErrors.push(reason);
@@ -2229,23 +2262,32 @@ export function observeRunStatus(
 							if (!pending.includes(targetState.node_id)) pending.push(targetState.node_id);
 							if (!workerErrors.some(err => err.includes(reason))) workerErrors.push(`${nodeLabel(targetEntry)}: ${reason}`);
 						} else if (esc.phase === "failed" || hasFallbackError) {
-							const cause = readModelFailureCause(fallbackError?.model_failure_cause);
-							if (cause) targetState.model_failure_cause = cause;
-							const failed = esc.phase === "failed";
-							const reason = cause ? modelFailureLabel(cause) : failed ? esc.error ?? "Fallback escalation failed to start"
-								: String(fallbackError?.error ?? `Fallback ${esc.fallback_persona} recorded an error`);
-							targetState.error ??= reason;
-							targetState.execution = failed ? "failed" : "needs_attention";
-							targetState.execution_reason = reason;
-							targetState.parked = false;
-							unsettledReviews.delete(targetState.node_id);
-							if (!failed && !pending.includes(targetState.node_id)) pending.push(targetState.node_id);
-							if (!workerErrors.some(err => err.includes(reason))) workerErrors.push(`${nodeLabel(targetEntry)}: ${reason}`);
+							if (fbLadder?.length && !fbCollected?.final_record) {
+								// Fallback ladder is still active (e.g. startup failure on rung 1 awaiting skip to rung 2).
+								targetState.execution = "waiting";
+								targetState.state = "waiting";
+								targetState.parked = false;
+								unsettledReviews.add(targetState.node_id);
+								if (!pending.includes(targetState.node_id)) pending.push(targetState.node_id);
+							} else {
+								const cause = readModelFailureCause(fallbackError?.model_failure_cause);
+								if (cause) targetState.model_failure_cause = cause;
+								const failed = esc.phase === "failed";
+								const reason = cause ? modelFailureLabel(cause) : failed ? esc.error ?? "Fallback escalation failed to start"
+									: String(fallbackError?.error ?? `Fallback ${esc.fallback_persona} recorded an error`);
+								targetState.error ??= reason;
+								targetState.execution = failed ? "failed" : "needs_attention";
+								targetState.execution_reason = reason;
+								targetState.parked = false;
+								unsettledReviews.delete(targetState.node_id);
+								if (!failed && !pending.includes(targetState.node_id)) pending.push(targetState.node_id);
+								if (!workerErrors.some(err => err.includes(reason))) workerErrors.push(`${nodeLabel(targetEntry)}: ${reason}`);
+							}
 						} else if (existsSync(fbDispFile)) {
 							try {
 								const fbDisp = parseDisposition(readJson<unknown>(fbDispFile), {
 									...expectationFor(manifest, targetEntry),
-									instance_id: esc.fallback_instance_id,
+									instance_id: fbInstForFile,
 									persona_name: esc.fallback_persona,
 									attempt_id: fbAttKey,
 								});
@@ -2286,10 +2328,19 @@ export function observeRunStatus(
 					}
 				}
 				const finalized = Boolean(revDecision);
+				const fbTries = fallbackTriesOf(loop.fallback);
+				const fbMaxCap = 2 * fbTries;
 				if (esc) {
+					const fbSummary = fbLadder?.length && fbCollected
+						? summarizeLadder({ ladder: fbLadder, attempts: fbCollected.attempts, in_review_loop: true })
+						: undefined;
+					const fbSkipped = fbCollected ? skippedLadderRungs(fbCollected.attempts) : [];
 					const fbAttKey = attemptKey(manifest.review_plan, esc.fallback_instance_id, esc.fallback_attempt);
 					const revAttKey = resolveLadderAttemptRecord(manifest.session_dir, manifest.task_id, esc.reviewer, esc.fallback_attempt, true).key;
-					const fbStarted = existsSync(handoffClaimPath(manifest.session_dir, fbAttKey, loop.reviewer)) ||
+					const fbSourceScope = (esc.trigger_kind === "failure" || esc.trigger_kind === "unreachable")
+						? (esc.trigger_instance_id ?? loop.target)
+						: loop.reviewer;
+					const fbStarted = existsSync(handoffClaimPath(manifest.session_dir, fbAttKey, fbSourceScope)) ||
 						existsSync(join(manifest.session_dir, `${fbAttKey}.progress.json`)) ||
 						existsSync(resultPath(manifest.session_dir, fbAttKey));
 					let revFallbackClaimed = existsSync(handoffClaimPath(manifest.session_dir, revAttKey, esc.fallback_instance_id));
@@ -2301,6 +2352,31 @@ export function observeRunStatus(
 					const revStarted = revFallbackClaimed ||
 						existsSync(join(manifest.session_dir, `${revAttKey}.progress.json`)) ||
 						existsSync(resultPath(manifest.session_dir, revAttKey));
+					// Count started attempts and reviews across the whole fallback ladder, not just the first pair.
+					const fbBuilderStartedCount = fbCollected?.attempts.length
+						? fbCollected.attempts.length
+						: (fbStarted ? 1 : 0);
+					let fbReviewStartedCount = 0;
+					const maxFbRev = fallbackMaxReviewAttempt(loop, esc);
+					if (fbLadder?.length) {
+						for (let r = esc.fallback_attempt; r <= maxFbRev; r++) {
+							const rKey = resolveLadderAttemptRecord(manifest.session_dir, manifest.task_id, esc.reviewer, r, true).key;
+							let rClaimed = existsSync(handoffClaimPath(manifest.session_dir, rKey, esc.fallback_instance_id));
+							if (!rClaimed && loop.member_ladders?.includes(esc.reviewer)) {
+								try { rClaimed = Boolean(reviewMemberInputAttempt(manifest.session_dir, manifest.task_id, esc.reviewer, r, esc.fallback_instance_id)); } catch { /* ignore */ }
+							}
+							if (rClaimed || existsSync(resultPath(manifest.session_dir, rKey))) fbReviewStartedCount += 1;
+						}
+					} else {
+						fbReviewStartedCount = revStarted ? 1 : 0;
+					}
+					let fbFailureSuccessions = 0;
+					if (fbLadder?.length) {
+						try {
+							fbFailureSuccessions = readNodeSuccessions(manifest.session_dir, manifest.task_id, esc.fallback_instance_id)
+								.filter(rec => rec.review_revision === undefined).length;
+						} catch { /* ignore unreadable chain */ }
+					}
 					const interruptedReason = !revDecision
 						? uncertainEscalationReason(
 							manifest.session_dir,
@@ -2309,6 +2385,35 @@ export function observeRunStatus(
 							lockHeld(join(deps.store.indexRoot, manifest.task_id)),
 						)
 						: undefined;
+					const triggerDesc = esc.trigger_kind === "unreachable"
+						? `builder ladder ended unreachable (${esc.trigger_builder_attempt_id ?? esc.target})`
+						: esc.trigger_kind === "failure"
+							? `builder ladder exhausted by failure (${esc.trigger_builder_attempt_id ?? esc.target})`
+							: esc.version === 2
+								? `builder ladder exhausted by rejection (${esc.reviewer}.${esc.trigger_attempt})`
+								: `structured review rejection at loop_limit (${esc.reviewer}.${esc.trigger_attempt})`;
+					const budget = manifest.review_plan ? reviewBudgetSummary(manifest.session_dir, manifest.task_id, manifest.review_plan) : undefined;
+					const committedAttempts = (budget?.committed_fallback_attempts ?? 2) + fbFailureSuccessions;
+					const reservedAttempts = finalized ? 0 : (budget?.protected_fallback_attempts ?? Math.max(0, fbMaxCap - committedAttempts));
+					const releasedAttempts = finalized ? Math.max(0, fbMaxCap - committedAttempts) : undefined;
+					const fbSuccessorWon = Boolean(
+						fbCollected?.attempts.some(a => a.outcome === "successful") &&
+						(finalized || fbCollected?.final_record?.final_outcome === "success"),
+					);
+					const fbNextPhase = !interruptedReason && !fbSuccessorWon && esc.phase === "failed" &&
+						fbLadder?.length && !fbCollected?.final_record && fbCollected?.latest_succession
+						? fbCollected.latest_succession.phase
+						: undefined;
+					const effectivePhase = interruptedReason
+						? "uncertain"
+						: fbSuccessorWon
+							? "completed"
+							: fbNextPhase ?? esc.phase;
+					const escErrorText = interruptedReason
+						? interruptedReason
+						: (effectivePhase === "completed" || (fbNextPhase && fbNextPhase !== "failed" && fbNextPhase !== "uncertain"))
+							? undefined
+							: esc.error;
 					runEscalation ??= {
 						reviewer_node_id: revEntry?.node_id ?? loop.reviewer,
 						reviewer_instance_id: loop.reviewer,
@@ -2317,15 +2422,37 @@ export function observeRunStatus(
 						fallback_instance_id: esc.fallback_instance_id,
 						fallback_persona: esc.fallback_persona,
 						...(esc.fallback_model !== undefined ? { fallback_model: esc.fallback_model } : {}),
-						phase: interruptedReason ? "uncertain" : esc.phase,
-						trigger: `structured review rejection at loop_limit (${esc.reviewer}.${esc.trigger_attempt})`,
+						...(fbLadder?.length ? { fallback_model_ladder: fbLadder } : {}),
+						...(fbSummary ? {
+							fallback_ladder_rung: fbSummary.current_rung_index + 1,
+							fallback_ladder_total_rungs: fbSummary.total_rungs,
+							fallback_ladder_try: fbSummary.current_try_in_rung,
+							fallback_ladder_rung_tries: fbSummary.rung_tries_allowed,
+							fallback_current_model: fbSummary.current_model,
+						} : {}),
+						...(fbSkipped.length ? { fallback_skipped_rungs: fbSkipped } : {}),
+						...(fbCollected?.attempts.length ? {
+							fallback_attempts: fbCollected.attempts.map(a => ({
+								attempt: a.attempt,
+								model: a.model,
+								...(a.thinking ? { thinking: a.thinking } : {}),
+								rung_index: a.rung_index,
+								try_in_rung: a.try_in_rung,
+								outcome: a.outcome,
+								...(a.reason ? { reason: a.reason } : {}),
+							})),
+						} : {}),
+						phase: effectivePhase,
+						trigger: triggerDesc,
+						...(esc.trigger_kind ? { trigger_kind: esc.trigger_kind } : {}),
 						trigger_attempt: esc.trigger_attempt,
 						fallback_attempt: esc.fallback_attempt,
-						admitted: fbStarted || esc.phase === "admitted" || esc.phase === "completed",
-						started_attempts: (fbStarted ? 1 : 0) + (revStarted ? 1 : 0),
-						reserved_attempts: 0,
-						committed_attempts: 2,
-						...(interruptedReason ? { error: interruptedReason } : esc.error !== undefined ? { error: esc.error } : {}),
+						admitted: fbStarted || esc.phase === "admitted" || effectivePhase === "completed",
+						started_attempts: fbBuilderStartedCount + fbReviewStartedCount,
+						reserved_attempts: reservedAttempts,
+						...(releasedAttempts ? { released_attempts: releasedAttempts } : {}),
+						committed_attempts: committedAttempts,
+						...(escErrorText !== undefined ? { error: escErrorText } : {}),
 					};
 				} else {
 					runEscalation ??= {
@@ -2336,11 +2463,12 @@ export function observeRunStatus(
 						fallback_instance_id: loop.fallback.instance_id,
 						fallback_persona: loop.fallback.persona,
 						...(loop.fallback.model !== undefined ? { fallback_model: loop.fallback.model } : {}),
+						...(loop.fallback.model_ladder?.length ? { fallback_model_ladder: loop.fallback.model_ladder } : {}),
 						phase: escError ? "uncertain" : (finalized ? "not_needed" : "reserved"),
 						admitted: false,
 						started_attempts: 0,
-						reserved_attempts: escError || finalized ? 0 : 2,
-						...(!escError && finalized ? { released_attempts: 2 } : {}),
+						reserved_attempts: escError || finalized ? 0 : fbMaxCap,
+						...(!escError && finalized ? { released_attempts: fbMaxCap } : {}),
 						committed_attempts: 0,
 						...(escError !== undefined ? { error: escError } : {}),
 					};
@@ -2392,6 +2520,10 @@ export function observeRunStatus(
 			const rootEntry = entryByInstance.get(rootId);
 			const rootState = stateByInstance.get(rootId);
 			if (!rootEntry || !rootState) continue;
+			const succLoopEsc = manifest.review_plan ? reviewLoopFor(manifest.review_plan, rootId) : undefined;
+			if (succLoopEsc?.target === rootId && succLoopEsc.fallback?.instance_id) {
+				try { if (readEscalation(manifest.session_dir, manifest.task_id, succLoopEsc)) continue; } catch { /* fall through to fail closed */ }
+			}
 			let chain: SuccessionRecord[];
 			try {
 				chain = readNodeSuccessions(manifest.session_dir, manifest.task_id, rootId);
@@ -2521,6 +2653,10 @@ export function observeRunStatus(
 			if (!rootEntry.model_ladder?.length) continue;
 			const rootState = stateByInstance.get(rootEntry.instance_id);
 			if (!rootState) continue;
+			const escLoop = manifest.review_plan ? reviewLoopFor(manifest.review_plan, rootEntry.instance_id) : undefined;
+			if (escLoop?.target === rootEntry.instance_id && escLoop.fallback?.instance_id) {
+				try { if (readEscalation(manifest.session_dir, manifest.task_id, escLoop)) continue; } catch { /* fall through to fail closed */ }
+			}
 			try {
 				const collected = collectLadderAttempts({
 					sessionDir: manifest.session_dir,

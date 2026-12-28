@@ -41,7 +41,7 @@ import { DEPENDENCY_POLICIES, JOIN_POLICIES, type DependencyPolicy, type JoinPol
 import { COLLABORATION_MODES, computeOwnershipSchedule, FAILURE_POLICIES, normalizeOwnershipPaths, WORKSPACE_STRATEGY, type CollaborationMode, type FailurePolicy, type OwnershipConflict, type ResolvedCollaborationMode, type WorkspaceStrategy } from "./ownership.ts";
 import { readOnlyWriteToolWarnings, sharedCheckoutPlanningWarnings } from "./planning-warnings.ts";
 import type { ReviewPlan } from "./review-loop.ts";
-import { fallbackInstanceForTarget } from "./review-plan.ts";
+import { fallbackInstanceForTarget, fallbackTriesOf } from "./review-plan.ts";
 import {
 	assertNoSymlinkPath, assertSimpleIdentifier, checkAbort, DEFAULT_CLEANUP_SETTLE_MS, errorMessage,
 	formatCommandDisplay, isLexicallyContainedPath, isRecord, MAX_CLEANUP_SETTLE_MS, NODE_ID_PATTERN,
@@ -1276,6 +1276,7 @@ export function preparePlan(
 				persona_content_sha256: contentSha256,
 				model: resolved.resolvedModel.model,
 				...(resolved.resolvedModel.thinking !== undefined ? { thinking: resolved.resolvedModel.thinking } : {}),
+				...(resolved.modelLadder ? { model_ladder: resolved.modelLadder } : {}),
 				tools,
 				extensions: uniqueExtensions,
 				...(resolvedSkills !== undefined ? { allowed_skills: resolvedSkills } : {}),
@@ -1293,13 +1294,6 @@ export function preparePlan(
 				systemPromptSha256,
 				personaContentSha256: contentSha256,
 			});
-		}
-		// Fallback-persona ladders are not supported yet.
-		for (const reviewerNodeId of decisionPlan.decisions.keys()) {
-			const fallback = fallbackSpecs.get(reviewerNodeId);
-			if (fallback?.modelLadder) {
-				throw new Error(`Node ${reviewerNodeId} fallback (persona ${fallback.def.name}): model ladders (\`models:\`) are not yet supported on fallback personas; fallback-persona ladder support is not yet implemented.`);
-			}
 		}
 	}
 	const coms = hasAgentNode || artifactValidation === "publication" ? resolveComsExtension(deps.extensionDir, cwd, request.coms_extension) : "";
@@ -1334,7 +1328,8 @@ export function preparePlan(
 	const isolation = mapped.some(({ node, isolation }) => node.kind !== "command" && hasNonDefaultIsolation(isolation))
 		? mapped.map(({ node, isolation }) => node.kind === "command" ? null : { inheritExtensions: isolation.inheritExtensions, inheritMcp: isolation.inheritMcp, inheritSkills: isolation.inheritSkills, contextFiles: isolation.contextFiles })
 		: undefined;
-	const hasModelLadder = mapped.some(entry => entry.modelLadder !== undefined);
+	const hasFallbackLadder = [...fallbackSpecs.values()].some(spec => spec.modelLadder !== undefined);
+	const hasModelLadder = mapped.some(entry => entry.modelLadder !== undefined) || hasFallbackLadder;
 	if (!hasModelLadder && !decisionPlan && request.max_total_attempts !== undefined) {
 		throw new Error("max_total_attempts requires a decision node");
 	}
@@ -1354,9 +1349,10 @@ export function preparePlan(
 		if (decisionPlan) {
 			const fallbackDecision = [...decisionPlan.decisions.values()].find(d => d.fallback !== undefined);
 			if (fallbackDecision) {
-				const minRequired = nodes.length + fallbackDecision.max_revisions * fallbackDecision.loop_body.length + 2;
+				const fbTries = fallbackTriesOf(fallbackDecision.fallback);
+				const minRequired = nodes.length + fallbackDecision.max_revisions * fallbackDecision.loop_body.length + 2 * fbTries;
 				if (resolvedBudget.value < minRequired) {
-					throw new Error(`max_total_attempts (${resolvedBudget.value} from ${resolvedBudget.source}) cannot cover initial attempts, loop revisions, and the fallback pass (${minRequired} required)`);
+					throw new Error(`max_total_attempts (${resolvedBudget.value} from ${resolvedBudget.source}) cannot cover initial attempts, loop revisions, and the fallback attempts (${minRequired} required)`);
 				}
 			}
 			decisionPlan.max_total_attempts = resolvedBudget.value;
@@ -1581,7 +1577,8 @@ export function buildPlanPreview(
 	const effectiveConstraints = mergeBriefConstraints(constraints, learnedConstraints);
 	const evidenceSummary = summarizeLaunchTimeEvidence(launchEvidence);
 	const factoryKnowledge = launchEvidence.factory_knowledge;
-	const hasModelLadder = mapped.some(entry => entry.modelLadder !== undefined);
+	const hasModelLadder = mapped.some(entry => entry.modelLadder !== undefined)
+		|| [...(prepared.fallbackSpecs?.values() ?? [])].some(spec => spec.modelLadder !== undefined);
 	const loopBuilderIds = new Set(decisionPlan ? [...decisionPlan.decisions.values()].map(d => d.on_reject) : []);
 	const extraLadderTries = hasModelLadder
 		? mapped.reduce((sum, entry) => sum + (entry.modelLadder && !loopBuilderIds.has(entry.node.node_id) ? totalLadderTries(entry.modelLadder) - 1 : 0), 0)
@@ -1741,6 +1738,7 @@ function stagedPrereqDigest(prepared: PreparedPlan): string {
 				persona_content_sha256: spec.personaContentSha256,
 				model: spec.resolvedModel.model,
 				thinking: spec.resolvedModel.thinking ?? null,
+				...(spec.modelLadder ? { model_ladder: spec.modelLadder } : {}),
 				tools: spec.def.tools,
 				extensions: spec.extensions,
 				allowed_skills: spec.def.allowedSkills ?? null,

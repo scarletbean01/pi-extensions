@@ -294,11 +294,17 @@ export function formatAgentStates(agents: AgentState[], topology?: BootstrapMani
 	return [...lines, ...sharedWriteScopeNotes].join("\n");
 }
 
+function formatFallbackRungs(rungs: NonNullable<ReportEscalationSummary["fallback_model_ladder"]>): string {
+	return rungs.map((rung, idx) => `${idx + 1}. ${rung.model}${rung.thinking ? `:${rung.thinking}` : ""} x${rung.tries}`).join(", ");
+}
+
 /** Render escalation state separately from Verdict and Run outcome, distinguishing reserved/committed capacity from started attempts. */
 export function formatEscalationStatus(escalation?: ReportEscalationSummary): string | undefined {
 	if (!escalation) return undefined;
 	const capacity = `${escalation.started_attempts} started (capacity: ${escalation.committed_attempts} committed, ${escalation.reserved_attempts} reserved${escalation.released_attempts ? `, ${escalation.released_attempts} released` : ""})`;
-	const modelText = escalation.fallback_model ? `, model ${escalation.fallback_model}` : "";
+	const modelText = escalation.fallback_model_ladder?.length
+		? `, ladder [${formatFallbackRungs(escalation.fallback_model_ladder)}]${escalation.fallback_current_model && escalation.fallback_ladder_total_rungs ? `; active ${escalation.fallback_current_model} ${escalation.fallback_ladder_try ?? 1}/${escalation.fallback_ladder_rung_tries ?? 1} · rung ${escalation.fallback_ladder_rung ?? 1}/${escalation.fallback_ladder_total_rungs}` : ""}${escalation.fallback_skipped_rungs?.length ? `; skipped as unavailable: ${formatSkippedLadderRungs(escalation.fallback_skipped_rungs as SkippedLadderRung[])}` : ""}`
+		: escalation.fallback_model ? `, model ${escalation.fallback_model}` : "";
 	const admittedText = escalation.admitted === undefined ? "" : `; admitted=${escalation.admitted ? "yes" : "no"}`;
 	const triggerText = escalation.trigger ? `; trigger=${escalation.trigger}` : "";
 	const errorText = escalation.error ? `; error=${clip(escalation.error, 160)}` : "";
@@ -585,9 +591,14 @@ export function formatPlan(plan: PlanPreview, width = 100): string {
 	const loopLimits = new Map(plan.agents.flatMap(({ decision }) => decision
 		? decision.loop_body.map(id => [id, decision.max_revisions + 1] as const)
 		: []));
+	const fallbackDecision = plan.agents.find(agent => agent.decision?.fallback)?.decision?.fallback;
+	const fallbackSummary = fallbackDecision
+		? `fallback ${fallbackDecision.persona}${fallbackDecision.model_ladder?.length ? ` (${fallbackDecision.model_ladder.map(r => `${r.model}${r.thinking ? `:${r.thinking}` : ""} x${r.tries}`).join(", ")})` : fallbackDecision.model ? ` (${fallbackDecision.model}${fallbackDecision.thinking ? `:${fallbackDecision.thinking}` : ""})` : ""}`
+		: undefined;
 	const graph = renderGraph({
 		mode: "plan",
 		topology: plan.topology,
+		...(fallbackSummary ? { fallbackSummary } : {}),
 		nodes: plan.agents.map(agent => {
 			const inbound = (agent as { inbound_edges?: string[] }).inbound_edges;
 			const maxAttempts = loopLimits.get(agent.node_id);
@@ -677,7 +688,7 @@ export function formatPlan(plan: PlanPreview, width = 100): string {
 			`${agent.write_paths?.length ? `\n  write_paths: ${clip(agent.write_paths.join(", "), 160)}` : ""}` +
 			`${agent.ownership_wait_for.length ? `\n  ownership_wait_for: ${agent.ownership_wait_for.join(", ")}` : ""}` +
 			`${agent.output_contract ? `\n  output_contract: ${clip(JSON.stringify(agent.output_contract), 160)}` : ""}` +
-			`${agent.decision ? `\n  decision: ${agent.decision.field} approves on ${JSON.stringify(agent.decision.approve)}, rejects on ${JSON.stringify(agent.decision.reject)}${agent.decision.reject_exit_codes ? ` (reject_exit_codes: ${agent.decision.reject_exit_codes.join(", ")})` : ""}${agent.decision.structured_review ? "; structured_review: true" : ""}\n  on_reject: ${agent.decision.on_reject}; loop body: ${agent.decision.loop_body.join(", ")}\n  max_revisions: ${agent.decision.max_revisions} (${agent.decision.max_revisions_source}); on_exhausted: ${agent.decision.on_exhausted}${agent.decision.fallback ? `\n  fallback: persona ${agent.decision.fallback.persona}${agent.decision.fallback.model ? ` (model ${agent.decision.fallback.model}${agent.decision.fallback.thinking ? `; thinking ${agent.decision.fallback.thinking}` : ""})` : ""}` : ""}` : ""}` +
+			`${agent.decision ? `\n  decision: ${agent.decision.field} approves on ${JSON.stringify(agent.decision.approve)}, rejects on ${JSON.stringify(agent.decision.reject)}${agent.decision.reject_exit_codes ? ` (reject_exit_codes: ${agent.decision.reject_exit_codes.join(", ")})` : ""}${agent.decision.structured_review ? "; structured_review: true" : ""}\n  on_reject: ${agent.decision.on_reject}; loop body: ${agent.decision.loop_body.join(", ")}\n  max_revisions: ${agent.decision.max_revisions} (${agent.decision.max_revisions_source}); on_exhausted: ${agent.decision.on_exhausted}${agent.decision.fallback ? `\n  fallback: persona ${agent.decision.fallback.persona}${agent.decision.fallback.model_ladder?.length ? ` (model_ladder: ${agent.decision.fallback.model_ladder.map((r, idx) => `${idx + 1}. ${r.model} (thinking ${r.thinking ?? "(default)"}) x${r.tries}`).join(", ")})` : agent.decision.fallback.model ? ` (model ${agent.decision.fallback.model}${agent.decision.fallback.thinking ? `; thinking ${agent.decision.fallback.thinking}` : ""})` : ""}` : ""}` : ""}` +
 			`${agent.required_checks?.length ? `\n  required_checks: ${agent.required_checks.join(", ")}` : ""}` +
 			`${agent.dependency_policy ? `\n  dependency: ${agent.dependency_policy}` : ""}` +
 			`${agent.join_policy ? `\n  join_policy: ${agent.join_policy}` : ""}` +

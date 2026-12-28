@@ -629,7 +629,7 @@ export function riskLaneCooperationGroup(config: {
 	review_plan?: { loops: Array<{ target: string; reviewer: string; members: string[]; fallback?: { instance_id?: string } }> };
 }): string | undefined {
 	const root = config.succession?.root_instance_id ?? config.instance_id;
-	const loop = config.review_plan?.loops.find(candidate => candidate.members.includes(root) || candidate.fallback?.instance_id === config.instance_id);
+	const loop = config.review_plan?.loops.find(candidate => candidate.members.includes(root) || candidate.fallback?.instance_id === root);
 	return loop ? `risk-lane:${config.task_id}:${loop.target}:${loop.reviewer}` : undefined;
 }
 
@@ -644,10 +644,10 @@ export function nodeCooperationGroup(config: {
 	succession?: { root_instance_id: string };
 	retain_hold_on_failure?: boolean;
 	lanes?: unknown;
-	review_plan?: { loops: Array<{ target: string; reviewer: string; members: string[]; builder_ladder_tries?: number; member_ladders?: string[]; fallback?: { instance_id?: string } }> };
+	review_plan?: { loops: Array<{ target: string; reviewer: string; members: string[]; builder_ladder_tries?: number; member_ladders?: string[]; fallback?: { instance_id?: string; model_ladder?: unknown[] } }> };
 }): string | undefined {
 	const risk = riskLaneCooperationGroup(config);
-	if (risk && (config.lanes || config.review_plan?.loops.some(l => (l.builder_ladder_tries !== undefined || l.member_ladders?.length) && `risk-lane:${config.task_id}:${l.target}:${l.reviewer}` === risk))) {
+	if (risk && (config.lanes || config.review_plan?.loops.some(l => (l.builder_ladder_tries !== undefined || l.member_ladders?.length || l.fallback?.model_ladder?.length) && `risk-lane:${config.task_id}:${l.target}:${l.reviewer}` === risk))) {
 		return risk;
 	}
 	return successionCooperationGroup(config);
@@ -659,11 +659,11 @@ export function nodeCooperationGroupForRoot(
 	rootInstanceId: string,
 	manifest: {
 		lanes?: unknown;
-		review_plan?: { loops: Array<{ target: string; reviewer: string; members: string[]; builder_ladder_tries?: number; member_ladders?: string[]; fallback?: { instance_id?: string } }> };
+		review_plan?: { loops: Array<{ target: string; reviewer: string; members: string[]; builder_ladder_tries?: number; member_ladders?: string[]; fallback?: { instance_id?: string; model_ladder?: unknown[] } }> };
 	},
 ): string {
 	const risk = riskLaneCooperationGroup({ task_id: runId, instance_id: rootInstanceId, review_plan: manifest.review_plan });
-	if (risk && (manifest.lanes || manifest.review_plan?.loops.some(l => (l.builder_ladder_tries !== undefined || l.member_ladders?.length) && `risk-lane:${runId}:${l.target}:${l.reviewer}` === risk))) {
+	if (risk && (manifest.lanes || manifest.review_plan?.loops.some(l => (l.builder_ladder_tries !== undefined || l.member_ladders?.length || l.fallback?.model_ladder?.length) && `risk-lane:${runId}:${l.target}:${l.reviewer}` === risk))) {
 		return risk;
 	}
 	return successionCooperationGroupForRoot(runId, rootInstanceId);

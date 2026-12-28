@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { runCancelPath } from "./cancellation.ts";
 import { nodeCooperationGroupForRoot, releaseCheckoutObservationGroup } from "./checkout-observation.ts";
 import {
-	handoffNotification, handoffOfferPath, handoffRecoveryPath, markHandoffQueued, offerHandoff,
+	handoffId, handoffNotification, handoffOfferPath, handoffRecoveryPath, inputDigest, markHandoffQueued, offerHandoff,
 	parseHandoffRecovery, sendViaUnixComs, type HandoffOffer, type HandoffRecovery, type HandoffRetry,
 } from "./handoff.ts";
 import type { Host } from "./host.ts";
@@ -23,9 +23,10 @@ import {
 	runAttemptBudgetInfo, writeLadderCommitError, writeLadderFinal, type LadderFinalRecord,
 } from "./ladder-state.ts";
 import { decideLadderStep, remainingLadderTries, slotForNextAttempt, type LadderNextStep } from "./model-ladder.ts";
+import { resolveLadderAttemptRecord } from "./ladder-speaker.ts";
 import { admission, evaluateJoinAdmission, evaluateSinglePredecessorStatus, executionOf, processState, sourceNode, sourceRecord } from "./node-admission.ts";
 import { ownershipPath, ownershipRecord, parseOwnershipRecord, publishFailFast } from "./ownership.ts";
-import { attemptKey, attemptNumber, finalizeReview, readFinalization, reviewLoopFor, reviewVerdict, revisionCapacity, revisionReserved, settleReviewFailure } from "./review-loop.ts";
+import { attemptKey, attemptNumber, commitEscalationLocked, finalizeReview, readEscalation, readFinalization, reviewBudgetSummary, reviewLoopFor, reviewVerdict, revisionCapacity, revisionReserved, settleReviewFailure, updateEscalation, type EscalationTriggerKind } from "./review-loop.ts";
 import { reviewMemberInputAttempt } from "./review-pairing.ts";
 import {
 	atomicJson, dispositionPath, dispositionRecord, errorMessage, failurePolicyOf,
@@ -185,8 +186,10 @@ export function finalizeLadderNode(params: {
 	releaseSuccessors?: readonly { instance_id: string; attempt_id: string }[];
 	/** Skip releasing checkout group when a writer may still survive / is uncertain. */
 	writerUncertain?: boolean;
+	/** Skip triggering `fail_fast` (e.g. builder exhausted its ladder and is handing off to persona fallback). */
+	skipFailFast?: boolean;
 }): PublishedLadderOffer[] {
-	const { manifest, entry, record, releaseSuccessors = [], writerUncertain = false } = params;
+	const { manifest, entry, record, releaseSuccessors = [], writerUncertain = false, skipFailFast = false } = params;
 	const publishedOffers: PublishedLadderOffer[] = [];
 	writeLadderFinal(manifest.session_dir, record);
 	const loop = manifest.review_plan ? reviewLoopFor(manifest.review_plan, entry.instance_id) : undefined;
@@ -205,7 +208,7 @@ export function finalizeLadderNode(params: {
 			});
 		} catch { /* best effort release */ }
 	}
-	if ((record.final_outcome === "failure" || record.final_outcome === "exhausted") && failurePolicyOf(manifest) === "fail_fast") {
+	if (!skipFailFast && (record.final_outcome === "failure" || record.final_outcome === "exhausted") && failurePolicyOf(manifest) === "fail_fast") {
 		try {
 			publishFailFast({
 				sessionDir: manifest.session_dir,
@@ -398,14 +401,37 @@ export async function advanceModelLadders(
 	let finalized = 0;
 	if (manifest.session_dir_removed || manifest.status !== "applied") return { committed, finalized };
 	if (!existsSync(join(manifest.session_dir, "release.json"))) return { committed, finalized };
-	if (!manifest.pane_manifest.some(entry => entry.model_ladder?.length)) return { committed, finalized };
+	const hasFallbackLadder = Boolean(manifest.review_plan?.loops.some(l => l.fallback?.model_ladder?.length));
+	if (!manifest.pane_manifest.some(entry => entry.model_ladder?.length) && !hasFallbackLadder) return { committed, finalized };
 
 	const hasReviewPlan = Boolean(manifest.review_plan);
 	const runCancelled = existsSync(runCancelPath(manifest.session_dir));
 	const pendingWakeUps: PublishedLadderOffer[] = [];
 
 	await withRunLock(join(manifest.session_dir, "review-budget"), async () => {
-		for (const entry of manifest.pane_manifest) {
+		const candidates: Array<{ entry: AgentLaunch; startAttempt?: number }> = manifest.pane_manifest.map(entry => ({ entry }));
+		if (manifest.review_plan) {
+			for (const loop of manifest.review_plan.loops) {
+				if (!loop.fallback?.instance_id || !loop.fallback.model_ladder?.length) continue;
+				try {
+					const esc = readEscalation(manifest.session_dir, manifest.task_id, loop);
+					if (!esc) continue;
+					const targetEntry = manifest.pane_manifest.find(e => e.instance_id === loop.target);
+					if (!targetEntry) continue;
+					candidates.push({
+						entry: {
+							...targetEntry,
+							instance_id: loop.fallback.instance_id,
+							persona_name: loop.fallback.persona,
+							attempt_id: `${loop.fallback.instance_id}.${esc.fallback_attempt}`,
+							model_ladder: loop.fallback.model_ladder,
+						},
+						startAttempt: esc.fallback_attempt,
+					});
+				} catch { /* ignore unreadable escalation */ }
+			}
+		}
+		for (const { entry, startAttempt } of candidates) {
 			const ladder = entry.model_ladder;
 			if (!ladder?.length) continue;
 			if (existsSync(ladderFinalPath(manifest.session_dir, entry.instance_id))) continue;
@@ -423,6 +449,7 @@ export async function advanceModelLadders(
 					reviewPlan: manifest.review_plan,
 					version: manifest.version,
 					runLockHeld: true,
+					...(startAttempt !== undefined ? { startAttempt } : {}),
 				});
 			} catch {
 				continue;
@@ -438,7 +465,8 @@ export async function advanceModelLadders(
 				? [{ instance_id: collected.latest_succession.successor_instance_id, attempt_id: collected.latest_succession.successor_attempt_id }]
 				: [];
 			const loop = manifest.review_plan ? reviewLoopFor(manifest.review_plan, entry.instance_id) : undefined;
-			const isLoopBuilder = Boolean(loop && loop.target === entry.instance_id);
+			const isFallbackRoot = Boolean(loop?.fallback?.instance_id === entry.instance_id);
+			const isLoopBuilder = Boolean(loop && (loop.target === entry.instance_id || isFallbackRoot));
 			const isOtherLoopMember = Boolean(loop && !isLoopBuilder);
 			const loopFinal = loop && readFinalization(manifest.session_dir, manifest.task_id, loop, loop.reviewer);
 
@@ -523,16 +551,193 @@ export async function advanceModelLadders(
 
 			// A successful review (including rejection) or middle pass is parked, not terminal.
 			if (isOtherLoopMember && !loopFinal && last.outcome === "successful") continue;
-			const { remaining, cap_label } = runAttemptBudgetInfo(manifest);
+			const { remaining, cap_label } = isFallbackRoot && manifest.review_plan
+				? (() => {
+					const budget = manifest.review_plan.max_total_attempts;
+					const source = manifest.review_plan.max_total_attempts_source ?? "built-in";
+					const summary = reviewBudgetSummary(manifest.session_dir, manifest.task_id, manifest.review_plan);
+					return {
+						remaining: Math.max(0, budget - summary.reserved_attempts),
+						cap_label: `max_total_attempts (${budget} from ${source})`,
+					};
+				})()
+				: runAttemptBudgetInfo(manifest);
 			const step = decideLadderStep({
 				ladder,
 				attempts: collected.attempts,
 				remaining_run_budget: last.outcome === "rejected" ? undefined : remaining,
 				cap_label,
+				has_persona_fallback: !isFallbackRoot && isLoopBuilder && Boolean(loop?.fallback?.instance_id),
 				in_review_loop: isLoopBuilder,
 			});
 
 			if (step.action === "needs_attention") continue;
+
+			if (step.action === "persona_fallback" && loop?.fallback?.instance_id && manifest.review_plan && !isFallbackRoot) {
+				// Builder ladder exhausted by rejection, failure, or unreachable model — hand off once to the fallback persona!
+				const allSkipped = collected.attempts.length > 0 && new Set(collected.attempts.filter(a => a.outcome === "unreachable").map(a => a.rung_index)).size >= ladder.length;
+				const endedUnreachable = allSkipped || last.outcome === "unreachable";
+				const unreachableModels = [...new Set(collected.attempts.filter(a => a.outcome === "unreachable").map(a => a.model))];
+				const triggerKind: EscalationTriggerKind = last.outcome === "rejected"
+					? "rejection"
+					: endedUnreachable ? "unreachable" : "failure";
+				let triggerAttempt = last.outcome === "rejected" && last.review_attempt !== undefined ? last.review_attempt : 0;
+				if (triggerAttempt === 0) {
+					for (let n = 1; n <= loop.max_revisions + 1; n++) {
+						const revActor = resolveLadderAttemptRecord(manifest.session_dir, manifest.task_id, loop.reviewer, n, true);
+						if (existsSync(resultPath(manifest.session_dir, revActor.key))) triggerAttempt = n;
+					}
+				}
+				const fbAttempt = triggerAttempt + 1;
+				let revActor: ReturnType<typeof resolveLadderAttemptRecord> | undefined;
+				let revResFile: string | undefined;
+				let revComp: ReturnType<typeof parseCompletion> | undefined;
+				let escHandoffId: string;
+				if (triggerKind === "rejection") {
+					revActor = resolveLadderAttemptRecord(manifest.session_dir, manifest.task_id, loop.reviewer, triggerAttempt, true);
+					revResFile = resultPath(manifest.session_dir, revActor.key);
+					if (!existsSync(revResFile)) continue;
+					try {
+						revComp = parseCompletion(readJson<unknown>(revResFile), {
+							run_id: manifest.task_id,
+							instance_id: revActor.instance_id,
+							attempt_id: revActor.attempt_id,
+							version: manifest.version,
+						});
+					} catch {
+						continue;
+					}
+					// Produce the exact same handoff ID the reviewer computes, so either side can win the race safely.
+					escHandoffId = handoffId({
+						run_id: manifest.task_id,
+						source_attempt_id: revActor.attempt_id,
+						destination_node_id: entry.node_id,
+						destination_attempt_id: `${loop.fallback.instance_id}.${fbAttempt}`,
+						input_digest: inputDigest(revComp.result),
+					});
+				} else {
+					escHandoffId = handoffId({
+						run_id: manifest.task_id,
+						source_attempt_id: last.attempt_id,
+						destination_node_id: entry.node_id,
+						destination_attempt_id: `${loop.fallback.instance_id}.${fbAttempt}`,
+						input_digest: `${manifest.task_id}:${entry.instance_id}:${last.attempt_id}:${triggerKind}`,
+					});
+				}
+				const escResult = commitEscalationLocked(
+					manifest.session_dir,
+					manifest.task_id,
+					manifest.review_plan,
+					loop,
+					triggerAttempt,
+					escHandoffId,
+					Boolean(manifest.factory_managed),
+					{
+						triggerKind,
+						triggerInstanceId: last.instance_id,
+						triggerBuilderAttemptId: last.attempt_id,
+					},
+				);
+				if (!escResult.exhausted && triggerKind === "rejection" && revActor && revResFile && revComp) {
+					const offerFile = handoffOfferPath(manifest.session_dir, `${loop.fallback.instance_id}.${fbAttempt}`, loop.reviewer);
+					if (!existsSync(offerFile)) {
+						const revRootCfg = readRootWorkerConfigSafe(manifest.session_dir, loop.reviewer);
+						if (revRootCfg?.handoff_protocol) {
+							try {
+								offerHandoff(
+									{ ...revRootCfg, instance_id: loop.reviewer, attempt_id: revActor.attempt_id },
+									revComp,
+									revResFile,
+									undefined,
+									"dispatcher",
+									loop.fallback.instance_id,
+									loop.reviewer,
+									fbAttempt,
+								);
+							} catch { /* best effort; existing identical offer wins */ }
+						}
+					}
+				}
+				if (collected.latest_succession && collected.latest_succession.phase === "admitted") {
+					try {
+						updateNodeSuccession(
+							manifest.session_dir,
+							manifest.task_id,
+							entry.instance_id,
+							collected.latest_succession.sequence,
+							() => ({ phase: "failed", error: step.reason }),
+						);
+					} catch { /* best effort */ }
+				}
+				if (escResult.exhausted) {
+					try {
+						settleReviewFailure(
+							{
+								session_dir: manifest.session_dir,
+								task_id: manifest.task_id,
+								review_plan: manifest.review_plan,
+								instance_id: last.instance_id,
+								node_id: entry.node_id,
+								attempt_id: last.attempt_id,
+								factory_managed: manifest.factory_managed,
+								roster: manifest.pane_manifest,
+							},
+							{ state: "failed", reason: escResult.exhausted, causes: [{ node_id: entry.node_id, state: "failed", reason: escResult.exhausted }] },
+						);
+					} catch { /* best effort */ }
+					finalizeLadderNode({
+						manifest,
+						entry,
+						releaseSuccessors: succRelease,
+						record: {
+							version: 1,
+							run_id: manifest.task_id,
+							node_id: entry.node_id,
+							root_instance_id: entry.instance_id,
+							final_outcome: "failure",
+							last_attempt: last.attempt,
+							last_instance_id: last.instance_id,
+							last_attempt_id: last.attempt_id,
+							last_key: lastKey,
+							last_model: last.model,
+							last_rung_index: last.rung_index,
+							last_try_in_rung: last.try_in_rung,
+							...(endedUnreachable ? { ended_unreachable: true } : {}),
+							...(unreachableModels.length ? { unreachable_models: unreachableModels } : {}),
+							reason: escResult.exhausted,
+							finalized_at: new Date().toISOString(),
+						},
+					});
+					finalized++;
+					continue;
+				}
+				finalizeLadderNode({
+					manifest,
+					entry,
+					releaseSuccessors: succRelease,
+					skipFailFast: true,
+					record: {
+						version: 1,
+						run_id: manifest.task_id,
+						node_id: entry.node_id,
+						root_instance_id: entry.instance_id,
+						final_outcome: "exhausted",
+						last_attempt: last.attempt,
+						last_instance_id: last.instance_id,
+						last_attempt_id: last.attempt_id,
+						last_key: lastKey,
+						last_model: last.model,
+						last_rung_index: last.rung_index,
+						last_try_in_rung: last.try_in_rung,
+						...(endedUnreachable ? { ended_unreachable: true } : {}),
+						...(unreachableModels.length ? { unreachable_models: unreachableModels } : {}),
+						reason: step.reason,
+						finalized_at: new Date().toISOString(),
+					},
+				});
+				committed++;
+				continue;
+			}
 
 			let effectiveStep: LadderNextStep = step;
 			if (step.action === "continue_in_session") {
@@ -674,6 +879,14 @@ export async function advanceModelLadders(
 				const standingMemberPartial = isOtherLoopMember && effectiveStep.final_outcome === "partial";
 				const rootCfg = standingMemberPartial && readRootWorkerConfigSafe(manifest.session_dir, entry.instance_id);
 				if (standingMemberPartial && !loopFinal && loop && rootCfg && loopAllowsStandingPartial(rootCfg, loop)) continue;
+				// When a fallback ladder finishes with failure/exhausted, also mark the escalation record failed.
+				if (isFallbackRoot && loop && (effectiveStep.final_outcome === "failure" || effectiveStep.final_outcome === "exhausted")) {
+					try {
+						if (readEscalation(manifest.session_dir, manifest.task_id, loop)) {
+							updateEscalation(manifest.session_dir, manifest.task_id, loop, () => ({ phase: "failed", error: effectiveStep.reason }));
+						}
+					} catch { /* best effort */ }
+				}
 				// Settle the review loop before finalizing, so the shared checkout hold can be released.
 				if (loop && manifest.review_plan && (effectiveStep.final_outcome === "failure" || effectiveStep.final_outcome === "exhausted" || standingMemberPartial)) {
 					try {
@@ -745,7 +958,9 @@ export async function advanceModelLadders(
 			if (effectiveStep.action !== "fresh_same_rung" && effectiveStep.action !== "next_rung") continue;
 
 			// Finding 6: if root crashed before ever being admitted, wait for (or block / stop on) its own dependencies!
-			if (last.outcome !== "rejected" && !collected.root_ever_admitted) {
+			// A fallback root is already authorized by its committed escalation record (for failure/unreachable triggers,
+			// its input is the failed builder itself), so never block it on unadmitted dependencies.
+			if (!isFallbackRoot && last.outcome !== "rejected" && !collected.root_ever_admitted) {
 				const depCheck = checkUnadmittedDependencies(manifest, entry);
 				if (depCheck.outcome === "wait") continue;
 				if (depCheck.outcome === "needs_attention") {
@@ -755,7 +970,7 @@ export async function advanceModelLadders(
 							dispFile,
 							JSON.stringify(
 								dispositionRecord(
-									{ ...entry, task_id: manifest.task_id, attempt_id: hasReviewPlan ? `${entry.instance_id}.1` : entry.attempt_id },
+									{ ...entry, task_id: manifest.task_id, attempt_id: hasReviewPlan ? collected.root_key : entry.attempt_id },
 									"needs_attention",
 									depCheck.reason,
 									depCheck.causes,
@@ -775,7 +990,7 @@ export async function advanceModelLadders(
 							dispFile,
 							JSON.stringify(
 								dispositionRecord(
-									{ ...entry, task_id: manifest.task_id, attempt_id: hasReviewPlan ? `${entry.instance_id}.1` : entry.attempt_id },
+									{ ...entry, task_id: manifest.task_id, attempt_id: hasReviewPlan ? collected.root_key : entry.attempt_id },
 									"blocked",
 									depCheck.reason,
 									depCheck.causes,
@@ -916,6 +1131,7 @@ export async function advanceModelLadders(
 						...(reviewRevision !== undefined ? { review_revision: reviewRevision } : {}),
 						trigger_reason: effectiveStep.reason,
 					},
+					skipRetainHoldCheck: isFallbackRoot,
 				});
 				clearLadderCommitError(manifest.session_dir, entry.instance_id);
 				committed++;

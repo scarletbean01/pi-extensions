@@ -51,6 +51,8 @@ export interface GraphViewModel {
 	pendingCount?: number;
 	errorCount?: number;
 	maxHeight?: number;
+	/** Optional compact fallback persona/ladder summary shown in the graph footer (never crowds node names). */
+	fallbackSummary?: string;
 	nodes: GraphViewNode[];
 }
 
@@ -1981,12 +1983,13 @@ function renderHeader(model: GraphViewModel, width: number, useColors: boolean, 
 
 function renderFooter(model: GraphViewModel, width: number, useColors: boolean, theme?: GraphTheme): string | undefined {
 	if (model.mode === "plan" || (model.pendingCount === undefined && model.errorCount === undefined)) {
-		return undefined;
+		return model.fallbackSummary ? truncateVisible(colorize(theme, useColors, "dim", model.fallbackSummary), width) : undefined;
 	}
 	const pending = model.pendingCount ?? 0;
 	const errors = model.errorCount ?? 0;
 	const errText = `${errors} error${errors === 1 ? "" : "s"}`;
-	const text = `${pending} pending · ${errors > 0 ? colorize(theme, useColors, "error", errText) : errText} · bootstrap_status`;
+	const fb = model.fallbackSummary ? ` · ${model.fallbackSummary}` : "";
+	const text = `${pending} pending · ${errors > 0 ? colorize(theme, useColors, "error", errText) : errText}${fb} · bootstrap_status`;
 	return truncateVisible(text, width);
 }
 

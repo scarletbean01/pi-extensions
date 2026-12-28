@@ -14,7 +14,7 @@
  *
  * Whether the destination then runs or completes is the destination's execution record (result / disposition), never inferred from these.
  */
-import { attemptAuthorized, attemptKey, attemptNumber, claimRevisionTransition, escalationSettled, fallbackAttemptNumber, interruptedEscalationReason, isFallbackInstance, readEscalation, type EscalationRecord, readFinalization, revisionReserved, revisionSourceForAttempt, reviewLoopFor, type ReviewPlan } from "./review-loop.ts";
+import { attemptAuthorized, attemptKey, attemptNumber, claimRevisionTransition, escalationPath, escalationSettled, fallbackAttemptNumber, fallbackMaxReviewAttempt, fallbackTriesOf, interruptedEscalationReason, isFallbackInstance, readEscalation, type EscalationRecord, readFinalization, revisionReserved, revisionSourceForAttempt, reviewLoopFor, type ReviewLoop, type ReviewPlan } from "./review-loop.ts";
 import { contradictoryOfferClaimReason, interruptedSuccessionReason, readNodeSuccession, successionOfferDigest, successionOutcomeKey, successionRecordPath, type SuccessionRecord } from "./succession-store.ts";
 import { readRootWorkerConfigSafe, resolveLadderAttemptRecord, resolveLadderNodeSpeaker, resolveLadderRootInstance } from "./ladder-speaker.ts";
 import { readReviewPairing, recordReviewedBuilderAttempt, resolveIncomingBuilderAttempt, reviewedBuilderAttempt } from "./review-pairing.ts";
@@ -317,6 +317,144 @@ export type NodeSuccessionOfferDecision =
 	| { outcome: "proceed"; offer: HandoffOffer; record: SuccessionRecord; input_digest: string }
 	| { outcome: "duplicate"; claim: HandoffClaim | LegacyHandoffClaim }
 	| { outcome: "reject"; rejection: HandoffRejection };
+
+/** Deterministic input digest for a failure/unreachable-triggered persona-fallback offer (ADR 0003). */
+export function escalationFailureInputDigest(esc: Pick<EscalationRecord, "version" | "run_id" | "reviewer" | "target" | "fallback_instance_id" | "fallback_attempt" | "trigger_kind" | "trigger_instance_id" | "trigger_builder_attempt_id">): string {
+	return sha256Text(canonicalJson({
+		version: esc.version,
+		run_id: esc.run_id,
+		reviewer: esc.reviewer,
+		target: esc.target,
+		fallback_instance_id: esc.fallback_instance_id,
+		fallback_attempt: esc.fallback_attempt,
+		trigger_kind: esc.trigger_kind ?? "failure",
+		trigger_instance_id: esc.trigger_instance_id ?? esc.target,
+		trigger_builder_attempt_id: esc.trigger_builder_attempt_id ?? `${esc.target}.1`,
+	}));
+}
+
+/** Publish the durable handoff offer whose source is the committed failure/unreachable EscalationRecord. */
+export function writeEscalationFailureOffer(
+	dir: string,
+	loop: ReviewLoop,
+	esc: EscalationRecord,
+	now = new Date().toISOString(),
+): HandoffOffer {
+	const sourceInstance = esc.trigger_instance_id ?? esc.target;
+	const sourceAttemptId = esc.trigger_builder_attempt_id ?? `${esc.target}.1`;
+	const fbAttemptId = `${esc.fallback_instance_id}.${esc.fallback_attempt}`;
+	const offer: HandoffOffer = {
+		version: 1,
+		handoff_id: esc.handoff_id,
+		run_id: esc.run_id,
+		state: "offered",
+		source: {
+			node_id: loop.on_reject,
+			persona_name: readRootWorkerConfigSafe(dir, loop.target)?.persona_name ?? loop.target,
+			attempt_id: sourceAttemptId,
+			instance_id: sourceInstance,
+		},
+		destination: {
+			node_id: loop.on_reject,
+			attempt_id: fbAttemptId,
+			instance_id: esc.fallback_instance_id,
+		},
+		input_digest: escalationFailureInputDigest(esc),
+		result_path: escalationPath(dir, esc.reviewer),
+		offered_at: now,
+		offered_by: "dispatcher",
+	};
+	const path = handoffOfferPath(dir, fbAttemptId, sourceInstance);
+	if (publishExclusive(path, JSON.stringify(offer, null, 2) + "\n")) return offer;
+	const existing = parseHandoffOffer(readJson<unknown>(path));
+	if (existing.handoff_id !== offer.handoff_id) {
+		throw new Error(`A different handoff (${existing.handoff_id}) was already offered to ${esc.fallback_instance_id}; refusing to replace it with ${offer.handoff_id}`);
+	}
+	return existing;
+}
+
+/** Wake-up notification text for a failure/unreachable-triggered persona-fallback offer. */
+export function escalationFailureNotification(token: string, runId: string, offer: HandoffOffer): string {
+	return [
+		`bootstrap-handoff:${token}:${offer.source.instance_id}`,
+		`handoff-id: ${offer.handoff_id}`,
+		`input-digest: ${offer.input_digest}`,
+		`Run: ${runId}. Persona fallback destination attempt: ${offer.destination.attempt_id}. Source record: ${offer.result_path}`,
+		`Read and claim the offered persona-fallback handoff for ${offer.destination.attempt_id} before working.`,
+	].join("\n");
+}
+
+export type EscalationFailureOfferDecision =
+	| { outcome: "proceed"; offer: HandoffOffer; record: EscalationRecord; input_digest: string }
+	| { outcome: "duplicate"; claim: HandoffClaim | LegacyHandoffClaim }
+	| { outcome: "reject"; rejection: HandoffRejection };
+
+/**
+ * Validate a failure/unreachable-triggered persona-fallback offer strictly against its committed
+ * EscalationRecord (ADR 0003). No reviewer wrote an offer because the builder exhausted without approval.
+ */
+export function evaluateEscalationFailureOffer(input: { config: WorkerConfig; loop: ReviewLoop; content: string }): EscalationFailureOfferDecision {
+	const { config, loop, content } = input;
+	let esc: EscalationRecord | undefined;
+	try {
+		esc = readEscalation(config.session_dir, config.task_id, loop);
+	} catch (error) {
+		return reject("offer", "integrity", `the committed escalation record is unusable: ${errorMessage(error)}`) as EscalationFailureOfferDecision;
+	}
+	if (!esc || (esc.trigger_kind !== "failure" && esc.trigger_kind !== "unreachable")) {
+		return reject("offer", "integrity", `there is no failure/unreachable escalation record for ${config.instance_id}`) as EscalationFailureOfferDecision;
+	}
+	const sourceInstance = esc.trigger_instance_id ?? esc.target;
+	if (!content.includes(`bootstrap-handoff:${config.token}:${sourceInstance}`)) {
+		return reject("run", "notification", `the notification is not for this run's escalation handoff from ${sourceInstance} (token mismatch)`) as EscalationFailureOfferDecision;
+	}
+	const notified = parseNotification(content);
+	const key = `${esc.fallback_instance_id}.${esc.fallback_attempt}`;
+	const offerFile = handoffOfferPath(config.session_dir, key, sourceInstance);
+	const claimFile = handoffClaimPath(config.session_dir, key, sourceInstance);
+	let claim: HandoffClaim | LegacyHandoffClaim | undefined;
+	try {
+		if (existsSync(claimFile)) {
+			claim = parseHandoffClaim(readJson<unknown>(claimFile), {
+				run_id: config.task_id,
+				source_instance_id: sourceInstance,
+				destination: { instance_id: config.instance_id, node_id: config.node_id, attempt_id: config.attempt_id },
+			});
+		}
+	} catch (error) {
+		return reject("conflict", "integrity", `the recorded acceptance is unusable: ${errorMessage(error)}; it was not reset`) as EscalationFailureOfferDecision;
+	}
+	if (claim) {
+		const accepted = isLegacyClaim(claim) ? undefined : claim.handoff_id;
+		const named = notified.handoff_id ?? esc.handoff_id;
+		if (accepted && named && named !== accepted) {
+			return reject("conflict", "notification", `handoff ${named} cannot be accepted: handoff ${accepted} was already accepted for ${config.instance_id}`, named) as EscalationFailureOfferDecision;
+		}
+		return { outcome: "duplicate", claim };
+	}
+	let offer: HandoffOffer | undefined;
+	try {
+		offer = existsSync(offerFile) ? parseHandoffOffer(readJson<unknown>(offerFile)) : undefined;
+	} catch (error) {
+		return reject("offer", "integrity", `the escalation handoff offer is unusable: ${errorMessage(error)}`) as EscalationFailureOfferDecision;
+	}
+	if (!offer) {
+		return reject("offer", "notification", `there is no escalation handoff offer for ${config.instance_id}; the notification alone cannot authorize work`) as EscalationFailureOfferDecision;
+	}
+	if (esc.phase === "failed" || esc.phase === "uncertain" || esc.phase === "completed") {
+		return reject("conflict", "integrity", `escalation record for ${esc.fallback_instance_id} is ${esc.phase} and cannot be claimed`, offer.handoff_id) as EscalationFailureOfferDecision;
+	}
+	const expectedDigest = escalationFailureInputDigest(esc);
+	if (offer.run_id !== config.task_id || offer.handoff_id !== esc.handoff_id ||
+		offer.destination.instance_id !== config.instance_id || offer.destination.attempt_id !== config.attempt_id ||
+		offer.input_digest !== expectedDigest || offer.source.instance_id !== sourceInstance) {
+		return reject("input", "integrity", `escalation handoff offer disagrees with committed escalation record for ${config.instance_id}`, offer.handoff_id) as EscalationFailureOfferDecision;
+	}
+	if (notified.handoff_id && notified.handoff_id !== offer.handoff_id) {
+		return reject("offer", "notification", `notification names handoff ${notified.handoff_id}, but offer is ${offer.handoff_id}`, notified.handoff_id) as EscalationFailureOfferDecision;
+	}
+	return { outcome: "proceed", offer, record: esc, input_digest: expectedDigest };
+}
 
 /**
  * Validate a node-failure succession offer strictly against its committed SuccessionRecord (ADR 0003).
@@ -898,7 +1036,7 @@ export function claimHandoff(config: WorkerConfig, proceed: Extract<HandoffDecis
 	const review = loop?.reviewer === (config.succession?.root_instance_id ?? config.instance_id) ? loop : undefined;
 	const sourceAttemptId = proceed.predecessor.identity?.attempt_id;
 	const derivedBuilder = review && (
-		review.builder_ladder_tries !== undefined
+		review.builder_ladder_tries !== undefined || Boolean(review.fallback?.model_ladder?.length)
 			? resolveIncomingBuilderAttempt(config.session_dir, config.task_id, review, config.predecessor ?? "", sourceAttemptId)
 			: undefined
 	);
@@ -1108,9 +1246,28 @@ export function latestReviewAttempt(input: {
 	const loop = reviewLoopFor(plan, rootInstance);
 	let current: { number: number; source?: string; sourceAttempt?: number } = { number: 1, source: predecessor, sourceAttempt: predecessor ? 1 : undefined };
 	if (!loop) return current;
-	if (isFallbackInstance(loop, instance)) {
-		const fallbackAttempt = fallbackAttemptNumber(loop);
-		return { number: fallbackAttempt, source: loop.reviewer, sourceAttempt: loop.max_revisions + 1 };
+	if (isFallbackInstance(loop, rootInstance)) {
+		const esc = readEscalation(dir, runId, loop);
+		const fbAttempt = esc?.fallback_attempt ?? fallbackAttemptNumber(loop);
+		const isFailureTrigger = esc?.trigger_kind === "failure" || esc?.trigger_kind === "unreachable";
+		const src = isFailureTrigger ? (esc!.trigger_instance_id ?? loop.target) : loop.reviewer;
+		const srcAtt = isFailureTrigger
+			? attemptNumber(esc!.trigger_builder_attempt_id)
+			: (esc?.trigger_attempt ?? (loop.max_revisions + 1));
+		current = { number: fbAttempt, source: src, sourceAttempt: srcAtt };
+		if (!loop.fallback?.model_ladder?.length) return current;
+		const maxFb = fbAttempt + fallbackTriesOf(loop.fallback) - 1;
+		for (let number = fbAttempt + 1; number <= maxFb; number++) {
+			const actor = resolveLadderAttemptRecord(dir, runId, rootInstance, number, true).instance_id;
+			const attemptId = `${actor}.${number}`;
+			if (existsSync(handoffClaimPath(dir, attemptId, loop.reviewer))) {
+				const priorRev = revisionSourceForAttempt(dir, runId, loop, actor, number, loop.reviewer);
+				current = { number, source: priorRev.predecessor, sourceAttempt: priorRev.predecessor_attempt };
+			} else {
+				break;
+			}
+		}
+		return current;
 	}
 	if (predecessor && loop.members.includes(predecessor)) {
 		const first = revisionSourceForAttempt(dir, runId, loop, instance, 1, predecessor);
@@ -1118,8 +1275,9 @@ export function latestReviewAttempt(input: {
 	}
 	const memberLadder = loop.member_ladders?.includes(rootInstance);
 	if (rootInstance !== loop.target && !predecessor && !memberLadder) return current;
-	const hasFallbackPass = rootInstance === loop.reviewer && Boolean(loop.fallback?.instance_id && readEscalation(dir, runId, loop));
-	const maxAttempt = hasFallbackPass ? fallbackAttemptNumber(loop) : loop.max_revisions + 1;
+	const esc = loop.fallback?.instance_id ? readEscalation(dir, runId, loop) : undefined;
+	const hasFallbackPass = rootInstance === loop.reviewer && Boolean(esc);
+	const maxAttempt = hasFallbackPass ? fallbackMaxReviewAttempt(loop, esc) : loop.max_revisions + 1;
 	for (let number = 2; number <= maxAttempt; number++) {
 		const actor = memberLadder ? resolveLadderAttemptRecord(dir, runId, rootInstance, number, true).instance_id : instance;
 		const attemptId = `${actor}.${number}`;

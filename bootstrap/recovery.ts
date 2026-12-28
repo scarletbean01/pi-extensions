@@ -8,12 +8,12 @@
  * reported with its evidence and nothing is replayed or overwritten.
  */
 import { explicitReviewForBuilder, readReviewPairing, reviewedBuilderAttempt } from "./review-pairing.ts";
-import { attemptKey, attemptNumber, blockedReviewForwardEdge, currentLoopIteration, deadLoopMembers, readEscalation, readFinalization, revisionReserved, reviewFeedbackDestination, reviewLoopFor, reviewVerdict, syntheticFallbackLaunch, type ReviewPlan } from "./review-loop.ts";
+import { attemptKey, attemptNumber, blockedReviewForwardEdge, currentLoopIteration, deadLoopMembers, fallbackMaxReviewAttempt, readEscalation, readFinalization, revisionReserved, reviewFeedbackDestination, reviewLoopFor, reviewVerdict, syntheticFallbackLaunch, type EscalationRecord, type ReviewLoop, type ReviewPlan } from "./review-loop.ts";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import {
-	currentAttempt, handoffClaimPath, handoffId, handoffNotification, handoffOfferPath, handoffRecoveryPath, handoffRejectionsPath, inputDigest, isLegacyClaim, nodeSuccessionNotification, offerHandoff, offerMismatch, parseHandoffClaim, parseHandoffOffer, parseHandoffRecovery, parseHandoffRejections, parseJoinHandoffClaim,
-	sendViaUnixComs, writeNodeSuccessionOffer, type HandoffClaim, type HandoffRecovery, type HandoffRetry,
+	currentAttempt, escalationFailureInputDigest, escalationFailureNotification, handoffClaimPath, handoffId, handoffNotification, handoffOfferPath, handoffRecoveryPath, handoffRejectionsPath, inputDigest, isLegacyClaim, nodeSuccessionNotification, offerHandoff, offerMismatch, parseHandoffClaim, parseHandoffOffer, parseHandoffRecovery, parseHandoffRejections, parseJoinHandoffClaim,
+	sendViaUnixComs, writeEscalationFailureOffer, writeNodeSuccessionOffer, type HandoffClaim, type HandoffRecovery, type HandoffRetry,
 } from "./handoff.ts";
 import { resolveBuilderAttemptRecord, resolveLadderAttemptRecord, resolveLadderNodeSpeaker, resolveLadderRootInstance, type LadderFinalRecord } from "./ladder-speaker.ts";
 import { readLadderCommitError } from "./ladder-state.ts";
@@ -181,8 +181,11 @@ function resolveSourceSpeaker(manifest: BootstrapManifest, source: AgentLaunch, 
 		const srcLoop = reviewLoopFor(manifest.review_plan, source.instance_id);
 		const destRoot = resolveLadderRootInstance(manifest.session_dir, manifest.task_id, destination.instance_id);
 		const destLoop = reviewLoopFor(manifest.review_plan, destRoot);
-		if (srcLoop && srcLoop === destLoop && ((srcLoop.target === source.instance_id && srcLoop.builder_ladder_tries !== undefined) ||
-			srcLoop.member_ladders?.includes(source.instance_id))) {
+		if (srcLoop && srcLoop === destLoop && (
+			(srcLoop.target === source.instance_id && srcLoop.builder_ladder_tries !== undefined) ||
+			(srcLoop.fallback?.instance_id === source.instance_id && Boolean(srcLoop.fallback.model_ladder?.length)) ||
+			srcLoop.member_ladders?.includes(source.instance_id)
+		)) {
 			const resolved = resolveLadderAttemptRecord(manifest.session_dir, manifest.task_id, source.instance_id, attemptNumber(source.attempt_id), true);
 			return {
 				state: "not_ladder",
@@ -214,6 +217,122 @@ function resolveSourceSpeaker(manifest: BootstrapManifest, source: AgentLaunch, 
 		final,
 		chain,
 	};
+}
+
+/** Reconcile the durable records of a failure/unreachable-triggered persona-fallback offer (source is the committed EscalationRecord). */
+export function assessEscalationFailureHandoff(manifest: BootstrapManifest, loop: ReviewLoop, esc: EscalationRecord, now = Date.now()): HandoffAssessment {
+	const dir = manifest.session_dir;
+	const evidence: string[] = [];
+	const problems: string[] = [];
+	const sourceInstance = esc.trigger_instance_id ?? esc.target;
+	const sourceAttemptId = esc.trigger_builder_attempt_id ?? `${esc.target}.1`;
+	const fbAttemptId = `${esc.fallback_instance_id}.${esc.fallback_attempt}`;
+	const sourceEnd: RecoveryEnd = { node_id: loop.on_reject, instance_id: sourceInstance, attempt_id: sourceAttemptId };
+	const destEnd: RecoveryEnd = { node_id: loop.on_reject, instance_id: esc.fallback_instance_id, attempt_id: fbAttemptId };
+	const make = (stage: RecoveryStage, verdict: RecoveryVerdict, reason: string, nextSteps: string[], handoff_id?: string): HandoffAssessment =>
+		({ source: sourceEnd, destination: destEnd, ...(handoff_id ? { handoff_id } : {}), stage, verdict, reason, evidence, problems, next_steps: nextSteps });
+
+	const status = `bootstrap_status with wait_ms`;
+	const expectedDigest = escalationFailureInputDigest(esc);
+	const targetEntry = manifest.pane_manifest.find(item => item.instance_id === loop.target);
+	const expectedDest = {
+		run_id: manifest.task_id,
+		node_id: loop.on_reject,
+		persona_name: esc.fallback_persona,
+		instance_id: esc.fallback_instance_id,
+		attempt_id: fbAttemptId,
+		kind: (targetEntry?.kind ?? "agent") as "agent" | "command",
+		version: manifest.version,
+	};
+	const result = read(resultPath(dir, fbAttemptId), raw => parseCompletion(raw, expectedDest));
+	const disposition = read(dispositionPath(dir, fbAttemptId), raw => parseDisposition(raw, expectedDest));
+	const claim = read(handoffClaimPath(dir, fbAttemptId, sourceInstance), raw => parseHandoffClaim(raw, {
+		run_id: manifest.task_id,
+		source_instance_id: sourceInstance,
+		destination: { instance_id: esc.fallback_instance_id, node_id: loop.on_reject, attempt_id: fbAttemptId },
+	}));
+	const ready = read(readyPath(dir, esc.fallback_instance_id), parseWorkerReady);
+	const recovery = read(handoffRecoveryPath(dir, fbAttemptId, sourceInstance), parseHandoffRecovery);
+
+	if (result.state === "ok") {
+		evidence.push(`${esc.fallback_instance_id} already recorded a result (${result.value.result.status})`);
+		return make("completed", "none", `${esc.fallback_instance_id} already finished: its result stands and nothing is delivered again`, [`Nothing to recover. Continue with ${status}.`], esc.handoff_id);
+	}
+	if (result.state === "unreadable") {
+		problems.push(`${esc.fallback_instance_id}'s result is unusable: ${result.error}`);
+		return make("execution_without_receipt", "needs_attention", `${esc.fallback_instance_id} has an unreadable result file; nothing is delivered or replayed`, [`Inspect ${esc.fallback_instance_id} before deciding on a new run.`], esc.handoff_id);
+	}
+	if (claim.state === "unreadable") {
+		problems.push(`escalation handoff acceptance receipt: ${claim.error}`);
+		return make("receipt_unreadable", "needs_attention", `the acceptance receipt for ${esc.fallback_instance_id} cannot be read; nothing is delivered or replayed`, [`Inspect ${esc.fallback_instance_id} before deciding on a new run.`], esc.handoff_id);
+	}
+	if (claim.state === "ok") {
+		const alive = ready.state === "ok" && processAlive(ready.value);
+		evidence.push(`${esc.fallback_instance_id} already claimed escalation handoff ${esc.handoff_id}; worker process is ${alive ? "alive" : "gone"}`);
+		return alive && disposition.state === "missing"
+			? make("accepted_running", "wait", `${esc.fallback_instance_id} already accepted the escalation handoff and is working on it`, [`Wait with ${status}.`], esc.handoff_id)
+			: make("claimed_unfinished", "needs_attention", `${esc.fallback_instance_id} already claimed escalation handoff ${esc.handoff_id} and no result was recorded; nothing is replayed`, [`Inspect ${esc.fallback_instance_id} before deciding on a new run.`], esc.handoff_id);
+	}
+	if (disposition.state === "ok") {
+		evidence.push(`${esc.fallback_instance_id} was recorded as ${disposition.value.state}: ${disposition.value.reason}`);
+		return disposition.value.state === "needs_attention"
+			? make("destination_ended", "needs_attention", `${esc.fallback_instance_id} ended without accepting the escalation handoff (${disposition.value.reason})`, [`Inspect ${esc.fallback_instance_id}, then bootstrap_cleanup.`], esc.handoff_id)
+			: make("destination_ended", "none", `${esc.fallback_instance_id} never executed (${disposition.value.state}), so there is no delivery to repair`, [`Nothing to recover. Continue with ${status}.`], esc.handoff_id);
+	}
+	if (disposition.state === "unreadable") {
+		problems.push(`${esc.fallback_instance_id}'s disposition is unusable: ${disposition.error}`);
+		return make("destination_ended", "needs_attention", `${esc.fallback_instance_id}'s disposition cannot be read; nothing is delivered`, [`Inspect ${esc.fallback_instance_id} before deciding on a new run.`], esc.handoff_id);
+	}
+	if (esc.phase === "failed" || esc.phase === "uncertain") {
+		evidence.push(`escalation record phase is ${esc.phase}`);
+		return make("destination_unavailable", "needs_attention", esc.error ?? `escalation is ${esc.phase}`, [`Inspect bootstrap_status for ${loop.on_reject}.`], esc.handoff_id);
+	}
+	const offerFile = handoffOfferPath(dir, fbAttemptId, sourceInstance);
+	if (existsSync(offerFile)) {
+		try {
+			const offer = parseHandoffOffer(readJson<unknown>(offerFile));
+			if (offer.run_id !== manifest.task_id || offer.handoff_id !== esc.handoff_id || offer.input_digest !== expectedDigest ||
+				offer.destination.instance_id !== esc.fallback_instance_id || offer.destination.attempt_id !== fbAttemptId) {
+				problems.push(`escalation offer ${offer.handoff_id} disagrees with committed escalation ${esc.handoff_id}`);
+				return make("incompatible_plan", "needs_attention", problems[0]!, [`Inspect ${offerFile} and the escalation record.`], offer.handoff_id);
+			}
+			evidence.push(`escalation handoff ${offer.handoff_id} was offered but never claimed`);
+		} catch (error) {
+			problems.push(`escalation offer is unreadable: ${errorMessage(error)}`);
+			return make("source_result_unusable", "needs_attention", problems[0]!, [`Inspect ${offerFile}.`], esc.handoff_id);
+		}
+	}
+	if (ready.state === "missing") {
+		return make("destination_unavailable", "needs_attention", `${esc.fallback_instance_id} has not acknowledged readiness yet`, [`Wait for ${esc.fallback_instance_id} to start or inspect bootstrap_status.`], esc.handoff_id);
+	}
+	if (ready.state === "unreadable") {
+		problems.push(`readiness record for ${esc.fallback_instance_id} is unreadable: ${ready.error}`);
+		return make("destination_unavailable", "needs_attention", problems[0]!, [`Inspect ${readyPath(dir, esc.fallback_instance_id)}.`], esc.handoff_id);
+	}
+	if (!processAlive(ready.value)) {
+		return make("destination_ended", "needs_attention", `${esc.fallback_instance_id} exited before claiming escalation handoff ${esc.handoff_id}`, [`Inspect ${esc.fallback_instance_id} and cleanup/relaunch if needed.`], esc.handoff_id);
+	}
+	if (recovery.state === "unreadable") {
+		return make("incompatible_plan", "needs_attention", `the dispatcher's redelivery record for ${esc.fallback_instance_id} is unreadable`, [`Do not edit it.`], esc.handoff_id);
+	}
+	if (recovery.state === "ok") {
+		const r = recovery.value;
+		if (r.handoff_id !== esc.handoff_id || r.input_digest !== expectedDigest || r.destination !== esc.fallback_instance_id) {
+			return make("incompatible_plan", "needs_attention", `the redelivery record for ${esc.fallback_instance_id} does not match escalation ${esc.handoff_id}`, [`Inspect the redelivery record.`], esc.handoff_id);
+		}
+		const attempts = r.retries.filter(retry => retry.transport !== "in_progress");
+		const sent = attempts.filter(retry => retry.transport === "pending" || retry.transport === "acknowledged" || retry.transport === "pane_fallback");
+		const last = sent.at(-1);
+		const age = last ? now - Date.parse(last.acknowledged_at ?? last.at) : Infinity;
+		if (last && age < RETRY_WINDOW_MS) {
+			return make("awaiting_destination", "wait", `the escalation handoff was already re-sent (${Math.max(0, Math.round(age / 1000))}s ago); waiting for ${esc.fallback_instance_id} to claim it`, [`Wait with ${status}.`], esc.handoff_id);
+		}
+		if (attempts.length >= MAX_RETRIES) {
+			return make("retries_exhausted", "needs_attention", `the dispatcher tried ${attempts.length} times to re-send the escalation handoff and ${esc.fallback_instance_id} never claimed it`, [`Inspect ${esc.fallback_instance_id}.`], esc.handoff_id);
+		}
+	}
+	evidence.push(`${esc.fallback_instance_id} has not claimed escalation handoff ${esc.handoff_id}, and its worker is live and ready`);
+	return make("deliverable", "retry_delivery", `${loop.on_reject} committed escalation ${esc.handoff_id} and ${esc.fallback_instance_id} never claimed the offer`, [`bootstrap_recover with action retry_delivery and agent ${loop.on_reject} re-sends the same escalation offer without using up a try.`], esc.handoff_id);
 }
 
 /** Reconcile the durable records of a node-failure succession handoff (source is the committed SuccessionRecord). */
@@ -371,9 +490,10 @@ export function assessHandoff(manifest: BootstrapManifest, source: AgentLaunch, 
 	const sourceResult = read(resultPath(dir, sourceKey), raw => parseCompletion(raw, { ...srcSpeaker.expected, attempt_id: manifest.review_plan || srcSpeaker.state === "done" ? srcSpeaker.attemptId : undefined }));
 	const sourceDisposition = read(dispositionPath(dir, sourceKey), raw => parseDisposition(raw, srcSpeaker.expected));
 	const sourceLoop = manifest.review_plan ? reviewLoopFor(manifest.review_plan, source.instance_id) : undefined;
+	const destRoot = resolveLadderRootInstance(dir, manifest.task_id, destination.instance_id);
 	const sourceIsForwardReviewer = !!sourceLoop && sourceLoop.reviewer === source.instance_id &&
-		!sourceLoop.members.includes(resolveLadderRootInstance(dir, manifest.task_id, destination.instance_id)) &&
-		sourceLoop.fallback?.instance_id !== destination.instance_id;
+		!sourceLoop.members.includes(destRoot) &&
+		sourceLoop.fallback?.instance_id !== destRoot;
 	let sourceFinal: ReturnType<typeof readFinalization>;
 	if (sourceIsForwardReviewer) {
 		try {
@@ -1040,7 +1160,12 @@ function reviewEdges(manifest: BootstrapManifest, destinations: AgentLaunch[], p
 					? reviewFeedbackDestination(manifest.session_dir, manifest.task_id, destLoop, n - 1) : undefined);
 				if (!feedback) continue;
 				if (feedback.instance === destination.instance_id) {
-					add(reviewer, n - 1, feedback.attempt);
+					const builderSuccs = destLoop.builder_ladder_tries !== undefined
+						? (readRecord(destination, () => readNodeSuccessions(manifest.session_dir, manifest.task_id, destination.instance_id)) ?? [])
+						: [];
+					if (!builderSuccs.some(s => attemptNumber(s.successor_attempt_id) === feedback.attempt)) {
+						add(reviewer, n - 1, feedback.attempt);
+					}
 				} else if (destLoop.builder_ladder_tries !== undefined &&
 					resolveLadderRootInstance(manifest.session_dir, manifest.task_id, feedback.instance) === destination.instance_id) {
 					const succRec = readRecord(destination, () => latestNodeSuccession(manifest.session_dir, manifest.task_id, destination.instance_id));
@@ -1060,19 +1185,77 @@ function reviewEdges(manifest: BootstrapManifest, destinations: AgentLaunch[], p
 				? readRecord(reviewer, () => readEscalation(manifest.session_dir, manifest.task_id, destLoop))
 				: undefined;
 			if (escalation) {
+				const isFailureTrigger = escalation.trigger_kind === "failure" || escalation.trigger_kind === "unreachable";
+				const sourceLaunch: AgentLaunch = isFailureTrigger
+					? {
+						...destination,
+						instance_id: escalation.trigger_instance_id ?? destLoop.target,
+						attempt_id: escalation.trigger_builder_attempt_id ?? `${destLoop.target}.1`,
+						label: `${manifest.task_id}:${escalation.trigger_instance_id ?? destLoop.target}`,
+					}
+					: { ...reviewer, attempt_id: attemptKey(plan, reviewer.instance_id, escalation.trigger_attempt) };
 				edges.push({
-					source: { ...reviewer, attempt_id: attemptKey(plan, reviewer.instance_id, escalation.trigger_attempt) },
+					source: sourceLaunch,
 					destination: syntheticFallbackLaunch(manifest.task_id, plan, destination, destLoop, escalation),
+					...(isFailureTrigger ? { escalationFailure: { loop: destLoop, escalation } } : {}),
 				});
+				if (destLoop.fallback?.model_ladder?.length) {
+					const fbSuccs = readRecord(destination, () => readNodeSuccessions(manifest.session_dir, manifest.task_id, escalation.fallback_instance_id)) ?? [];
+					const maxRev = fallbackMaxReviewAttempt(destLoop, escalation);
+					for (let rev = escalation.fallback_attempt + 1; rev <= maxRev; rev++) {
+						const feedback = readRecord(reviewer, () => revisionReserved(manifest.session_dir, manifest.task_id, destLoop, rev)
+							? reviewFeedbackDestination(manifest.session_dir, manifest.task_id, destLoop, rev - 1) : undefined);
+						if (!feedback) continue;
+						const resolved = resolveLadderAttemptRecord(manifest.session_dir, manifest.task_id, escalation.fallback_instance_id, feedback.attempt, true);
+						// Skip attempts owned by a succession record; the succession edge already covers delivery.
+						if (fbSuccs.some(s => s.successor_attempt_id === resolved.attempt_id)) continue;
+						const ownerSucc = resolved.instance_id !== escalation.fallback_instance_id
+							? fbSuccs.find(s => s.successor_instance_id === resolved.instance_id)
+							: undefined;
+						edges.push({
+							source: { ...reviewer, attempt_id: attemptKey(plan, reviewer.instance_id, rev - 1) },
+							destination: {
+								...syntheticFallbackLaunch(manifest.task_id, plan, destination, destLoop, escalation),
+								instance_id: resolved.instance_id,
+								attempt_id: resolved.attempt_id,
+								label: `${manifest.task_id}:${resolved.instance_id}`,
+								...(ownerSucc ? {
+									status: ownerSucc.phase === "failed" ? "closed" : "launch_submitted",
+									tab_id: ownerSucc.tab_id,
+									pane_id: ownerSucc.pane_id,
+									terminal_id: ownerSucc.terminal_id,
+									host_ref: ownerSucc.host_ref,
+								} : {}),
+							},
+						});
+					}
+				}
 			}
 		}
 		if (destLoop?.reviewer === destination.instance_id && destLoop.fallback?.instance_id) {
 			const target = find(destLoop.target);
 			const escalation = readRecord(destination, () => readEscalation(manifest.session_dir, manifest.task_id, destLoop));
 			if (target && escalation) {
-				const builder = readRecord(destination, () => reviewedBuilderAttempt(manifest.session_dir, manifest.task_id, destLoop, escalation.fallback_attempt));
-				if (!builder || builder.instance !== escalation.fallback_instance_id) continue;
-				add(syntheticFallbackLaunch(manifest.task_id, plan, target, destLoop, escalation), builder.attempt, escalation.fallback_attempt);
+				const maxRev = destLoop.fallback.model_ladder?.length ? fallbackMaxReviewAttempt(destLoop, escalation) : escalation.fallback_attempt;
+				for (let rev = escalation.fallback_attempt; rev <= maxRev; rev++) {
+					if (rev > escalation.fallback_attempt && !readRecord(destination, () => revisionReserved(manifest.session_dir, manifest.task_id, destLoop, rev))) {
+						continue;
+					}
+					let builder = readRecord(destination, () => reviewedBuilderAttempt(manifest.session_dir, manifest.task_id, destLoop, rev));
+					if (destLoop.fallback.model_ladder?.length) {
+						const actual = destinationAt(rev);
+						if (!actual) continue;
+						const offerFile = handoffOfferPath(manifest.session_dir, recordKey(manifest, actual), escalation.fallback_instance_id);
+						if (existsSync(offerFile)) {
+							try {
+								const offer = parseHandoffOffer(readJson<unknown>(offerFile));
+								builder = { instance: escalation.fallback_instance_id, attempt: attemptNumber(offer.source.attempt_id) };
+							} catch { /* let assessHandoff report unreadable offer */ }
+						}
+					}
+					if (!builder || builder.instance !== escalation.fallback_instance_id) continue;
+					add(syntheticFallbackLaunch(manifest.task_id, plan, target, destLoop, escalation), builder.attempt, rev);
+				}
 			}
 		}
 	}
@@ -1083,6 +1266,7 @@ export interface ChainEdge {
 	source: AgentLaunch;
 	destination: AgentLaunch;
 	succession?: SuccessionRecord;
+	escalationFailure?: { loop: ReviewLoop; escalation: EscalationRecord };
 }
 
 /** The chain edges a request is about: one destination's inbound handoff, or every edge. */
@@ -1122,6 +1306,37 @@ export function chainEdges(manifest: BootstrapManifest, destinations: AgentLaunc
 				problems.set(dest.instance_id, `${nodeLabel(dest)}: ${errorMessage(error)}`);
 			}
 		}
+		// Include successions rooted at a fallback persona's own ladder (which is not in pane_manifest).
+		if (manifest.review_plan) {
+			for (const loop of manifest.review_plan.loops) {
+				if (!loop.fallback?.instance_id || !loop.fallback.model_ladder?.length) continue;
+				const targetEntry = destinations.find(d => d.instance_id === loop.target);
+				if (!targetEntry) continue;
+				try {
+					const latest = latestNodeSuccession(manifest.session_dir, manifest.task_id, loop.fallback.instance_id);
+					if (!latest) continue;
+					edges.push({
+						source: {
+							...targetEntry,
+							instance_id: latest.predecessor_instance_id,
+							persona_name: latest.predecessor_persona,
+							attempt_id: latest.predecessor_attempt_id,
+							label: `${manifest.task_id}:${latest.predecessor_instance_id}`,
+						},
+						destination: {
+							...targetEntry,
+							instance_id: latest.successor_instance_id,
+							persona_name: latest.successor_persona,
+							attempt_id: latest.successor_attempt_id,
+							label: `${manifest.task_id}:${latest.successor_instance_id}`,
+						},
+						succession: latest,
+					});
+				} catch (error) {
+					problems.set(loop.fallback.instance_id, `${nodeLabel(targetEntry)}: ${errorMessage(error)}`);
+				}
+			}
+		}
 	}
 	return edges;
 }
@@ -1130,7 +1345,10 @@ const nextStepsOf = (assessments: HandoffAssessment[]) => [...new Set(assessment
 
 export function inspectRun(manifest: BootstrapManifest, destinations: AgentLaunch[], now = Date.now(), boundPlanError?: string): RecoveryReport {
 	const problems = new Map<string, string>();
-	let assessments = chainEdges(manifest, destinations, problems).map(({ source, destination, succession }) => assessHandoff(manifest, source, destination, now, succession));
+	let assessments = chainEdges(manifest, destinations, problems).map(({ source, destination, succession, escalationFailure }) =>
+		escalationFailure
+			? assessEscalationFailureHandoff(manifest, escalationFailure.loop, escalationFailure.escalation, now)
+			: assessHandoff(manifest, source, destination, now, succession));
 	if (boundPlanError) {
 		problems.set("__bound_plan__", boundPlanError);
 		assessments = assessments.map(assessment => assessment.verdict === "retry_delivery"
@@ -1332,8 +1550,55 @@ async function retryNodeSuccessionDelivery(manifest: BootstrapManifest, rec: Suc
  * launch or cleanup. The original result is never rewritten; the offer is only ever created (when the source exited before recording it), never replaced;
  * the redelivery is recorded BEFORE the wake-up is sent, because that record is what lets the destination accept the dispatcher as a sender.
  */
-export async function retryDelivery(manifest: BootstrapManifest, source: AgentLaunch, destination: AgentLaunch, deps: RecoveryDeps, succession?: SuccessionRecord): Promise<RecoveryReport> {
+async function retryEscalationFailureDelivery(manifest: BootstrapManifest, loop: ReviewLoop, esc: EscalationRecord, deps: RecoveryDeps): Promise<RecoveryReport> {
+	const dir = manifest.session_dir;
+	const now = deps.now ?? Date.now;
+	const closed = runClosedReason(manifest);
+	const before = assessEscalationFailureHandoff(manifest, loop, esc, now());
+	const refuse = (why: string): RecoveryReport => ({ task_id: manifest.task_id, action: "retry_delivery", assessments: [before], refused: why, next_steps: before.verdict === "retry_delivery" ? [] : before.next_steps });
+	if (closed) return refuse(`${closed}; recovery is not attempted for a closed run. Nothing was sent`);
+	if (before.verdict !== "retry_delivery") return refuse(`${before.reason}. Nothing was sent`);
+	const sourceInstance = esc.trigger_instance_id ?? esc.target;
+	const fbAttemptId = `${esc.fallback_instance_id}.${esc.fallback_attempt}`;
+	const destinationConfig = parseWorkerConfig(readJson<unknown>(join(dir, `${esc.fallback_instance_id}.config.json`)));
+	const caps = (deps.resolveCapabilities ?? resolveRunnerCapabilities)(destinationConfig);
+	const direct = Boolean(caps?.direct_coms_handoff && (!deps.senderSession || !deps.wake));
+	if (!direct && !deps.senderSession) return refuse("the dispatcher has no Coms identity in this session, so the fallback could not verify a message from it (load Coms in this session). Nothing was sent");
+	if (!direct && !deps.wake) return refuse("no way to attempt a Coms wake-up from this session (Coms is not available). Nothing was sent");
+	const senderSession = deps.senderSession ?? `bootstrap-dispatcher-${manifest.task_id}`;
+	const offerPath = handoffOfferPath(dir, fbAttemptId, sourceInstance);
+	const existing = existsSync(offerPath);
+	const offer = writeEscalationFailureOffer(dir, loop, esc, new Date(now()).toISOString());
+	const recoveryFile = handoffRecoveryPath(dir, fbAttemptId, sourceInstance);
+	const existingRecovery = existsSync(recoveryFile) ? parseHandoffRecovery(readJson<unknown>(recoveryFile)) : undefined;
+	const prompt = escalationFailureNotification(manifest.token, manifest.task_id, offer);
+	const { delivery, comsError, paneResult, retry } = await sendAndRecordRecoveryWake({
+		manifest, deps, offer, existingOffer: existing, recoveryFile, existingRecovery,
+		sourceInstance,
+		destInstance: esc.fallback_instance_id,
+		destAttemptId: fbAttemptId,
+		destNodeId: loop.on_reject,
+		destConfig: destinationConfig,
+		caps, direct: Boolean(direct), senderSession, prompt,
+		sourceScope: sourceInstance,
+		now,
+	});
+	const after = assessEscalationFailureHandoff(manifest, loop, esc, now());
+	return {
+		task_id: manifest.task_id,
+		action: "retry_delivery",
+		assessments: [after],
+		delivery,
+		next_steps: deliveryNextSteps({
+			delivery, handoffId: offer.handoff_id, destLabel: esc.fallback_instance_id,
+			comsError, paneResult, retryError: retry.error,
+		}),
+	};
+}
+
+export async function retryDelivery(manifest: BootstrapManifest, source: AgentLaunch, destination: AgentLaunch, deps: RecoveryDeps, succession?: SuccessionRecord, escalationFailure?: { loop: ReviewLoop; escalation: EscalationRecord }): Promise<RecoveryReport> {
 	if (succession) return retryNodeSuccessionDelivery(manifest, succession, deps);
+	if (escalationFailure) return retryEscalationFailureDelivery(manifest, escalationFailure.loop, escalationFailure.escalation, deps);
 	const dir = manifest.session_dir;
 	const now = deps.now ?? Date.now;
 	const closed = runClosedReason(manifest);

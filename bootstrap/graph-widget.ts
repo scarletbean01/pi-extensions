@@ -54,10 +54,21 @@ function recordedTime({ manifest, agents }: RunStatus): number {
 	return Number.isFinite(latest) ? latest : Date.parse(manifest.updated_at);
 }
 
-function liveGraph({ manifest, agents, outcome, pending, worker_errors, delivery_errors }: RunStatus, observedAt: number): GraphViewModel {
+function liveGraph({ manifest, agents, outcome, pending, worker_errors, delivery_errors, escalation }: RunStatus, observedAt: number): GraphViewModel {
 	const byInstance = new Map(agents.map(agent => [agent.instance_id, agent]));
 	const decisionInstances = new Set(manifest.review_plan?.loops.map(loop => loop.reviewer));
 	const cleaned = manifest.status === "cleaned";
+	const fallbackSummary = escalation
+		? (() => {
+			const ladderText = escalation.fallback_model_ladder?.length
+				? escalation.fallback_model_ladder.map(r => `${r.model}${r.thinking ? `:${r.thinking}` : ""} x${r.tries}`).join(", ")
+				: escalation.fallback_model;
+			const activeText = escalation.fallback_current_model && escalation.fallback_ladder_total_rungs
+				? ` [${escalation.fallback_current_model} ${escalation.fallback_ladder_try ?? 1}/${escalation.fallback_ladder_rung_tries ?? 1} · rung ${escalation.fallback_ladder_rung ?? 1}/${escalation.fallback_ladder_total_rungs}]`
+				: "";
+			return `fallback ${escalation.fallback_persona}${ladderText ? ` (${ladderText})` : ""}${activeText}`;
+		})()
+		: undefined;
 	return {
 		mode: "live",
 		runId: manifest.task_id,
@@ -67,6 +78,7 @@ function liveGraph({ manifest, agents, outcome, pending, worker_errors, delivery
 		elapsedMs: observedAt - Date.parse(manifest.created_at),
 		pendingCount: pending.length,
 		errorCount: worker_errors.length + delivery_errors.length + outcome.counts.failed,
+		...(fallbackSummary ? { fallbackSummary } : {}),
 		nodes: manifest.pane_manifest.map(entry => {
 			const agent = byInstance.get(entry.instance_id)!;
 			const parents = inboundEdgesOf(entry).map(id => byInstance.get(id)).filter(parent => parent !== undefined);

@@ -24,14 +24,14 @@ import type { HostBackendName } from "./host-backend.ts";
 import { assertLaunchTimeEvidencePinned, launchTimeEvidenceFingerprintFields, summarizeLaunchTimeEvidence } from "./launch-evidence.ts";
 import { pinFactoryKnowledgeToSession } from "./knowledge.ts";
 import type { PreviousRunReport } from "./restart-report.ts";
-import { effectiveAllowedSkills, isProjectTrustedInStore, modelMatches } from "./model-utils.ts";
+import { effectiveAllowedSkills, isProjectTrustedInStore, modelMatches, type ResolvedModelRung } from "./model-utils.ts";
 import { WORKSPACE_STRATEGY } from "./ownership.ts";
 import { DEFAULT_WRITE_SCOPE_MODE } from "./write-scope.ts";
 import {
 	assertManagedSessionParent, replayPlanMismatchError, requiredString, validateRequiredArtifactPaths,
 	type PreparedLaunchData, type PreparedPlan, type ResolvedNodeIsolation, type RetainedFactoryDefinition,
 } from "./planning.ts";
-import { attemptKey, fallbackAttemptNumber, fallbackInstanceForTarget, type ReviewLoop, type ReviewPlan } from "./review-loop.ts";
+import { attemptKey, attemptNumber, fallbackAttemptNumber, fallbackInstanceForTarget, readEscalation, type ReviewLoop, type ReviewPlan } from "./review-loop.ts";
 import { readBoundSuccessionSpec, successionRecordPath, type BoundSuccessionSpec, type SuccessionRecord } from "./succession-store.ts";
 import { ladderSpecsPath, type BoundLadderSpecs } from "./ladder-state.ts";
 import { personaContentSha256 } from "./planning.ts";
@@ -64,6 +64,7 @@ export interface BoundFallbackSpec {
 	system_prompt_sha256: string;
 	model: string;
 	thinking?: string;
+	model_ladder?: ResolvedModelRung[];
 	tools: string[];
 	extensions: string[];
 	allowed_skills?: string[];
@@ -121,6 +122,9 @@ export function readBoundFallbackSpec(
 	}
 	if (loop.fallback.allowed_skills !== undefined && JSON.stringify(raw.allowed_skills ?? null) !== JSON.stringify(loop.fallback.allowed_skills)) {
 		throw new Error(`Bound fallback specification allowed_skills mismatch for ${loop.target}`);
+	}
+	if (loop.fallback.model_ladder !== undefined && JSON.stringify(raw.model_ladder ?? null) !== JSON.stringify(loop.fallback.model_ladder)) {
+		throw new Error(`Bound fallback specification model_ladder mismatch for ${loop.target}`);
 	}
 	return raw as unknown as BoundFallbackSpec;
 }
@@ -356,6 +360,7 @@ function prepareBoundAgentWorkerLaunch<TSpec extends {
 	system_prompt: string;
 	model: string;
 	thinking?: string;
+	model_ladder?: ResolvedModelRung[];
 	tools: string[];
 	allowed_skills?: string[];
 	inherit_extensions: boolean;
@@ -377,6 +382,9 @@ function prepareBoundAgentWorkerLaunch<TSpec extends {
 	successor?: string;
 	handoffProtocol?: 1;
 	successionBinding?: WorkerConfig["succession"];
+	/** Override inherited model ladder (`null` = force no ladder; array = use this ladder). */
+	modelLadderOverride?: ResolvedModelRung[] | null;
+	escalationTrigger?: "rejection" | "failure" | "unreachable";
 	inputAttemptId?: string;
 	durable?: boolean;
 }): { entry: AgentLaunch; launcher: string; nodeEnvironment: Record<string, string>; spec: TSpec; config: WorkerConfig } {
@@ -407,7 +415,9 @@ function prepareBoundAgentWorkerLaunch<TSpec extends {
 		persona_name: targetConfig.persona_name,
 		attempt_id: manifest.review_plan ? targetInputKey : (targetConfig.attempt_id ?? targetInputKey),
 	});
-	const targetEntry = manifest.pane_manifest.find(item => item.instance_id === rootInstanceId);
+	const fbLoop = manifest.review_plan?.loops.find(l => l.fallback?.instance_id === rootInstanceId);
+	const targetEntry = manifest.pane_manifest.find(item => item.instance_id === rootInstanceId)
+		?? (fbLoop ? manifest.pane_manifest.find(item => item.instance_id === fbLoop.target) : undefined);
 	if (!targetEntry) throw new Error(`Missing manifest entry for target ${rootInstanceId}`);
 	const entry: AgentLaunch = {
 		...targetEntry,
@@ -430,6 +440,9 @@ function prepareBoundAgentWorkerLaunch<TSpec extends {
 	if (upstreamContracts[rootInstanceId] && !upstreamContracts[successorInstanceId]) {
 		upstreamContracts[successorInstanceId] = upstreamContracts[rootInstanceId];
 	}
+	const effectiveLadder = params.modelLadderOverride === null
+		? undefined
+		: params.modelLadderOverride ?? targetConfig.model_ladder;
 	const successorConfig: WorkerConfig = {
 		...targetConfig,
 		instance_id: successorInstanceId,
@@ -443,11 +456,16 @@ function prepareBoundAgentWorkerLaunch<TSpec extends {
 		successor: params.successor ?? targetConfig.successor,
 		...(params.handoffProtocol !== undefined ? { handoff_protocol: params.handoffProtocol } : {}),
 		...(params.successionBinding !== undefined ? { succession: params.successionBinding } : {}),
-		...(targetConfig.model_ladder ? { model_ladder: targetConfig.model_ladder, retain_hold_on_failure: true } : {}),
+		...(params.escalationTrigger !== undefined ? { escalation_trigger: params.escalationTrigger } : {}),
+		...(effectiveLadder ? { model_ladder: effectiveLadder, retain_hold_on_failure: true } : {}),
 		...(targetConfig.ladder_budget ? { ladder_budget: targetConfig.ladder_budget } : {}),
 		startup_message: `bootstrap-start:${manifest.token}:${successorInstanceId}`,
 		...(Object.keys(upstreamContracts).length > 0 ? { upstream_contracts: upstreamContracts } : {}),
 	};
+	if (params.modelLadderOverride === null) {
+		delete successorConfig.model_ladder;
+		delete successorConfig.retain_hold_on_failure;
+	}
 	if (params.successionBinding) {
 		delete successorConfig.predecessor;
 		delete successorConfig.predecessor_attempt;
@@ -512,7 +530,40 @@ export function prepareFallbackWorkerLaunch(params: {
 }): { entry: AgentLaunch; launcher: string; nodeEnvironment: Record<string, string>; spec: BoundFallbackSpec; config: WorkerConfig } {
 	const { manifest, loop, extensionDir, env, home, hostBackend, durable = false } = params;
 	const spec = readBoundFallbackSpec(manifest.session_dir, loop, manifest.task_id, manifest.token);
-	const fallbackAttempt = fallbackAttemptNumber(loop);
+	const esc = readEscalation(manifest.session_dir, manifest.task_id, loop);
+	const fallbackAttempt = esc?.fallback_attempt ?? fallbackAttemptNumber(loop);
+	const isFailureTrigger = esc?.trigger_kind === "failure" || esc?.trigger_kind === "unreachable";
+	const predecessor = isFailureTrigger
+		? (esc!.trigger_instance_id ?? loop.target)
+		: loop.reviewer;
+	const predecessorAttempt = isFailureTrigger
+		? attemptNumber(esc!.trigger_builder_attempt_id)
+		: (esc?.trigger_attempt ?? (loop.max_revisions + 1));
+	if (spec.model_ladder?.length) {
+		const boundLadder: BoundLadderSpecs = {
+			version: 1,
+			run_id: manifest.task_id,
+			token: manifest.token,
+			node_id: spec.target_node_id,
+			root_instance_id: spec.fallback_instance_id,
+			persona_name: spec.persona_name,
+			persona_file: spec.persona_file,
+			...(spec.persona_source !== undefined ? { persona_source: spec.persona_source } : {}),
+			persona_content_sha256: spec.persona_content_sha256,
+			system_prompt: spec.system_prompt,
+			system_prompt_sha256: spec.system_prompt_sha256,
+			rungs: spec.model_ladder.map(rung => ({ ...rung })),
+			tools: [...spec.tools],
+			extensions: [...spec.extensions],
+			...(spec.allowed_skills !== undefined ? { allowed_skills: [...spec.allowed_skills] } : {}),
+			inherit_extensions: spec.inherit_extensions,
+			inherit_mcp: spec.inherit_mcp,
+			inherit_skills: spec.inherit_skills,
+			context_files: spec.context_files,
+			coms_extension: spec.coms_extension,
+		};
+		atomicJson(ladderSpecsPath(manifest.session_dir, spec.fallback_instance_id), boundLadder, durable);
+	}
 	return prepareBoundAgentWorkerLaunch({
 		manifest,
 		rootInstanceId: loop.target,
@@ -523,9 +574,11 @@ export function prepareFallbackWorkerLaunch(params: {
 		env,
 		home,
 		hostBackend,
-		predecessor: loop.reviewer,
-		predecessorAttempt: loop.max_revisions + 1,
+		predecessor,
+		predecessorAttempt,
 		successor: loop.reviewer,
+		modelLadderOverride: spec.model_ladder?.length ? spec.model_ladder : null,
+		...(esc?.trigger_kind !== undefined ? { escalationTrigger: esc.trigger_kind } : {}),
 		durable,
 	});
 }
@@ -651,7 +704,8 @@ export async function executePreparedLaunch(
 			const runner_kinds = [...new Set(mapped.map(({ node }) => node.kind ?? "agent"))];
 			const activeLanes = decisionPlan || runner_kinds.includes("delegate") ? lanes : undefined;
 			const delegateEnvelope = runner_kinds.includes("delegate") ? { runner_kinds, runner_extensions: DELEGATE_EXTENSIONS } : {};
-			const hasModelLadder = mapped.some(entry => entry.modelLadder !== undefined);
+			const hasModelLadder = mapped.some(entry => entry.modelLadder !== undefined)
+				|| [...(prepared.fallbackSpecs?.values() ?? [])].some(spec => spec.modelLadder !== undefined);
 			const manifestVersion = resolveRecordVersion({
 				hasModelLadder,
 				hasDelegate: runner_kinds.includes("delegate"),
@@ -787,6 +841,7 @@ export async function executePreparedLaunch(
 					system_prompt_sha256: spec.systemPromptSha256,
 					model: spec.resolvedModel.model,
 					...(spec.resolvedModel.thinking !== undefined ? { thinking: spec.resolvedModel.thinking } : {}),
+					...(spec.modelLadder ? { model_ladder: spec.modelLadder.map(rung => ({ ...rung })) } : {}),
 					tools: parseToolList(spec.def.tools),
 					extensions: [...spec.extensions],
 					...(effectiveAllowedSkills(spec.def.allowedSkills, spec.isolation) !== undefined ? { allowed_skills: effectiveAllowedSkills(spec.def.allowedSkills, spec.isolation) } : {}),

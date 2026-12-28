@@ -498,19 +498,19 @@ test("direct review loops accept ladders while Factory publication remains refus
 		/cannot set max_revisions.*model ladder/i,
 	);
 
-	// Combining a ladder builder with decision.fallback is refused until ticket 10.
-	assert.throws(
-		() => f.service.plan({
-			topology: "chain",
-			task: "Loop builder ladder with fallback",
-			project_cwd: f.cwd,
-			agents: [
-				{ node_id: "build", persona: "climber", sub_task: "build" },
-				{ node_id: "review", persona: "reviewer", sub_task: "review", decision: { on_reject: "build", structured_review: true, fallback: { persona: "implementer" } } },
-			],
-		}, model),
-		/combining a ladder builder.*decision\.fallback/i,
-	);
+	// Combining a ladder builder with decision.fallback is accepted (ticket 10).
+	const ladderWithFallback = f.service.plan({
+		topology: "chain",
+		task: "Loop builder ladder with fallback",
+		project_cwd: f.cwd,
+		agents: [
+			{ node_id: "build", persona: "climber", sub_task: "build" },
+			{ node_id: "review", persona: "reviewer", sub_task: "review", decision: { on_reject: "build", structured_review: true, fallback: { persona: "implementer" } } },
+		],
+	}, model);
+	assert.equal(ladderWithFallback.agents[1]!.decision?.fallback?.persona, "implementer");
+	// climber has 3 tries (max_revisions = 2), single-model fallback adds 2 attempts => 2 + 2*2 + 2 = 8.
+	assert.equal(ladderWithFallback.worst_case_attempts, 8);
 
 	// A reviewer ladder adds its own extra tries without replacing the builder's revision limit.
 	const reviewerLadder = f.service.plan({
@@ -525,24 +525,24 @@ test("direct review loops accept ladders while Factory publication remains refus
 	assert.equal(reviewerLadder.worst_case_attempts, 8);
 	assert.equal(reviewerLadder.agents[1]?.decision?.max_revisions, 2);
 
-	// Ladder persona as fallback persona is refused.
-	assert.throws(
-		() => f.service.plan({
-			topology: "chain",
-			task: "Loop fallback ladder",
-			project_cwd: f.cwd,
-			agents: [
-				{ node_id: "build", persona: "implementer", sub_task: "build" },
-				{
-					node_id: "review",
-					persona: "reviewer",
-					sub_task: "review",
-					decision: { on_reject: "build", structured_review: true, fallback: { persona: "climber" } },
-				},
-			],
-		}, model),
-		/fallback.*not yet supported on fallback personas/i,
-	);
+	// Ladder persona as fallback persona is accepted (ticket 10) and reserves 2 * fallback tries.
+	const fallbackLadder = f.service.plan({
+		topology: "chain",
+		task: "Loop fallback ladder",
+		project_cwd: f.cwd,
+		agents: [
+			{ node_id: "build", persona: "implementer", sub_task: "build" },
+			{
+				node_id: "review",
+				persona: "reviewer",
+				sub_task: "review",
+				decision: { on_reject: "build", structured_review: true, fallback: { persona: "climber" } },
+			},
+		],
+	}, model);
+	assert.equal(fallbackLadder.agents[1]?.decision?.fallback?.model_ladder?.length, 2);
+	// built-in default maxRevisions = 3, climber = 3 tries (2*3 = 6 attempts) => 2 + 3*2 + 6 = 14.
+	assert.equal(fallbackLadder.worst_case_attempts, 14);
 
 	// Factory publication refuses ladder persona outside a loop.
 	assert.throws(

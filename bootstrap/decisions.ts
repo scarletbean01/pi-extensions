@@ -1,8 +1,10 @@
 /** Planning for decisions in node-form chains and the limits that bound their loops. */
 import type { GenerateRequest, PlannedNode } from "./lifecycle.ts";
+import type { ResolvedModelRung } from "./model-utils.ts";
 import { resolveRunnerCapabilities } from "./node-runner-capabilities.ts";
 import type { NodeRunnerCapabilities } from "./node-runner-contract.ts";
 import { pathsOverlap } from "./ownership.ts";
+import { fallbackTriesOf } from "./review-plan.ts";
 import { isRecord, NODE_ID_PATTERN, nonEmpty } from "./session-store.ts";
 
 export const DEFAULT_DECISION_FIELD = "verdict";
@@ -22,6 +24,8 @@ export interface PlannedFallback {
 	persona_content_sha256?: string;
 	model?: string;
 	thinking?: string;
+	/** Resolved model ladder when the fallback persona declares `models:`. */
+	model_ladder?: ResolvedModelRung[];
 	tools?: string[];
 	extensions?: string[];
 	allowed_skills?: string[];
@@ -63,7 +67,7 @@ export function computeLoopAndFallbackBudget(
 ): number {
 	let total = 0;
 	for (const decision of decisions) {
-		total += decision.max_revisions * decision.loop_body.length + (decision.fallback !== undefined ? 2 : 0);
+		total += decision.max_revisions * decision.loop_body.length + 2 * fallbackTriesOf(decision.fallback);
 	}
 	return total;
 }
@@ -335,9 +339,6 @@ export function planDecisions(
 		for (const id of loop_body) inLoop.add(id);
 		const builderLadderTotal = options?.builderLadderTries?.get(targetNode.node_id);
 		if (fallbackPersona !== undefined) {
-			if (builderLadderTotal !== undefined) {
-				throw new Error(`Node ${node.node_id}: combining a ladder builder (${targetNode.node_id}) with decision.fallback is not yet supported`);
-			}
 			if (!resolveCapabilities(targetNode)?.persona_fallback) {
 				throw new Error(`Node ${node.node_id}: decision.fallback target ${targetNode.node_id} cannot be a ${targetNode.kind ?? "agent"} node`);
 			}
@@ -461,9 +462,10 @@ export function planDecisions(
 	const total = resolveLimit("maxTotalAttempts", "max_total_attempts", request.max_total_attempts, derivedTotal);
 	if (fallbackDecisions.length === 1) {
 		const fd = fallbackDecisions[0]!;
-		const minRequired = nodes.length + fd.max_revisions * fd.loop_body.length + 2;
+		const fbTries = fallbackTriesOf(fd.fallback);
+		const minRequired = nodes.length + fd.max_revisions * fd.loop_body.length + 2 * fbTries;
 		if (total.value < minRequired) {
-			throw new Error(`max_total_attempts (${total.value} from ${total.source}) cannot cover initial attempts, loop revisions, and the fallback pass (${minRequired} required)`);
+			throw new Error(`max_total_attempts (${total.value} from ${total.source}) cannot cover initial attempts, loop revisions, and the fallback attempts (${minRequired} required)`);
 		}
 	}
 	return { decisions, max_total_attempts: total.value, max_total_attempts_source: total.source };

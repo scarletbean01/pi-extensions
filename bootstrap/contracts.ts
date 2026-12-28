@@ -1154,9 +1154,12 @@ export function readBoundedInput(params: {
 		// so the reviewer never learns which model produced the work.
 		const callerRoot = config.succession?.root_instance_id ?? config.instance_id;
 		const callerLoop = reviewLoopFor(config.review_plan, callerRoot);
+		const targetRoot = resolveLadderRootInstance(config.session_dir, config.task_id, targetInstance);
 		const hideModelFromReviewer = Boolean(
-			callerLoop && callerLoop.builder_ladder_tries !== undefined && callerLoop.reviewer === callerRoot &&
-			resolveLadderRootInstance(config.session_dir, config.task_id, targetInstance) === callerLoop.target
+			callerLoop && callerLoop.reviewer === callerRoot &&
+			((callerLoop.builder_ladder_tries !== undefined && targetRoot === callerLoop.target) ||
+				((callerLoop.builder_ladder_tries !== undefined || Boolean(callerLoop.fallback?.model_ladder?.length)) &&
+					callerLoop.fallback?.instance_id !== undefined && targetRoot === callerLoop.fallback.instance_id))
 		);
 		const effectiveBuf = hideModelFromReviewer && isRecord(parsed) && "usage" in parsed
 			? (() => {

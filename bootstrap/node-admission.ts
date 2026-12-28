@@ -132,7 +132,9 @@ export function predecessorExpectation(config: WorkerConfig): CompletionExpectat
 export function sourceRecord(config: WorkerConfig, sourceInstanceId: string, sourceAttempt?: number): { completion?: WorkerCompletion; disposition?: Disposition } {
 	const srcLoop = reviewLoopFor(config.review_plan, sourceInstanceId);
 	const sameLoopLadder = Boolean(srcLoop && srcLoop === ownLoop(config) &&
-		((srcLoop.target === sourceInstanceId && srcLoop.builder_ladder_tries !== undefined) || srcLoop.member_ladders?.includes(sourceInstanceId)));
+		((srcLoop.target === sourceInstanceId && srcLoop.builder_ladder_tries !== undefined) ||
+			srcLoop.member_ladders?.includes(sourceInstanceId) ||
+			(srcLoop.fallback?.instance_id === sourceInstanceId && Boolean(srcLoop.fallback.model_ladder?.length))));
 	const ladderSource = sameLoopLadder
 		? { state: "not_ladder" as const }
 		: resolveLadderPredecessorSource(config.session_dir, config.task_id, sourceInstanceId);
@@ -365,7 +367,9 @@ export function resolveSourceInfo(config: WorkerConfig, srcId: string, srcAttemp
 } | undefined {
 	const srcLoop = reviewLoopFor(config.review_plan, srcId);
 	const sameLoopLadder = Boolean(srcLoop && srcLoop === ownLoop(config) &&
-		((srcLoop.target === srcId && srcLoop.builder_ladder_tries !== undefined) || srcLoop.member_ladders?.includes(srcId)));
+		((srcLoop.target === srcId && srcLoop.builder_ladder_tries !== undefined) ||
+			srcLoop.member_ladders?.includes(srcId) ||
+			(srcLoop.fallback?.instance_id === srcId && Boolean(srcLoop.fallback.model_ladder?.length))));
 	if (sameLoopLadder) {
 		const attNum = srcAttempt ?? config.predecessor_attempt ?? 1;
 		const resolved = resolveLadderAttemptRecord(config.session_dir, config.task_id, srcId, attNum, Boolean(config.review_plan));

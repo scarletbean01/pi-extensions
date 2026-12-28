@@ -8,6 +8,7 @@
 import { handoffClaimPath, latestReviewAttempt, uncertainEscalationReason, uncertainNodeSuccessionReason } from "./handoff.ts";
 import { readNodeSuccessions, successionOutcomeKey, successorExitedWithoutOutcome } from "./succession-store.ts";
 import { readLadderFinal } from "./ladder-state.ts";
+import { resolveLadderNodeSpeaker } from "./ladder-speaker.ts";
 import type { LaneConfig } from "./lanes.ts";
 import { attemptClaimedOrStarted, attemptKey, attemptNumber, isFallbackInstance, readEscalation, readFinalization, readLoopTransition, reviewLoopFor, type ReviewPlan } from "./review-loop.ts";
 import { existsSync, readdirSync, realpathSync } from "node:fs";
@@ -613,9 +614,19 @@ export function evaluateOwnershipDependencies(params: {
 				}
 				const escalation = loop.fallback?.instance_id ? readEscalation(sessionDir, taskId, loop) : undefined;
 				if (escalation) {
-					const fbAttKey = `${escalation.fallback_instance_id}.${escalation.fallback_attempt}`;
+					const fbSpeaker = resolveLadderNodeSpeaker(sessionDir, taskId, escalation.fallback_instance_id);
+					const fbInst = fbSpeaker.state === "done"
+						? fbSpeaker.final.last_instance_id
+						: fbSpeaker.state === "waiting"
+							? fbSpeaker.active_instance_id
+							: escalation.fallback_instance_id;
+					const fbAttKey = fbSpeaker.state === "done"
+						? fbSpeaker.final.last_key
+						: fbSpeaker.state === "waiting" && fbSpeaker.active_attempt_id
+							? fbSpeaker.active_attempt_id
+							: `${escalation.fallback_instance_id}.${escalation.fallback_attempt}`;
 					const fbErrorFile = join(sessionDir, `${fbAttKey}.error.json`);
-					const fbReadyFile = readyPath(sessionDir, escalation.fallback_instance_id);
+					const fbReadyFile = readyPath(sessionDir, fbInst);
 					let fbExitedWithoutOutcome = false;
 					if (!existsSync(resultPath(sessionDir, fbAttKey)) && !existsSync(dispositionPath(sessionDir, fbAttKey)) && existsSync(fbReadyFile)) {
 						try {

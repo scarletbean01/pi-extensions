@@ -1,5 +1,6 @@
 /** Child-only extension: bind the exact persona, acknowledge readiness, and persist/route results. */
-import { attemptAuthorized, attemptKey, attemptNumber, claimLoopMemberSuccession, commitEscalation, deadLoopMembers, finalizeMemberAfterDecision, finalizeReview, isFallbackInstance, readEscalation, readFinalization, reserveRevision, revisionCapacity, revisionSourceForAttempt, reviewLoopFor, reviewRoutes, reviewVerdict, settleReviewFailure, updateEscalation } from "./review-loop.ts";
+import { attemptAuthorized, attemptKey, attemptNumber, claimLoopMemberSuccession, commitEscalation, deadLoopMembers, finalizeMemberAfterDecision, finalizeReview, isFallbackInstance, readEscalation, readFinalization, reserveRevision, revisionCapacity, revisionExhaustionReason, revisionSourceForAttempt, reviewLoopFor, reviewRoutes, reviewVerdict, settleReviewFailure, updateEscalation } from "./review-loop.ts";
+import { evaluateEscalationFailureOffer } from "./handoff.ts";
 import { successionGroupSettled, updateNodeSuccession } from "./succession-store.ts";
 import { collectLadderAttempts, evaluateBuilderRejectionStep, ladderFinalPath, loadLoopReviewHistory, loopAllowsStandingPartial, readNodeCancelCause, readRootWorkerConfigSafe, resolveLadderNodeSpeaker, workerLadderNextStep, writeBuilderLadderFinalFromReview, writeLadderFinal } from "./ladder-state.ts";
 import { resolveBuilderAttemptRecord, resolveLadderRootInstance } from "./ladder-speaker.ts";
@@ -698,7 +699,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		else settleCheckoutObservation(cfg);
 		try {
 			const fbLoop = ownLoop(cfg);
-			if (isFallbackInstance(fbLoop, cfg.instance_id) && readEscalation(cfg.session_dir, cfg.task_id, fbLoop)) {
+			if (isFallbackInstance(fbLoop, cfg.instance_id) && readEscalation(cfg.session_dir, cfg.task_id, fbLoop) && (writerMaySurvive || !cfg.model_ladder?.length)) {
 				updateEscalation(cfg.session_dir, cfg.task_id, fbLoop, () => ({
 					phase: writerMaySurvive ? "uncertain" : "failed",
 					error: message,
@@ -1783,12 +1784,14 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						const src = revisionSourceForAttempt(config.session_dir, config.task_id, loop, config.instance_id, nextAttempt, config.predecessor);
 						let revPred = src.predecessor;
 						let revPredAttempt = src.predecessor_attempt;
-						if (loop.builder_ladder_tries !== undefined && (revPred === loop.target || (!revPred && config.predecessor === loop.target))) {
-							const offerFile = handoffOfferPath(incoming.session_dir, attemptKey(incoming.review_plan, incoming.instance_id, nextAttempt), loop.target);
+						if ((loop.builder_ladder_tries !== undefined && (revPred === loop.target || (!revPred && config.predecessor === loop.target))) ||
+							(loop.fallback?.model_ladder?.length && revPred === loop.fallback.instance_id)) {
+							const srcInst = revPred ?? loop.target;
+							const offerFile = handoffOfferPath(incoming.session_dir, attemptKey(incoming.review_plan, incoming.instance_id, nextAttempt), srcInst);
 							if (existsSync(offerFile)) {
 								try {
 									const offer = parseHandoffOffer(readJson<unknown>(offerFile));
-									revPred = loop.target;
+									revPred = srcInst;
 									revPredAttempt = attemptNumber(offer.source.attempt_id);
 								} catch { /* validated below */ }
 							}
@@ -2075,12 +2078,14 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				const src = revisionSourceForAttempt(config.session_dir, config.task_id, loop, config.instance_id, nextAttempt, config.predecessor);
 				let revPred = src.predecessor;
 				let revPredAttempt = src.predecessor_attempt;
-				if (loop.builder_ladder_tries !== undefined && (revPred === loop.target || (!revPred && config.predecessor === loop.target))) {
-					const offerFile = handoffOfferPath(incoming.session_dir, attemptKey(incoming.review_plan, incoming.instance_id, nextAttempt), loop.target);
+				if ((loop.builder_ladder_tries !== undefined && (revPred === loop.target || (!revPred && config.predecessor === loop.target))) ||
+					(loop.fallback?.model_ladder?.length && revPred === loop.fallback.instance_id)) {
+					const srcInst = revPred ?? loop.target;
+					const offerFile = handoffOfferPath(incoming.session_dir, attemptKey(incoming.review_plan, incoming.instance_id, nextAttempt), srcInst);
 					if (existsSync(offerFile)) {
 						try {
 							const offer = parseHandoffOffer(readJson<unknown>(offerFile));
-							revPred = loop.target;
+							revPred = srcInst;
 							revPredAttempt = attemptNumber(offer.source.attempt_id);
 						} catch { /* validated below */ }
 					}
@@ -2434,6 +2439,44 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				recordFailure(`Succession admission failed: ${errorMessage(error)}`, incoming);
 				ctx.shutdown(); return;
 			}
+		} else if (incoming.predecessor && isFallbackInstance(loop, incoming.instance_id) && incoming.predecessor !== loop.reviewer && (incoming.escalation_trigger === "failure" || incoming.escalation_trigger === "unreachable") && !completed) {
+			try {
+				const inbound = event.messageType === "custom" ? normalizeInboundMessage(event.message) : undefined;
+				if (!inbound || !isHandoffInbound(inbound) || typeof inbound.content !== "string" || !inbound.content.includes("bootstrap-handoff:")) { admitted = wasAdmitted; ctx.abort(); return; }
+				const decision = evaluateEscalationFailureOffer({ config: incoming, loop, content: inbound.content });
+				if (decision.outcome === "duplicate") { admitted = wasAdmitted; ctx.abort(); return; }
+				if (decision.outcome === "reject") {
+					try { recordHandoffRejection(incoming, decision.rejection); } catch { /* project storage unavailable */ }
+					ctx.abort();
+					if (decision.rejection.severity === "integrity") { admitted = false; recordFailure(`Escalation handoff rejected: ${decision.rejection.reason}`, incoming); ctx.shutdown(); }
+					else admitted = wasAdmitted;
+					return;
+				}
+				const sourceInstance = decision.record.trigger_instance_id ?? loop.target;
+				const claimFile = handoffClaimPath(incoming.session_dir, attemptKey(incoming.review_plan, incoming.instance_id, attemptNumber(incoming.attempt_id)), sourceInstance);
+				const claimRecord = {
+					version: 1 as const,
+					handoff_id: decision.offer.handoff_id,
+					state: "accepted" as const,
+					run_id: incoming.task_id,
+					source: { ...decision.offer.source, session_id: "dispatcher" },
+					destination: decision.offer.destination,
+					input_digest: decision.input_digest,
+					offer: "matched" as const,
+					accepted_at: new Date().toISOString(),
+					delivered_by: "dispatcher" as const,
+				};
+				if (!publishExclusive(claimFile, JSON.stringify(claimRecord, null, 2) + "\n", Boolean(incoming.factory_managed))) {
+					admitted = wasAdmitted; ctx.abort(); return;
+				}
+				acceptedHandoff = { handoff_id: decision.offer.handoff_id, input_digest: decision.input_digest };
+				rememberClaim([decision.offer.handoff_id], inbound);
+				updateEscalation(incoming.session_dir, incoming.task_id, loop, () => ({ phase: "admitted" }));
+			} catch (error) {
+				ctx.abort();
+				recordFailure(`Escalation admission failed: ${errorMessage(error)}`, incoming);
+				ctx.shutdown(); return;
+			}
 		} else if (incoming.predecessor && (!completed || revising)) {
 			try {
 				const inbound = event.messageType === "custom" ? normalizeInboundMessage(event.message) : undefined;
@@ -2442,8 +2485,32 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				const content = inbound.content;
 				const paneWake = inbound.customType === "bootstrap-pane-wake";
 				let expectedSession: string | undefined;
-				const sourceLoop = reviewLoopFor(config.review_plan, incoming.predecessor);
+				let sourceLoop = reviewLoopFor(config.review_plan, incoming.predecessor);
+				// When the original builder exhausted before any review ran (trigger_attempt === 0), the reviewer's
+				// first inbound handoff comes from the persona fallback instead of loop.target.
+				if (!revising && loop && loop.reviewer === (config.succession?.root_instance_id ?? config.instance_id) && loop.fallback?.instance_id && incoming.predecessor === loop.target) {
+					try {
+						const esc = readEscalation(incoming.session_dir, incoming.task_id, loop);
+						if (esc && esc.fallback_attempt === attemptNumber(incoming.attempt_id)) {
+							const fbOfferFile = handoffOfferPath(incoming.session_dir, attemptKey(incoming.review_plan, incoming.instance_id, attemptNumber(incoming.attempt_id)), loop.fallback.instance_id);
+							if (existsSync(fbOfferFile)) {
+								const fbOffer = parseHandoffOffer(readJson<unknown>(fbOfferFile));
+								incoming = { ...incoming, predecessor: loop.fallback.instance_id, predecessor_attempt: attemptNumber(fbOffer.source.attempt_id) };
+								sourceLoop = loop;
+							}
+						}
+					} catch { /* validated below */ }
+				}
 				if (sourceLoop && sourceLoop === loop && sourceLoop.builder_ladder_tries !== undefined && sourceLoop.target === incoming.predecessor) {
+					const offerFile = handoffOfferPath(incoming.session_dir, attemptKey(incoming.review_plan, incoming.instance_id, attemptNumber(incoming.attempt_id)), incoming.predecessor);
+					if (existsSync(offerFile)) {
+						try {
+							const offer = parseHandoffOffer(readJson<unknown>(offerFile));
+							incoming = { ...incoming, predecessor_attempt: attemptNumber(offer.source.attempt_id) };
+						} catch { /* validated in evaluateHandoff */ }
+					}
+				}
+				if (sourceLoop && sourceLoop === loop && sourceLoop.fallback?.model_ladder?.length && sourceLoop.fallback.instance_id === incoming.predecessor) {
 					const offerFile = handoffOfferPath(incoming.session_dir, attemptKey(incoming.review_plan, incoming.instance_id, attemptNumber(incoming.attempt_id)), incoming.predecessor);
 					if (existsSync(offerFile)) {
 						try {
@@ -2475,7 +2542,9 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					if (!finalization) { admitted = wasAdmitted; ctx.abort(); return; }
 					incoming = { ...incoming, predecessor_attempt: attemptNumber(finalization.attempt_id) };
 				}
-				const sameLoopLadderBuilder = Boolean(sourceLoop && sourceLoop === loop && sourceLoop.builder_ladder_tries !== undefined && sourceLoop.target === incoming.predecessor);
+				const sameLoopLadderBuilder = Boolean(sourceLoop && sourceLoop === loop &&
+					((sourceLoop.builder_ladder_tries !== undefined && sourceLoop.target === incoming.predecessor) ||
+						(sourceLoop.fallback?.model_ladder?.length && sourceLoop.fallback.instance_id === incoming.predecessor)));
 				const ladderDone = !sameLoopLadderBuilder && Boolean(incoming.predecessor && readRootWorkerConfigSafe(config.session_dir, incoming.predecessor)?.model_ladder?.length);
 				predecessorPath = resultPath(config.session_dir, (ladderDone || sameLoopLadderBuilder) ? singleInfo.resultKey : predecessorKey(incoming));
 				// Coms only wakes this worker. The durable records decide whether the work may execute (handoff.ts): who sent it, whether it was
@@ -2748,8 +2817,11 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			} catch { /* warning-only observation best-effort */ }
 		}
 		const isFallbackWorker = isFallbackInstance(loop, config.instance_id);
+		const isFallbackFailureTrigger = isFallbackWorker
+			&& (config.escalation_trigger === "failure" || config.escalation_trigger === "unreachable")
+			&& config.predecessor !== loop.reviewer;
 		const builderRootForLoop = config.succession?.root_instance_id ?? config.instance_id;
-		const isFeedbackRevision = isLoopRevision && (builderRootForLoop === loop.target || isFallbackWorker);
+		const isFeedbackRevision = isLoopRevision && !isFallbackFailureTrigger && (builderRootForLoop === loop.target || isFallbackWorker);
 		const sourceNodeId = config.predecessor ? sourceNode(config, config.predecessor) : undefined;
 		const sourceAttemptId = config.predecessor ? predecessorKey(config) : undefined;
 		const rejectedReview = isFeedbackRevision ? attemptNumber(sourceAttemptId) : undefined;
@@ -2893,20 +2965,68 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					`\nPerform your assigned task and call bootstrap_complete${attemptScope}.`
 				).trim(),
 			}
-			: (revising || isFallbackWorker) && isLoopRevision
+			: isFallbackFailureTrigger || ((revising || isFallbackWorker) && isLoopRevision)
 			? {
 				customType: isFallbackWorker ? "bootstrap-fallback-assignment" : "bootstrap-revision-assignment",
 				display: true,
 				content: (isFallbackWorker
-					? `FALLBACK REVISION ASSIGNMENT — Attempt ${config.attempt_id} (planned escalation pass for node ${config.node_id})\n` +
-						`${identityLine(config)}\n` +
-						handoffLine +
-						wakeNote +
-						`The previous builder attempt (${prevAttemptId}) was rejected by ${sourceNodeId ?? loop.reviewer} (${sourceAttemptId ?? `${loop.reviewer}.${activeAttempt - 1}`}, ${loop.field}=${JSON.stringify(loop.reject)}) at the ordinary revision limit.\n` +
-						`Earlier completion messages do not satisfy ${config.attempt_id}. Inspect the current project checkout before editing (do not assume rollback; partial fixes may already be present).\n` +
-						peerDataBody +
-						historySection +
-						`\nAddress the required Blocker findings (any Advisory findings are optional and do not expand your assignment; resolving blockers does not waive required checks or guarantee approval), verify your changes against applicable checks, and call bootstrap_complete for attempt ${config.attempt_id}.`
+					? isFallbackFailureTrigger
+						? (() => {
+							const origCfg = readRootWorkerConfigSafe(config.session_dir, loop.target);
+							const origHistory = origCfg?.model_ladder?.length
+								? formatLadderAttemptHistory(collectLadderAttempts({
+									sessionDir: config.session_dir,
+									runId: config.task_id,
+									nodeId: origCfg.node_id,
+									personaName: origCfg.persona_name,
+									rootInstanceId: loop.target,
+									ladder: origCfg.model_ladder,
+									hasReviewPlan: true,
+									reviewPlan: config.review_plan,
+									version: config.version,
+									runLockHeld: true,
+								}).attempts)
+								: "";
+							const reviews = loadLoopReviewHistory(config.session_dir, config.task_id, loop, config.version);
+							return (
+								`FALLBACK ASSIGNMENT — Attempt ${config.attempt_id} (planned persona fallback for node ${config.node_id})\n` +
+								`${identityLine(config)}\n` +
+								handoffLine +
+								wakeNote +
+								`The original builder (${loop.target}) exhausted its model ladder (${config.escalation_trigger === "unreachable" ? "model unreachable" : "attempt failure"}).\n` +
+								`Earlier changes remain in the checkout and may be rewritten. Do not assume rollback.\n` +
+								(origHistory ? `\n${origHistory}\n` : "") +
+								(reviews ? `\n${reviews}\n` : "") +
+								`\nPerform the assignment for node ${config.node_id} and call bootstrap_complete for attempt ${config.attempt_id}.`
+							);
+						})()
+						: (() => {
+							const fbEsc = readEscalation(config.session_dir, config.task_id, loop);
+							const isInitialFallbackAfterEscalation = !fbEsc || activeAttempt === fbEsc.fallback_attempt;
+							if (!isInitialFallbackAfterEscalation) {
+								return `NEW REVISION ASSIGNMENT — Attempt ${config.attempt_id} (node ${config.node_id})\n` +
+									`${identityLine(config)}\n` +
+									handoffLine +
+									wakeNote +
+									`Your earlier attempt (${prevAttemptId}) was rejected by ${sourceNodeId ?? loop.reviewer} (${sourceAttemptId ?? `${loop.reviewer}.${rejectedReview ?? activeAttempt - 1}`}, ${loop.field}=${JSON.stringify(loop.reject)}).\n` +
+									`Earlier completion messages and bootstrap_complete calls in this conversation were for ${prevAttemptId} only and do NOT complete ${config.attempt_id}.\n` +
+									peerDataBody +
+									historySection +
+									`\nAddress the required Blocker findings (any Advisory findings are optional and do not expand your assignment; resolving blockers does not waive required checks or guarantee approval), run any required verification checks, and call bootstrap_complete for attempt ${config.attempt_id}.`;
+							}
+							const triggerPhrase = fbEsc?.version === 2
+								? "after the original builder's model ladder was used up"
+								: "at the ordinary revision limit";
+							return `FALLBACK REVISION ASSIGNMENT — Attempt ${config.attempt_id} (planned escalation pass for node ${config.node_id})\n` +
+								`${identityLine(config)}\n` +
+								handoffLine +
+								wakeNote +
+								`The previous builder attempt (${prevAttemptId}) was rejected by ${sourceNodeId ?? loop.reviewer} (${sourceAttemptId ?? `${loop.reviewer}.${activeAttempt - 1}`}, ${loop.field}=${JSON.stringify(loop.reject)}) ${triggerPhrase}.\n` +
+								`Earlier completion messages do not satisfy ${config.attempt_id}. Inspect the current project checkout before editing (do not assume rollback; partial fixes may already be present).\n` +
+								peerDataBody +
+								historySection +
+								`\nAddress the required Blocker findings (any Advisory findings are optional and do not expand your assignment; resolving blockers does not waive required checks or guarantee approval), verify your changes against applicable checks, and call bootstrap_complete for attempt ${config.attempt_id}.`;
+						})()
 					: isFeedbackRevision
 					? `NEW REVISION ASSIGNMENT — Attempt ${config.attempt_id} (revision ${rejectedReview ?? activeAttempt - 1} of ${loop.max_revisions}, node ${config.node_id})\n` +
 						`${identityLine(config)}\n` +
@@ -3432,7 +3552,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				// successful pass, it can be revisited until the loop actually finalizes.
 				const partialWaitingForReview = Boolean(loop && ladderNextStep?.action === "finished" &&
 					ladderNextStep.final_outcome === "partial" && loopAllowsStandingPartial(config, loop));
-				const ladderRetainsHold = Boolean(ladderNextStep && (ladderNextStep.action === "fresh_same_rung" || ladderNextStep.action === "next_rung" || ladderNextStep.action === "needs_attention"));
+				const ladderRetainsHold = Boolean(ladderNextStep && (ladderNextStep.action === "fresh_same_rung" || ladderNextStep.action === "next_rung" || ladderNextStep.action === "persona_fallback" || ladderNextStep.action === "needs_attention"));
 				const persistLadderFinal = (step: Extract<NonNullable<typeof ladderNextStep>, { action: "finished" }>) => {
 					const rootInstanceId = config.succession?.root_instance_id ?? config.instance_id;
 					const lastAttemptNum = config.review_plan && config.attempt_id ? attemptNumber(config.attempt_id) : (config.succession?.sequence ?? 0) + 1;
@@ -3549,6 +3669,9 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						settleReviewFailure(config, execution);
 					} else if (reviewer && !ladderRetainsHold) {
 						const escalationEligible = Boolean(verdict === "reject" && loop.fallback?.instance_id && attempt === loop.max_revisions + 1);
+						const activeEscForReview = loop.fallback?.instance_id ? readEscalation(config.session_dir, config.task_id, loop) : undefined;
+						const isReviewingFallback = Boolean(activeEscForReview && attempt >= activeEscForReview.fallback_attempt);
+						const targetRootForReview = isReviewingFallback && loop.fallback?.instance_id ? loop.fallback.instance_id : loop.target;
 						let exhausted: string | undefined;
 						if (verdict === "reject") {
 							const builderLadder = evaluateBuilderRejectionStep({
@@ -3559,6 +3682,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 								reviewAttempt: attempt,
 								rejectionSummary: result.summary,
 								version: config.version,
+								...(isReviewingFallback ? { targetRootOverride: targetRootForReview } : {}),
 							});
 							if (builderLadder.isLadderBuilder && builderLadder.step) {
 								const bStep = builderLadder.step;
@@ -3570,11 +3694,51 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 										// Fresh builder agent will be launched by the dispatcher; do NOT send feedback to the parked agent.
 										suppressHandoff = true;
 									}
+								} else if (bStep.action === "persona_fallback" && loop.fallback?.instance_id && !isReviewingFallback) {
+									const fbInstance = loop.fallback.instance_id;
+									const targetMember = config.roster?.find(item => item.instance_id === loop.target);
+									const destNodeId = targetMember?.node_id ?? loop.on_reject;
+									const escHandoffId = handoffId({
+										run_id: config.task_id,
+										source_attempt_id: config.attempt_id!,
+										destination_node_id: destNodeId,
+										destination_attempt_id: `${fbInstance}.${attempt + 1}`,
+										input_digest: inputDigest(completion.result),
+									});
+									const lastBuilderAtt = builderLadder.collected?.attempts.at(-1);
+									const escResult = await commitEscalation(
+										config.session_dir,
+										config.task_id,
+										config.review_plan!,
+										loop,
+										attempt,
+										escHandoffId,
+										Boolean(config.factory_managed),
+										{
+											triggerKind: "rejection",
+											...(lastBuilderAtt ? { triggerInstanceId: lastBuilderAtt.instance_id, triggerBuilderAttemptId: lastBuilderAtt.attempt_id } : {}),
+										},
+									);
+									exhausted = escResult.exhausted;
+									if (!exhausted) {
+										writeBuilderLadderFinalFromReview({
+											sessionDir: config.session_dir,
+											runId: config.task_id,
+											reviewPlan: config.review_plan!,
+											loop,
+											finalOutcome: "exhausted",
+											reason: bStep.reason,
+											version: config.version,
+										});
+									}
 								} else if (bStep.action === "finished") {
 									exhausted = bStep.reason;
 								} else if (bStep.action === "needs_attention") {
 									suppressHandoff = true;
 								}
+							} else if (isReviewingFallback) {
+								// Single-model fallback gets exactly one attempt; a rejection immediately exhausts the loop.
+								exhausted = revisionExhaustionReason(loop, "loop_limit");
 							} else if (escalationEligible) {
 								const fbInstance = loop.fallback!.instance_id!;
 								const targetMember = config.roster?.find(item => item.instance_id === loop.target);
@@ -3611,6 +3775,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 									finalOutcome: "success",
 									reason: result.summary,
 									version: config.version,
+									...(isReviewingFallback ? { targetRootOverride: targetRootForReview } : {}),
 								});
 							}
 							if (exhausted) {
@@ -3622,6 +3787,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 									finalOutcome: loop.on_exhausted === "failed" ? "failure" : "exhausted",
 									reason: exhausted,
 									version: config.version,
+									...(isReviewingFallback ? { targetRootOverride: targetRootForReview } : {}),
 								});
 								suppressHandoff = true;
 								if (loop.on_exhausted === "failed") publishFailure(config, exhausted);

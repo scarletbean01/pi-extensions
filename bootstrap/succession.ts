@@ -13,8 +13,8 @@ import { join } from "node:path";
 import { cancelPath, runCancelPath, type ProgressSnapshot } from "./cancellation.ts";
 import { holdCheckoutObservationForSuccession, nodeCooperationGroupForRoot, releaseCheckoutObservationGroup } from "./checkout-observation.ts";
 import {
-	contradictoryAdmissionReason, contradictoryNodeSuccessionReason, handoffClaimPath, handoffOfferPath,
-	markHandoffQueued, nodeSuccessionNotification, parseHandoffOffer, sendViaUnixComs, writeNodeSuccessionOffer,
+	contradictoryAdmissionReason, contradictoryNodeSuccessionReason, escalationFailureNotification, handoffClaimPath, handoffOfferPath,
+	markHandoffQueued, nodeSuccessionNotification, parseHandoffOffer, sendViaUnixComs, writeEscalationFailureOffer, writeNodeSuccessionOffer,
 	type HandoffOffer,
 } from "./handoff.ts";
 import type { Host } from "./host.ts";
@@ -29,7 +29,7 @@ import {
 } from "./review-loop.ts";
 import { requireReviewedBuilderAttempt } from "./review-pairing.ts";
 import {
-	checkAbort, delay, dispositionPath, dispositionRecord, errorMessage, expectationFor, parseCompletion, parseDisposition, parseWorkerConfig,
+	atomicJson, checkAbort, delay, dispositionPath, dispositionRecord, errorMessage, expectationFor, parseCompletion, parseDisposition, parseWorkerConfig,
 	parseWorkerReady, processAlive, publishExclusive, readJson, readRegularJsonNoSymlink,
 	readyPath, resultPath, unknownAllowedSkills, withSyncRunLock,
 	type AgentLaunch, type BootstrapManifest, type WorkerConfig,
@@ -751,6 +751,16 @@ function recordFallbackStartupFailure(
 ): void {
 	const dir = manifest.session_dir;
 	const fbAttemptId = `${esc.fallback_instance_id}.${esc.fallback_attempt}`;
+	// For a fallback with its own ladder, record the failed attempt only and let advanceModelLadders
+	// decide whether to retry, skip an unreachable rung, or settle the loop.
+	if (loop.fallback?.model_ladder?.length) {
+		const errFile = join(dir, `${fbAttemptId}.error.json`);
+		if (!existsSync(errFile)) {
+			try { atomicJson(errFile, { error: reason }); } catch { /* best effort */ }
+		}
+		updateEscalation(dir, manifest.task_id, loop, () => ({ phase: "failed", error: reason }));
+		return;
+	}
 	updateEscalation(dir, manifest.task_id, loop, () => ({ phase: "failed", error: reason }));
 	const reviewerEntry = manifest.pane_manifest.find(item => item.instance_id === loop.reviewer);
 	if (!reviewerEntry) return;
@@ -805,25 +815,44 @@ function recordFallbackStartupFailure(
 }
 
 function escalationToState(manifest: BootstrapManifest, loop: ReviewLoop, esc: EscalationRecord): SuccessionStateView {
+	const isFailureTrigger = esc.trigger_kind === "failure" || esc.trigger_kind === "unreachable";
+	const prevInst = esc.trigger_instance_id ?? loop.target;
+	const offerSourceScope = isFailureTrigger ? prevInst : loop.reviewer;
+	let previousHostHandles: SuccessionHostHandles | undefined;
+	if (prevInst !== loop.target) {
+		try {
+			const prevSucc = readNodeSuccessions(manifest.session_dir, manifest.task_id, loop.target)
+				.find(rec => rec.successor_instance_id === prevInst);
+			if (prevSucc && (prevSucc.host_ref || prevSucc.tab_id || prevSucc.pane_id || prevSucc.terminal_id)) {
+				previousHostHandles = {
+					...(prevSucc.host_ref !== undefined ? { host_ref: prevSucc.host_ref } : {}),
+					...(prevSucc.tab_id !== undefined ? { tab_id: prevSucc.tab_id } : {}),
+					...(prevSucc.pane_id !== undefined ? { pane_id: prevSucc.pane_id } : {}),
+					...(prevSucc.terminal_id !== undefined ? { terminal_id: prevSucc.terminal_id } : {}),
+				};
+			}
+		} catch { /* unreadable chain fails closed in fencePreviousAgent */ }
+	}
 	return {
 		sourceKind: "review_fallback",
 		nodeId: loop.on_reject,
 		rootInstanceId: loop.target,
-		previousInstanceId: loop.target,
-		previousAttemptKey: "",
+		previousInstanceId: prevInst,
+		previousAttemptKey: esc.trigger_builder_attempt_id ?? "",
+		...(previousHostHandles ? { previousHostHandles } : {}),
 		successorInstanceId: esc.fallback_instance_id,
 		successorAttemptKey: `${esc.fallback_instance_id}.${esc.fallback_attempt}`,
 		successorPersona: esc.fallback_persona,
 		handoffId: esc.handoff_id,
 		phase: esc.phase,
-		offerSourceScope: loop.reviewer,
-		cancelInstanceIds: [loop.target, esc.fallback_instance_id],
+		offerSourceScope,
+		cancelInstanceIds: [...new Set([loop.target, prevInst, esc.fallback_instance_id])],
 		host_ref: esc.host_ref,
 		tab_id: esc.tab_id,
 		pane_id: esc.pane_id,
 		terminal_id: esc.terminal_id,
 		error: esc.error,
-		holdCheckoutOnUncertain: false,
+		holdCheckoutOnUncertain: isFailureTrigger,
 	};
 }
 
@@ -882,11 +911,19 @@ export function createReviewFallbackAdapter(loop: ReviewLoop): SuccessionAdapter
 			};
 		},
 		ensureOffer(manifest, state) {
+			const esc = readEscalation(manifest.session_dir, manifest.task_id, loop);
+			if (esc && (esc.trigger_kind === "failure" || esc.trigger_kind === "unreachable")) {
+				return writeEscalationFailureOffer(manifest.session_dir, loop, esc);
+			}
 			const offerFile = handoffOfferPath(manifest.session_dir, state.successorAttemptKey, loop.reviewer);
 			if (!existsSync(offerFile)) return undefined;
 			return parseHandoffOffer(readJson<unknown>(offerFile));
 		},
 		formatComsPrompt(manifest, state, offer) {
+			const esc = readEscalation(manifest.session_dir, manifest.task_id, loop);
+			if (esc && (esc.trigger_kind === "failure" || esc.trigger_kind === "unreachable")) {
+				return escalationFailureNotification(manifest.token, manifest.task_id, offer);
+			}
 			return [
 				`bootstrap-handoff:${manifest.token}:${loop.reviewer}`,
 				`handoff-id: ${offer.handoff_id}`,
@@ -897,8 +934,13 @@ export function createReviewFallbackAdapter(loop: ReviewLoop): SuccessionAdapter
 			].join("\n");
 		},
 		resolvePreviousAttemptKey(manifest) {
+			const esc = readEscalation(manifest.session_dir, manifest.task_id, loop);
+			if (esc && (esc.trigger_kind === "failure" || esc.trigger_kind === "unreachable")) {
+				return esc.trigger_builder_attempt_id ?? "";
+			}
 			// Unguarded: an unreadable or missing review pairing must fail closed and never launch a fallback.
-			const original = requireReviewedBuilderAttempt(manifest.session_dir, manifest.task_id, loop, loop.max_revisions + 1);
+			const triggerAttempt = esc?.trigger_attempt ?? (loop.max_revisions + 1);
+			const original = requireReviewedBuilderAttempt(manifest.session_dir, manifest.task_id, loop, triggerAttempt);
 			return attemptKey(manifest.review_plan, original.instance, original.attempt);
 		},
 	};
@@ -948,7 +990,7 @@ function nodeSuccessionToState(
 	const hasReviewPlan = Boolean(manifest.review_plan);
 	const prevKey = hasReviewPlan ? record.predecessor_attempt_id : record.predecessor_instance_id;
 	const succKey = successionOutcomeKey(record, hasReviewPlan);
-	const previousHostHandles: SuccessionHostHandles | undefined = previousRecord
+	let previousHostHandles: SuccessionHostHandles | undefined = previousRecord
 		? {
 			...(previousRecord.host_ref !== undefined ? { host_ref: previousRecord.host_ref } : {}),
 			...(previousRecord.tab_id !== undefined ? { tab_id: previousRecord.tab_id } : {}),
@@ -956,6 +998,22 @@ function nodeSuccessionToState(
 			...(previousRecord.terminal_id !== undefined ? { terminal_id: previousRecord.terminal_id } : {}),
 		}
 		: undefined;
+	if (!previousHostHandles && manifest.review_plan) {
+		const fbLoop = manifest.review_plan.loops.find(l => l.fallback?.instance_id === record.root_instance_id);
+		if (fbLoop) {
+			try {
+				const esc = readEscalation(manifest.session_dir, manifest.task_id, fbLoop);
+				if (esc && (esc.host_ref || esc.tab_id || esc.pane_id || esc.terminal_id)) {
+					previousHostHandles = {
+						...(esc.host_ref !== undefined ? { host_ref: esc.host_ref } : {}),
+						...(esc.tab_id !== undefined ? { tab_id: esc.tab_id } : {}),
+						...(esc.pane_id !== undefined ? { pane_id: esc.pane_id } : {}),
+						...(esc.terminal_id !== undefined ? { terminal_id: esc.terminal_id } : {}),
+					};
+				}
+			} catch { /* unreadable escalation fails closed in fencePreviousAgent */ }
+		}
+	}
 	return {
 		sourceKind: "node_failure",
 		nodeId: record.node_id,
@@ -1160,10 +1218,12 @@ function assertRootRetainsHold(manifest: BootstrapManifest, rootInstanceId: stri
 export function commitNodeSuccessionWithHold(params: {
 	manifest: BootstrapManifest;
 	commit: Parameters<typeof commitNodeSuccession>[0];
+	/** Allow fallback ladder roots whose config lives under `<fallback_instance_id>.config.json` (already sets retain_hold_on_failure). */
+	skipRetainHoldCheck?: boolean;
 }): { record: SuccessionRecord; offer: HandoffOffer } {
 	return withSyncRunLock(join(params.manifest.session_dir, "succession-commit"), () => {
 		assertNoConflictingAdmittedWriter(params.manifest, params.commit.root_instance_id);
-		if (params.commit.sequence === 1) {
+		if (params.commit.sequence === 1 && !params.skipRetainHoldCheck) {
 			assertRootRetainsHold(params.manifest, params.commit.root_instance_id);
 		}
 		const record = commitNodeSuccession(params.commit);

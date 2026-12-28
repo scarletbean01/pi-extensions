@@ -336,19 +336,20 @@ test("planning: builder ladder replaces max_revisions, ignores defaults, respect
 		/cannot set max_revisions.*model ladder/i,
 	);
 
-	// decision.fallback with ladder builder is refused until ticket 10.
-	assert.throws(
-		() => f.service.plan({
-			topology: "chain",
-			task: "Fallback with ladder builder",
-			project_cwd: f.cwd,
-			agents: [
-				{ node_id: "build", persona: "builder-ladder", sub_task: "build" },
-				{ node_id: "review", persona: "plain", sub_task: "review", decision: { on_reject: "build", structured_review: true, fallback: { persona: "plain" } } },
-			],
-		}, model),
-		/combining a ladder builder.*decision\.fallback/i,
-	);
+	// decision.fallback with ladder builder is accepted (ticket 10) and adds 2 * fallback tries to worst-case budget.
+	const fbWithLadder = f.service.plan({
+		topology: "chain",
+		task: "Fallback with ladder builder",
+		project_cwd: f.cwd,
+		agents: [
+			{ node_id: "build", persona: "builder-ladder", sub_task: "build" },
+			{ node_id: "review", persona: "plain", sub_task: "review", decision: { on_reject: "build", structured_review: true, fallback: { persona: "plain" } } },
+		],
+	}, model);
+	assert.equal(fbWithLadder.agents[1]!.decision?.fallback?.persona, "plain");
+	// builder-ladder has 5 tries (max_revisions = 4), fallback has 1 try (2 attempts) => 2 + 4*2 + 2 = 12.
+	assert.equal(fbWithLadder.worst_case_attempts, 12);
+	assert.equal(fbWithLadder.max_total_attempts, 12);
 
 	// Non-ladder loop still gets default maxRevisions (1) and exact old worst-case (2 + 1*2 = 4).
 	const plainLoop = f.service.plan({

@@ -31,7 +31,7 @@ import { ownershipPath, ownershipRecord, parseOwnershipRecord } from "./ownershi
 import { chainEdges, inspectRun, retryDelivery, type RecoveryDeps, type RecoveryReport, type RecoveryRequest } from "./recovery.ts";
 import {
 	attemptAuthorized, attemptClaimedOrStarted, attemptKey, attemptNumber, blockedReviewForwardEdge,
-	escalationPath, fallbackAttemptNumber, finalizeMemberAfterDecision, finalizeReview, finishReviewFinalizations,
+	escalationPath, fallbackAttemptNumber, fallbackMaxReviewAttempt, finalizeMemberAfterDecision, finalizeReview, finishReviewFinalizations,
 	interruptedEscalationReason, readEscalation, readFinalization, readLoopTransition,
 	reviewFeedbackDestination, reviewIterationForBuilder, reviewLoopFor, reviewVerdict, settleReviewFailure, syntheticFallbackLaunch, updateEscalation,
 	type EscalationRecord, type ReviewLoop,
@@ -956,7 +956,7 @@ export async function recover(
 					: atNewest[0];
 			const host = deps.hostForManifest(manifest);
 			const paneWake = options.paneWake ?? (req => host.sendWakeUp(req));
-			return retryDelivery(manifest, newest.source, newest.destination, { ...options, paneWake, senderSession: options.senderSession ?? deps.dispatcher()?.session_id }, newest.succession);
+			return retryDelivery(manifest, newest.source, newest.destination, { ...options, paneWake, senderSession: options.senderSession ?? deps.dispatcher()?.session_id }, newest.succession, newest.escalationFailure);
 		}
 
 		let edge = edges[0];
@@ -985,7 +985,7 @@ export async function recover(
 		// The successor accepts a re-send only from the Coms session recorded for it, which is this dispatcher's own.
 		const host = deps.hostForManifest(manifest);
 		const paneWake = options.paneWake ?? (req => host.sendWakeUp(req));
-		return retryDelivery(manifest, edge.source, edge.destination, { ...options, paneWake, senderSession: options.senderSession ?? deps.dispatcher()?.session_id }, edge.succession);
+		return retryDelivery(manifest, edge.source, edge.destination, { ...options, paneWake, senderSession: options.senderSession ?? deps.dispatcher()?.session_id }, edge.succession, edge.escalationFailure);
 	}, undefined, options.signal);
 }
 
@@ -1013,8 +1013,11 @@ function propagateBlockedChain(manifest: BootstrapManifest, targetedInstances: S
 					const { session_dir: dir, task_id: run } = manifest;
 					try {
 						// A terminal builder may not appear in the legacy scan of successive handoff claims.
+						const maxIteration = loop.fallback?.instance_id
+							? fallbackMaxReviewAttempt(loop, readEscalation(dir, run, loop))
+							: loop.max_revisions + 1;
 						for (const iteration of [current.number + 1, current.number]) {
-							if (iteration > loop.max_revisions + 1) continue;
+							if (iteration > maxIteration) continue;
 							const assigned = reviewedBuilderAttempt(dir, run, loop, iteration);
 							const prior = !assigned && iteration > 1 ? reviewedBuilderAttempt(dir, run, loop, iteration - 1) : undefined;
 							const number = assigned?.attempt ?? (prior ? prior.attempt + 1 : undefined);
@@ -1250,8 +1253,11 @@ function activeLadderSuccessor(manifest: BootstrapManifest, entry: AgentLaunch):
 				});
 				const last = collected.attempts.at(-1);
 				const defaultSource = loop.target === entry.instance_id ? loop.reviewer : inboundEdgesOf(entry)[0];
+				const esc = loop.fallback?.instance_id ? readEscalation(manifest.session_dir, manifest.task_id, loop) : undefined;
 				const sourceForAttempt = (n: number): string | undefined =>
-					loop.reviewer === entry.instance_id && loop.fallback?.instance_id && n === fallbackAttemptNumber(loop)
+					loop.reviewer === entry.instance_id && loop.fallback?.instance_id &&
+					n >= (esc?.fallback_attempt ?? fallbackAttemptNumber(loop)) &&
+					n <= fallbackMaxReviewAttempt(loop, esc)
 						? loop.fallback.instance_id
 						: defaultSource;
 				const activeClaimed = defaultSource && activeClaimedRevisionAttempt(
@@ -1535,7 +1541,10 @@ async function cancelEntries(
 	});
 
 	const claimCancelledNextAttempt = (entry: AgentLaunch, nextAttempt: number, loop: ReviewLoop): boolean => {
-		if (nextAttempt > loop.max_revisions + 1) return false;
+		const maxAttempt = loop.fallback?.instance_id
+			? fallbackMaxReviewAttempt(loop, readEscalation(manifest.session_dir, manifest.task_id, loop))
+			: loop.max_revisions + 1;
+		if (nextAttempt > maxAttempt) return false;
 		const actor = resolveLadderAttemptRecord(manifest.session_dir, manifest.task_id, entry.instance_id, nextAttempt, true);
 		const key = actor.key;
 		const actorEntry = actor.instance_id === entry.instance_id ? entry : { ...entry, instance_id: actor.instance_id };

@@ -1,4 +1,6 @@
 import type { DecisionPlan, PlannedDecision, PlannedFallback } from "./decisions.ts";
+import { totalLadderTries } from "./model-ladder.ts";
+import type { ResolvedModelRung } from "./model-utils.ts";
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
 	typeof value === "object" && value !== null && !Array.isArray(value);
@@ -40,6 +42,12 @@ export const attemptKey = (plan: ReviewPlan | undefined, instance: string, attem
 export const fallbackAttemptNumber = (loop: Pick<ReviewLoop, "max_revisions">): number =>
 	loop.max_revisions + 2;
 
+export const fallbackTriesOf = (fallback?: Pick<PlannedFallback, "model_ladder">): number =>
+	fallback ? (fallback.model_ladder?.length ? totalLadderTries(fallback.model_ladder) : 1) : 0;
+
+export const lastFallbackAttemptNumber = (loop: Pick<ReviewLoop, "max_revisions" | "fallback">): number =>
+	loop.max_revisions + 1 + fallbackTriesOf(loop.fallback);
+
 export const fallbackInstanceForTarget = (targetInstance: string): string => `${targetInstance}-fallback`;
 
 export const isFallbackInstance = (
@@ -53,6 +61,20 @@ export const reviewLoopFor = (plan: ReviewPlan | undefined, instance: string) =>
 
 function validStringList(value: unknown): boolean {
 	return Array.isArray(value) && value.every(item => typeof item === "string" && item.length > 0);
+}
+
+function validModelLadder(value: unknown): value is ResolvedModelRung[] {
+	if (!Array.isArray(value) || value.length === 0 || value.length > 5) return false;
+	let total = 0;
+	for (const rung of value) {
+		if (!isRecord(rung) || typeof rung.model !== "string" || rung.model.length === 0 ||
+			typeof rung.tries !== "number" || !Number.isInteger(rung.tries) || rung.tries < 1 || rung.tries > 10 ||
+			(rung.thinking !== undefined && (typeof rung.thinking !== "string" || rung.thinking.length === 0))) {
+			return false;
+		}
+		total += rung.tries;
+	}
+	return total <= 10;
 }
 
 function validFallback(loop: Record<string, unknown>, instance: (value: unknown) => boolean, ids: Set<string>): boolean {
@@ -70,6 +92,7 @@ function validFallback(loop: Record<string, unknown>, instance: (value: unknown)
 	for (const key of ["inherit_extensions", "inherit_mcp", "inherit_skills", "context_files"] as const) {
 		if (fb[key] !== undefined && typeof fb[key] !== "boolean") return false;
 	}
+	if (fb.model_ladder !== undefined && !validModelLadder(fb.model_ladder)) return false;
 	return true;
 }
 

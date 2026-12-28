@@ -155,8 +155,17 @@ export interface ReportEscalationSummary {
 	fallback_instance_id: string;
 	fallback_persona: string;
 	fallback_model?: string;
+	fallback_model_ladder?: ResolvedModelRung[];
+	fallback_ladder_rung?: number;
+	fallback_ladder_total_rungs?: number;
+	fallback_ladder_try?: number;
+	fallback_ladder_rung_tries?: number;
+	fallback_current_model?: string;
+	fallback_skipped_rungs?: Array<{ rung: number; model: string; cause?: string }>;
+	fallback_attempts?: Array<{ attempt: number; model: string; thinking?: string; rung_index: number; try_in_rung: number; outcome: string; reason?: string }>;
 	phase: "not_needed" | "reserved" | EscalationPhase;
 	trigger?: string;
+	trigger_kind?: "rejection" | "failure" | "unreachable";
 	trigger_attempt?: number;
 	fallback_attempt?: number;
 	admitted?: boolean;
@@ -361,6 +370,8 @@ export interface WorkerSuccessionBinding {
 export interface WorkerConfig extends DelegateEnvelope {
 	/** Present only on a node-failure successor agent launched through the shared succession mechanism. */
 	succession?: WorkerSuccessionBinding;
+	/** Set on a persona-fallback worker config to record how escalation was triggered. */
+	escalation_trigger?: "rejection" | "failure" | "unreachable";
 	/** When true, keep write-path ownership and checkout observation held if this attempt fails before a succession is committed. */
 	retain_hold_on_failure?: boolean;
 	/** Launch-pinned attempt-one digest; absent on pre-input tracer records. */
@@ -1431,7 +1442,9 @@ function parseManifestFields(raw: unknown, taskId: string): BootstrapManifest {
 		} catch (error) { throw new Error(`Invalid bootstrap manifest for "${taskId}": agent ${index + 1}: ${errorMessage(error)}`); }
 	});
 	checkDelegateEnvelope(raw, version, pane_manifest.map(entry => entry.kind ?? "agent"));
-	if (version === LADDER_VERSION && !pane_manifest.some(entry => entry.model_ladder !== undefined)) {
+	const hasFallbackLadder = isRecord(raw.review_plan) && Array.isArray(raw.review_plan.loops)
+		&& raw.review_plan.loops.some(l => isRecord(l) && isRecord(l.fallback) && Array.isArray(l.fallback.model_ladder) && l.fallback.model_ladder.length > 0);
+	if (version === LADDER_VERSION && !pane_manifest.some(entry => entry.model_ladder !== undefined) && !hasFallbackLadder) {
 		throw new Error(`Bootstrap manifest version ${LADDER_VERSION} requires at least one node with model_ladder`);
 	}
 	if (version === COMMAND_VERSION && !pane_manifest.some(entry => entry.kind === "command")) {
@@ -1550,6 +1563,9 @@ export function parseWorkerConfig(raw: unknown): WorkerConfig {
 	if (raw.handoff_protocol !== undefined && raw.handoff_protocol !== 1) throw new Error(`Unsupported handoff protocol ${JSON.stringify(raw.handoff_protocol)}: this release reads protocol 1. The configuration was left untouched`);
 	if (raw.retain_hold_on_failure !== undefined && typeof raw.retain_hold_on_failure !== "boolean") {
 		throw new Error("Invalid worker configuration retain_hold_on_failure");
+	}
+	if (raw.escalation_trigger !== undefined && raw.escalation_trigger !== "rejection" && raw.escalation_trigger !== "failure" && raw.escalation_trigger !== "unreachable") {
+		throw new Error("Invalid worker configuration escalation_trigger");
 	}
 	if (raw.succession !== undefined) {
 		const s = raw.succession;
