@@ -317,8 +317,8 @@ export async function acquireCheckoutObservation(request: CheckoutObservationReq
 		pid: process.pid,
 		...(processStartTime(process.pid) ? { start_time: processStartTime(process.pid) } : {}),
 	};
-	// Track cumulative continuity only for exclusive/Risk-lane windows, not shared standalone successions.
-	const tracksContinuity = Boolean(request.cooperationGroup && request.sessionDir && (request.mode === "exclusive" || request.cooperationGroup.startsWith("risk-lane:")));
+	// Track cumulative continuity only for exclusive (including active Risk-lane) windows, not shared loops or standalone successions.
+	const tracksContinuity = Boolean(request.cooperationGroup && request.sessionDir && request.mode === "exclusive");
 	const markerPath = tracksContinuity ? continuityPath(request.sessionDir!, request.cooperationGroup!) : undefined;
 	const markContinuity = (continuityLost: boolean) => {
 		if (markerPath) atomicJson(markerPath, { version: 1, run_id: request.runId, cooperation_group: request.cooperationGroup, checkout, continuity_lost: continuityLost });
@@ -537,8 +537,18 @@ export function releaseCheckoutObservationRun(request: {
 			}
 			if (lease.cooperation_group && !request.releaseGroups) {
 				if (lease.writer_may_survive) {
-					const keepGroup = !lease.cooperation_group.startsWith("succession:") ||
-						shouldHoldCheckoutOnNormalSuccession({ task_id: lease.run_id, session_dir: request.sessionDir }, parseSuccessionCooperationGroup(lease.cooperation_group)?.root_instance_id ?? lease.instance_id);
+					const keepGroup = lease.cooperation_group.startsWith("succession:")
+						? shouldHoldCheckoutOnNormalSuccession({ task_id: lease.run_id, session_dir: request.sessionDir }, parseSuccessionCooperationGroup(lease.cooperation_group)?.root_instance_id ?? lease.instance_id)
+						: lease.cooperation_group.startsWith("risk-lane:")
+							? (() => {
+								try {
+									const cfg = leaseConfig(lease);
+									return !cfg || checkoutObservationModeFor(cfg) === "exclusive";
+								} catch {
+									return true;
+								}
+							})()
+							: true;
 					if (keepGroup) {
 						cleared.push({ ...lease, writer_may_survive: false, parked: true });
 					}
@@ -875,7 +885,7 @@ export function checkoutObservationModeFor(config: {
 	succession?: { root_instance_id: string };
 	review_plan?: { loops: Array<{ target: string; reviewer: string; members: string[]; builder_ladder_tries?: number; member_ladders?: string[]; fallback?: { instance_id?: string; model_ladder?: unknown[] } }> };
 }): CheckoutObservationMode {
-	if (config.lanes || (config.write_scope_mode ?? "warning_only") === "blocking" || isLadderReviewLoop(config)) {
+	if (config.lanes || (config.write_scope_mode ?? "warning_only") === "blocking") {
 		return "exclusive";
 	}
 	return "shared";
@@ -892,9 +902,6 @@ export function shouldHoldCheckoutOnNormalSuccession(
 	rootInstanceId: string,
 ): boolean {
 	if (manifest.lanes) return true;
-	if (isLadderReviewLoop({ task_id: manifest.task_id, instance_id: rootInstanceId, review_plan: manifest.review_plan })) {
-		return true;
-	}
 	try {
 		const rootCfgPath = join(manifest.session_dir, `${rootInstanceId}.config.json`);
 		if (!pathEntryExists(rootCfgPath)) return true;

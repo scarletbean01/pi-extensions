@@ -2632,7 +2632,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						persistOwnership("admitted");
 						ownershipAdmitted = true;
 					}
-					completed = delivered = completionRequested = cancelAborted = false;
+					completed = delivered = completionRequested = cancelAborted = started = false;
 					startedAt = undefined;
 					attemptUsage.reset();
 					startFailFastTimer(ctx);
@@ -3027,7 +3027,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 								handoffLine +
 								wakeNote +
 								`The previous builder attempt (${prevAttemptId}) was rejected by ${sourceNodeId ?? loop.reviewer} (${sourceAttemptId ?? `${loop.reviewer}.${activeAttempt - 1}`}, ${loop.field}=${JSON.stringify(loop.reject)}) ${triggerPhrase}.\n` +
-								`Earlier completion messages do not satisfy ${config.attempt_id}. Inspect the current project checkout before editing (do not assume rollback; partial fixes may already be present).\n` +
+								`Earlier completion messages do not satisfy ${config.attempt_id}. Inspect the current project checkout before editing (do not assume rollback; partial fixes may already be present).${checkoutObservationModeFor(config) === "shared" ? ` ${SHARED_CHECKOUT_REWRITE_NOTE}` : ""}\n` +
 								peerDataBody +
 								historySection +
 								`\nAddress the required Blocker findings (any Advisory findings are optional and do not expand your assignment; resolving blockers does not waive required checks or guarantee approval), verify your changes against applicable checks, and call bootstrap_complete for attempt ${config.attempt_id}.`;
