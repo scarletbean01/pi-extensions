@@ -609,6 +609,33 @@ export function hasNoProcessIdUncertainHold(params: {
 	);
 }
 
+/** True when the checkout registry holds any surviving-writer lease for the given instances in this run. */
+export function hasUncertainCheckoutHoldForInstances(params: {
+	projectCwd: string;
+	sessionDir: string;
+	runId: string;
+	instanceIds: ReadonlyArray<string>;
+	registryDirectory?: string;
+}): boolean {
+	let checkout: string;
+	try { checkout = checkoutIdentity(params.projectCwd); }
+	catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+		throw error;
+	}
+	const path = registryPath(checkout, params.registryDirectory);
+	if (!pathEntryExists(path)) return false;
+	const selected = new Set(params.instanceIds);
+	return withSyncRunLock(path.slice(0, -5), () =>
+		readLeases(path).some(lease =>
+			lease.run_id === params.runId &&
+			(lease.session_dir === undefined || lease.session_dir === params.sessionDir) &&
+			selected.has(lease.instance_id) &&
+			lease.writer_may_survive === true,
+		),
+	);
+}
+
 /** Cleanup calls this only after existing recovery has verified the selected writers stopped. Returns any matched holds kept for live or unverified writers. */
 export function releaseCheckoutObservationRun(request: {
 	projectCwd: string; sessionDir: string; runId: string; instanceIds?: ReadonlyArray<string>; releaseGroups?: boolean; verifiedAllClosed?: boolean; verifiedNodeClosed?: boolean; registryDirectory?: string;

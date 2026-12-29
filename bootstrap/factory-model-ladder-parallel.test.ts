@@ -1080,13 +1080,31 @@ test("clear_hold keeps never_ready hold when replacement terminal close fails, a
 		new RegExp(`holder:.*run_id=${launch.task_id}`),
 	);
 
-	// Restore Host and retry retirement via repeatable settle_run!
+	// Run 2 launches while Run 1's hold is still unretired (capacity is free), then Run 2 is cleared.
+	const inp2 = f.factory({ action: "submit", factory_id: pub.factory_id, authority: auth, reference: "nr-rep-2", brief: "Second run while host failing" });
+	const launch2 = await f.factory({ action: "launch", factory_id: pub.factory_id, input_id: inp2.input_id, authority: auth });
+	const root2 = launch2.manifest.pane_manifest[0]!;
+	markExitedReady(parseWorkerConfig(readJson(join(launch2.manifest.session_dir, `${root2.instance_id}.config.json`))));
+	rmSync(join(launch2.manifest.session_dir, `${root2.instance_id}.progress.json`), { force: true });
+
+	// Restore Host while Run 2 is still held; settle_run MUST retry Run 1's hold even while Run 2 holds capacity.
 	failReplacementClose = false;
-	const retried = await f.factory({ action: "settle_run", factory_id: pub.factory_id, authority: auth });
-	assert.equal(retried.settled, false);
-	assert.equal(retried.retirement_diagnostics, undefined, `unexpected diagnostics after retry: ${JSON.stringify(retried.retirement_diagnostics)}`);
+	const retriedDuringRun2 = await f.factory({ action: "settle_run", factory_id: pub.factory_id, authority: auth });
+	assert.equal(retriedDuringRun2.settled, false);
+	assert.equal(retriedDuringRun2.retirement_diagnostics, undefined, `unexpected diagnostics after retry: ${JSON.stringify(retriedDuringRun2.retirement_diagnostics)}`);
 	assert.equal(existsSync(join(launch.manifest.session_dir, FACTORY_TERMINALS_CLOSED_FILE)), true);
 	assert.equal(registryLeases(f.cwd).some(l => l.run_id === launch.task_id), false);
+
+	const cleared2 = await f.factory({
+		action: "clear_hold",
+		factory_id: pub.factory_id,
+		input_id: inp2.input_id,
+		attempt_id: launch2.attempt_id,
+		task_id: launch2.task_id,
+		authority: auth,
+		confirm: async () => ({ reason: "Clean up Run 2", evidence: "Exited", acknowledged_unknown_effects: true }),
+	});
+	assert.equal(cleared2.cleared, true);
 
 	const admitted = await acquireCheckoutObservation({ projectCwd: f.cwd, runId: "probe-rep-ok", nodeId: "probe", instanceId: "probe", attemptId: "probe.1", mode: "shared", waitMs: 500 });
 	assert.equal(admitted.valid(), true);
@@ -1115,6 +1133,7 @@ test("recover_node_hold checks and closes review-loop fallback persona before re
 			project_cwd: f.cwd,
 			coms_extension: f.coms,
 			write_scope_mode: "warning_only",
+			restart: true,
 			agents: [
 				{ node_id: "build_a", persona: "builder", write_paths: ["src/a/**"], sub_task: "Build A" },
 				{
@@ -1209,7 +1228,7 @@ test("recover_node_hold checks and closes review-loop fallback persona before re
 		new RegExp(`holder:.*run_id=${launch.task_id}`),
 	);
 
-	// Case C: fallback terminal closes cleanly -> recover_node_hold succeeds and releases hold.
+	// Case C: fallback terminal closes cleanly -> recover_node_hold succeeds, releases hold, and settles failed without Restart.
 	failFbClose = false;
 	const closedFallback = await f.factory({
 		action: "recover_node_hold",
@@ -1222,4 +1241,172 @@ test("recover_node_hold checks and closes review-loop fallback persona before re
 	});
 	assert.equal(closedFallback.recovered, true, closedFallback.reason);
 	assert.equal(registryLeases(f.cwd).some(l => l.run_id === launch.task_id && l.writer_may_survive === true), false);
+
+	// Mark reviewer exited and settle normally as failed/blocked without queuing an automatic Restart.
+	markExitedReady(parseWorkerConfig(readJson(join(launch.manifest.session_dir, `${by.get("review_a")!.instance_id}.config.json`))));
+	rmSync(join(launch.manifest.session_dir, `${by.get("review_a")!.instance_id}.progress.json`), { force: true });
+	rmSync(join(launch.manifest.session_dir, `${fbId}.progress.json`), { force: true });
+	const settled = await f.factory({ action: "settle_run", factory_id: pub.factory_id, authority: auth });
+	assert.equal(settled.settled, true, settled.reason);
+	assert.ok(settled.settlement?.outcome === "failed" || settled.settlement?.outcome === "blocked", `expected failed/blocked outcome, got ${settled.settlement?.outcome}`);
+	assert.equal(settled.restart_pending, undefined, "recovered fallback with unknown effects must not queue an automatic Restart");
+	assert.match(settled.restart_unavailable_reason ?? "", /unknown effects/i);
+	assert.equal(f.factory({ action: "inspect", factory_id: pub.factory_id }).capacity.factory_slot, "free");
+});
+
+test("recover_node_hold settles a never-ready uncertain fallback without queuing automatic Restart", async t => {
+	const f = makeFactoryParallelFixture(t);
+	writeFileSync(join(f.agentsDir, "specialist.md"), [
+		"---",
+		"name: specialist",
+		"description: Fallback specialist",
+		"tools: read, bash, edit, write",
+		"model: m2",
+		"---",
+		"Fix escalated work.",
+		"",
+	].join("\n"));
+	const pub = f.factory({
+		action: "publish",
+		name: "recover-never-ready-fallback",
+		sessionModel: SESSION_MODEL,
+		draft: {
+			topology: "graph",
+			task: "Never-ready fallback settle",
+			project_cwd: f.cwd,
+			coms_extension: f.coms,
+			write_scope_mode: "warning_only",
+			restart: true,
+			agents: [
+				{ node_id: "build_a", persona: "builder", write_paths: ["src/a/**"], sub_task: "Build A" },
+				{
+					node_id: "review_a",
+					persona: "reviewer",
+					depends_on: ["build_a"],
+					sub_task: "Review A",
+					decision: {
+						on_reject: "build_a",
+						field: "verdict",
+						approve: "approve",
+						reject: "reject",
+						structured_review: true,
+						fallback: { persona: "specialist" },
+					},
+				},
+			],
+		},
+	});
+	const auth = createManagerAuthority();
+	f.factory({ action: "resume", factory_id: pub.factory_id, authority: auth });
+	const inp = f.factory({ action: "submit", factory_id: pub.factory_id, authority: auth, reference: "fb-nr-1", brief: "Never ready fallback" });
+	const launch = await f.factory({ action: "launch", factory_id: pub.factory_id, input_id: inp.input_id, authority: auth });
+	const by = new Map(launch.manifest.pane_manifest.map(e => [e.node_id, e]));
+	const loopA = launch.manifest.review_plan!.loops.find(l => l.target === by.get("build_a")!.instance_id)!;
+	const fbId = loopA.fallback!.instance_id!;
+
+	const ba1 = workerFromConfig(t, join(launch.manifest.session_dir, `${by.get("build_a")!.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+	await ba1.start();
+	await ba1.beforeStart();
+	await ba1.complete({ status: "failure", summary: "attempt 1 failed" });
+	markExitedReady(ba1.config);
+	await f.factory({ action: "advance_run", factory_id: pub.factory_id, authority: auth });
+	const succ2 = readNodeSuccessions(launch.manifest.session_dir, launch.task_id, by.get("build_a")!.instance_id)[0]!;
+	const ba2 = workerFromConfig(t, join(launch.manifest.session_dir, `${succ2.successor_instance_id}.config.json`), makeModelOverrides("test-provider/strong"));
+	await ba2.start();
+	await ba2.beforeStart(successionWake(launch.manifest.session_dir, launch.manifest.token, by.get("build_a")!.instance_id, succ2.successor_attempt_id, succ2));
+	await ba2.complete({ status: "failure", summary: "attempt 2 failed" });
+	markExitedReady(ba2.config);
+	await f.factory({ action: "advance_run", factory_id: pub.factory_id, authority: auth });
+
+	// Simulate fallback never acknowledging readiness and escalation becoming uncertain with a never_ready hold.
+	rmSync(readyPath(launch.manifest.session_dir, fbId), { force: true });
+	const escPath = join(launch.manifest.session_dir, `${loopA.reviewer}.escalation.json`);
+	const esc = readJson<Record<string, unknown>>(escPath);
+	atomicJson(escPath, { ...esc, phase: "uncertain", error: "fallback never became ready" });
+	holdCheckoutObservationForSuccession({
+		projectCwd: f.cwd,
+		sessionDir: launch.manifest.session_dir,
+		runId: launch.task_id,
+		nodeId: "build_a",
+		instanceId: fbId,
+		attemptId: `${fbId}.3`,
+		cooperationGroup: nodeCooperationGroupForRoot(launch.task_id, by.get("build_a")!.instance_id, launch.manifest),
+		writerMaySurvive: true,
+		neverReady: true,
+	});
+
+	const recovered = await f.factory({
+		action: "recover_node_hold",
+		factory_id: pub.factory_id,
+		input_id: inp.input_id,
+		attempt_id: launch.attempt_id,
+		task_id: launch.task_id,
+		node_id: "build_a",
+		authority: auth,
+	});
+	assert.equal(recovered.recovered, true, recovered.reason);
+	markExitedReady(parseWorkerConfig(readJson(join(launch.manifest.session_dir, `${by.get("review_a")!.instance_id}.config.json`))));
+	rmSync(join(launch.manifest.session_dir, `${by.get("review_a")!.instance_id}.progress.json`), { force: true });
+
+	const settled = await f.factory({ action: "settle_run", factory_id: pub.factory_id, authority: auth });
+	assert.equal(settled.settled, true, settled.reason);
+	assert.ok(settled.settlement?.outcome === "failed" || settled.settlement?.outcome === "blocked", `expected failed/blocked outcome, got ${settled.settlement?.outcome}`);
+	assert.equal(settled.restart_pending, undefined, "never-ready fallback recovery must not queue an automatic Restart");
+	assert.match(settled.restart_unavailable_reason ?? "", /unknown effects/i);
+	assert.equal(f.factory({ action: "inspect", factory_id: pub.factory_id }).capacity.factory_slot, "free");
+});
+
+test("recover_node_hold refuses healthy succeeded or starting nodes without modifying state", async t => {
+	const f = makeFactoryParallelFixture(t);
+	const pub = f.factory({
+		action: "publish",
+		name: "recover-wrong-node",
+		sessionModel: SESSION_MODEL,
+		draft: parallelLoopDraft(f.cwd, f.coms, "warning_only"),
+	});
+	const auth = createManagerAuthority();
+	f.factory({ action: "resume", factory_id: pub.factory_id, authority: auth });
+	const inp = f.factory({ action: "submit", factory_id: pub.factory_id, authority: auth, reference: "wn-1", brief: "Wrong node guard" });
+	const launch = await f.factory({ action: "launch", factory_id: pub.factory_id, input_id: inp.input_id, authority: auth });
+	const by = new Map(launch.manifest.pane_manifest.map(e => [e.node_id, e]));
+
+	// build_b succeeds and exits with no uncertain hold/succession/escalation.
+	const bb1 = workerFromConfig(t, join(launch.manifest.session_dir, `${by.get("build_b")!.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+	await bb1.start();
+	await bb1.beforeStart();
+	writeProjectFile(f.cwd, "src/b/mod.ts", "export const b = 1;\n");
+	await bb1.verify({ action: "run", check_id: "check_b", scope: ["src/b/**"], command: "true" });
+	await bb1.complete({ status: "success", summary: "build_b succeeded" });
+	markExitedReady(bb1.config);
+
+	const onSucceeded = await f.factory({
+		action: "recover_node_hold",
+		factory_id: pub.factory_id,
+		input_id: inp.input_id,
+		attempt_id: launch.attempt_id,
+		task_id: launch.task_id,
+		node_id: "build_b",
+		authority: auth,
+	});
+	assert.equal(onSucceeded.recovered, false);
+	assert.match(onSucceeded.reason, /no uncertain/i);
+	assert.equal(existsSync(join(launch.manifest.session_dir, `${by.get("build_b")!.instance_id}.ladder-final.json`)), false);
+	const rb = workerFromConfig(t, join(launch.manifest.session_dir, `${by.get("review_b")!.instance_id}.config.json`), makeModelOverrides("test-provider/helper"));
+	await rb.start();
+	assert.ok(await rb.beforeStart(wakeFrom(bb1, by.get("review_b")!.instance_id)), "reviewer for healthy build_b must still admit");
+
+	// build_a is starting (no ready file yet, no uncertain hold/succession/escalation).
+	rmSync(readyPath(launch.manifest.session_dir, by.get("build_a")!.instance_id), { force: true });
+	const onStarting = await f.factory({
+		action: "recover_node_hold",
+		factory_id: pub.factory_id,
+		input_id: inp.input_id,
+		attempt_id: launch.attempt_id,
+		task_id: launch.task_id,
+		node_id: "build_a",
+		authority: auth,
+	});
+	assert.equal(onStarting.recovered, false);
+	assert.match(onStarting.reason, /no uncertain/i);
+	assert.equal(f.service.store.load(launch.task_id, f.cwd).pane_manifest.find(e => e.node_id === "build_a")?.status, "released");
 });

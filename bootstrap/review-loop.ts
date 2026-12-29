@@ -41,6 +41,8 @@ export interface EscalationRecord {
 	pane_id?: string;
 	terminal_id?: string;
 	error?: string;
+	/** Set only by verified manager recovery after releasing any checkout hold for an uncertain escalation. */
+	checkout_hold_settled?: boolean;
 }
 
 export const loopUsesLadders = (loop: ReviewLoop): boolean =>
@@ -110,7 +112,8 @@ export function readEscalation(dir: string, run: string, loop: ReviewLoop): Esca
 		(loop.fallback.model !== undefined ? raw.fallback_model === loop.fallback.model : true) &&
 		typeof raw.phase === "string" && VALID_ESCALATION_PHASES.has(raw.phase as EscalationPhase) &&
 		typeof raw.handoff_id === "string" && Boolean(raw.handoff_id) &&
-		typeof raw.committed_at === "string" && typeof raw.updated_at === "string";
+		typeof raw.committed_at === "string" && typeof raw.updated_at === "string" &&
+		(raw.checkout_hold_settled === undefined || typeof raw.checkout_hold_settled === "boolean");
 	if (!commonValid) {
 		throw new Error(`Invalid or unsupported escalation record (${basename(path)})`);
 	}

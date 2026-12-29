@@ -62,7 +62,7 @@ import { contradictoryAdmissionReason, currentAttempt, handoffClaimPath, handoff
 import { inspectFactoryReleaseState } from "./factory-evidence.ts";
 import { verifyManagedBoundReviewPlan } from "./factory-requests.ts";
 import { effectiveDependencyPolicy, decideAdmission, executionFromResult } from "./outcomes.ts";
-import { hasNoProcessIdUncertainHold, recordFactoryTerminalsClosed, releaseCheckoutObservationRun, type KeptCheckoutHold } from "./checkout-observation.ts";
+import { hasNoProcessIdUncertainHold, hasUncertainCheckoutHoldForInstances, recordFactoryTerminalsClosed, releaseCheckoutObservationRun, type KeptCheckoutHold } from "./checkout-observation.ts";
 import { resolveRunnerCapabilities } from "./node-runner-capabilities.ts";
 
 import { executionState, stopExecution } from "./node-runner-scope.ts";
@@ -2636,6 +2636,30 @@ export async function recoverFactoryNodeHold(
 			...launchOwnerIds,
 			...succRecords.flatMap(succ => [succ.predecessor_instance_id, succ.successor_instance_id]),
 		])];
+		const hasUncertainHold = hasUncertainCheckoutHoldForInstances({
+			projectCwd: manifest.project_cwd,
+			sessionDir: manifest.session_dir,
+			runId: manifest.task_id,
+			instanceIds: subsetInstanceIds,
+		});
+		const hasUncertainSuccession = succRecords.some(s => s.phase === "uncertain" && !s.checkout_hold_settled);
+		const hasUncertainEscalation = Boolean(esc && esc.phase === "uncertain" && !esc.checkout_hold_settled);
+		const hasUnfinishedRecovery = Boolean(
+			(succRecords.some(s => s.phase === "uncertain" && s.checkout_hold_settled) &&
+				((entry.model_ladder?.length && !readLadderFinal(manifest.session_dir, manifest.task_id, entry.instance_id)) ||
+					(loop && !readFinalization(manifest.session_dir, manifest.task_id, loop, loop.reviewer, manifest.topology, manifest.version)))) ||
+			(esc?.checkout_hold_settled && loop && !readFinalization(manifest.session_dir, manifest.task_id, loop, loop.reviewer, manifest.topology, manifest.version)),
+		);
+		if (!hasUncertainHold && !hasUncertainSuccession && !hasUncertainEscalation && !hasUnfinishedRecovery) {
+			return {
+				recovered: false,
+				node_id: entry.node_id,
+				instance_id: entry.instance_id,
+				settled_successions: 0,
+				kept_holds: [],
+				reason: `${entry.node_id} has no uncertain checkout hold, uncertain succession, or uncertain escalation to recover`,
+			};
+		}
 		for (const ownerId of launchOwnerIds) {
 			if (isLaunchOwnerAlive(manifest.session_dir, ownerId)) {
 				return {
@@ -2770,6 +2794,9 @@ export async function recoverFactoryNodeHold(
 				checkout_hold_settled: true,
 			}));
 			settledSuccessions++;
+		}
+		if (esc && fallbackLoop && !esc.checkout_hold_settled) {
+			updateEscalation(manifest.session_dir, manifest.task_id, fallbackLoop, () => ({ checkout_hold_settled: true }));
 		}
 		const nowIso = new Date(deps.now()).toISOString();
 		const recoveryReason = `Uncertain hold recovered for stopped node ${entry.node_id} (unknown effects)`;

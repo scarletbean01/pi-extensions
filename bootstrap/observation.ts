@@ -2458,7 +2458,7 @@ export function observeRunStatus(
 								.filter(rec => rec.review_revision === undefined).length;
 						} catch { /* ignore unreadable chain */ }
 					}
-					const interruptedReason = !revDecision
+					const interruptedReason = !revDecision && !esc.checkout_hold_settled
 						? uncertainEscalationReason(
 							manifest.session_dir,
 							manifest.review_plan,
@@ -4679,7 +4679,10 @@ function observeLadderSettlementAgents(
 				continue;
 			}
 			let skipMissingFinal = false;
-			if (esc.phase === "committed" || esc.phase === "fencing_original" || esc.phase === "launching") {
+			if (esc.checkout_hold_settled === true && loopFinalized && fbProc !== "alive" && !fbDetached) {
+				extras.push({ node_id: fbLabel, resource: "closed", execution: "failed", state: "done", process_state: "exited" });
+				skipMissingFinal = true;
+			} else if (esc.phase === "committed" || esc.phase === "fencing_original" || esc.phase === "launching") {
 				if (!loopFinalized) {
 					const phaseProc = esc.phase === "committed" && fbProc === "unknown" ? "exited" : fbProc;
 					extras.push({ node_id: fbLabel, resource: "planned", execution: "waiting", state: "waiting", process_state: phaseProc });
