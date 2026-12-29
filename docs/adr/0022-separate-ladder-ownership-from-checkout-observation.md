@@ -1,6 +1,6 @@
 # Separate ladder ownership from checkout observation
 
-Status: accepted design, not yet implemented.
+Status: accepted.
 
 [ADR 0020](0020-climb-a-persona-model-ladder-before-persona-fallback.md) keeps every rung of a Node's Model ladder on the same checkout. We will keep Write-path ownership across retries and through Loop body finalization without holding that checkout exclusively just because a Node has a ladder. This lets independent branches, including separate review loops and Nodes using the same Persona, overlap without weakening strict evidence policies.
 
