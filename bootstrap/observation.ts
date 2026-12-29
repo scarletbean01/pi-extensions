@@ -4121,14 +4121,25 @@ export function directionExhaustions(
 			continue;
 		}
 		const hasLadderExhaustion = Boolean(builderLadder?.evidence.exhausted);
+		const loopEsc = loop.fallback?.instance_id ? readEscalation(dir, manifest.task_id, loop) : undefined;
+		const fallbackStartupFailed = Boolean(
+			loopEsc &&
+			loopEsc.phase === "failed" &&
+			!loop.fallback?.model_ladder?.length &&
+			finalization.finalized_by === "dispatcher" &&
+			finalization.exhausted &&
+			disposition?.state !== "cancelled" &&
+			attempt === loopEsc.fallback_attempt &&
+			!route,
+		);
 		// An approval at the limit is still a success. Don't retroactively exhaust a loop because another loop later reserved budget.
 		if (route === "approve") continue;
-		if (!hasLadderExhaustion && (!limit || (!explicit && !ladderExplicit && !finalization.settled_capacity))) {
+		if (!hasLadderExhaustion && !fallbackStartupFailed && (!limit || (!explicit && !ladderExplicit && !finalization.settled_capacity))) {
 			if (route === "reject" && finalization.finalized_by !== "dispatcher") throw new Error(`Missing exhaustion cause for ${key}`);
 			continue;
 		}
 		const outboundDests = outboundEdgesOf(manifest.pane_manifest, entry.instance_id).map(target => `${target}.1`);
-		const hasFeedbackTarget = Boolean(route) || !ladderLoop || Boolean(reviewedBuilderAttempt(dir, manifest.task_id, loop, attempt));
+		const hasFeedbackTarget = Boolean(route) || (!ladderLoop && !fallbackStartupFailed) || Boolean(reviewedBuilderAttempt(dir, manifest.task_id, loop, attempt));
 		const feedbackDests = hasFeedbackTarget
 			? (() => {
 				const feedback = reviewFeedbackDestination(dir, manifest.task_id, loop, attempt);
@@ -4172,9 +4183,12 @@ export function directionExhaustions(
 		if (emittedRequestIds.has(request_id)) continue;
 		emittedRequestIds.add(request_id);
 		handledLadderRoots.add(entry.instance_id);
+		const exhaustionReason = fallbackStartupFailed
+			? `${revisionExhaustionReason(loop, effectiveLimit)}; fallback ${loopEsc!.fallback_persona} failed to start (${finalization.exhausted?.reason ?? loopEsc!.error ?? "startup failed"}); plan on_exhausted: ${loop.on_exhausted}.`
+			: `${revisionExhaustionReason(loop, effectiveLimit)}; plan on_exhausted: ${loop.on_exhausted}.`;
 		results.push({ ...ids, request_id, node_id: node.node_id, node_attempt_id: key,
 			question: "This review loop is out of revision capacity. What should happen next?",
-			reason: `${revisionExhaustionReason(loop, effectiveLimit)}; plan on_exhausted: ${loop.on_exhausted}.`,
+			reason: exhaustionReason,
 			evidence: [`Run ${manifest.task_id}, finalized review ${key}`],
 			choices: [{ choice_id: "retry", label: "Retry with a new brief" }, { choice_id: "takeover", label: "Take over the work manually" }, { choice_id: "discard", label: "Discard the escalation" }],
 			exhaustion: { blocked_by: effectiveLimit, on_exhausted: loop.on_exhausted }, state: "pending", response_recorded: false,
@@ -4461,23 +4475,24 @@ function observeLadderSettlementAgents(
 			extras.push({ node_id: `${label} ownership`, resource: "planned", execution: "needs_attention", state: "error", process_state: "unknown" });
 		}
 	};
-	for (const entry of manifest.pane_manifest) {
-		if (!entry.model_ladder?.length) continue;
+	const observeOneLadderRoot = (entry: AgentLaunch, opts?: { labelPrefix?: string; rootAttemptId?: string; rootOwnershipAttemptId?: string; forceCheckRoot?: boolean; alsoCheckLaunchOwnerFor?: string; skipMissingFinal?: boolean }): void => {
+		const labelPrefix = opts?.labelPrefix ?? entry.node_id;
 		const hasFinal = existsSync(ladderFinalPath(manifest.session_dir, entry.instance_id));
-		const launchOwnerAlive = isLaunchOwnerAlive(manifest.session_dir, entry.instance_id);
+		const launchOwnerAlive = isLaunchOwnerAlive(manifest.session_dir, entry.instance_id)
+			|| Boolean(opts?.alsoCheckLaunchOwnerFor && isLaunchOwnerAlive(manifest.session_dir, opts.alsoCheckLaunchOwnerFor));
 		if (launchOwnerAlive) {
-			extras.push({ node_id: `${entry.node_id} (launch owner)`, resource: "planned", execution: "running", state: "working", process_state: "alive" });
+			extras.push({ node_id: `${labelPrefix} (launch owner)`, resource: "planned", execution: "running", state: "working", process_state: "alive" });
 		}
 		let chain: SuccessionRecord[];
 		try {
 			chain = readNodeSuccessions(manifest.session_dir, manifest.task_id, entry.instance_id);
 		} catch {
-			extras.push({ node_id: `${entry.node_id} (successions)`, resource: "planned", execution: "needs_attention", state: "error", process_state: "unknown" });
-			continue;
+			extras.push({ node_id: `${labelPrefix} (successions)`, resource: "planned", execution: "needs_attention", state: "error", process_state: "unknown" });
+			return;
 		}
 		const rootProc = readReadyState(entry.instance_id);
 		const rootWorking = isProgressWorking(entry.instance_id);
-		const rootDetached = chain.length > 0 && detachedWithoutOutcome(manifest.session_dir, { instance_id: entry.instance_id });
+		const rootDetached = (chain.length > 0 || opts?.forceCheckRoot) && detachedWithoutOutcome(manifest.session_dir, { instance_id: entry.instance_id });
 		const succStates = chain.map(succ => {
 			const succId = succ.successor_instance_id;
 			const succKey = successionOutcomeKey(succ, hasReviewPlan);
@@ -4501,23 +4516,23 @@ function observeLadderSettlementAgents(
 		if (ladderAllStopped && hasUncertainOrInterrupted) {
 			clearableOwnershipRoots.add(entry.instance_id);
 		}
-		if (!hasFinal) {
-			extras.push({ node_id: `${entry.node_id} (ladder)`, resource: "planned", execution: "waiting", state: "waiting", process_state: rootProc });
+		if (!hasFinal && !(opts?.skipMissingFinal && chain.length === 0)) {
+			extras.push({ node_id: `${labelPrefix} (ladder)`, resource: "planned", execution: "waiting", state: "waiting", process_state: rootProc });
 		}
-		const rootLabel = `${entry.node_id} (${entry.instance_id})`;
-		if (chain.length > 0) {
+		const rootLabel = `${labelPrefix} (${entry.instance_id})`;
+		if (chain.length > 0 || opts?.forceCheckRoot) {
 			if (rootDetached) {
 				extras.push({ node_id: rootLabel, resource: "planned", execution: "needs_attention", state: "error", detached_without_outcome: true });
 			}
-			checkOwnership(entry, entry.instance_id, rootLabel, undefined, ladderAllStopped && hasUncertainOrInterrupted);
-			const rootKey = hasReviewPlan ? attemptKey(manifest.review_plan, entry.instance_id, 1) : entry.instance_id;
+			checkOwnership(entry, entry.instance_id, rootLabel, opts?.rootOwnershipAttemptId ?? opts?.rootAttemptId, ladderAllStopped && hasUncertainOrInterrupted);
+			const rootKey = opts?.rootAttemptId ?? (hasReviewPlan ? attemptKey(manifest.review_plan, entry.instance_id, 1) : entry.instance_id);
 			const rootHasOutcome = existsSync(resultPath(manifest.session_dir, rootKey)) || existsSync(dispositionPath(manifest.session_dir, rootKey));
 			if (rootProc === "alive" && (rootWorking || (!rootHasOutcome && !hasFinal))) {
 				extras.push({ node_id: rootLabel, resource: "planned", execution: "running", state: "working", process_state: "alive" });
 			}
 		}
 		for (const { succ, succId, succProc, succWorking, succDetached, succHasOutcome } of succStates) {
-			const succLabel = `${entry.node_id} (${succId})`;
+			const succLabel = `${labelPrefix} (${succId})`;
 			if (succ.phase === "uncertain") {
 				if (succProc === "alive") {
 					extras.push({ node_id: succLabel, resource: "planned", execution: "needs_attention", state: "error", process_state: "alive" });
@@ -4539,6 +4554,105 @@ function observeLadderSettlementAgents(
 				extras.push({ node_id: succLabel, resource: "planned", execution: "needs_attention", state: "error", detached_without_outcome: true });
 			}
 			checkOwnership(entry, succId, succLabel, hasReviewPlan ? attemptKey(manifest.review_plan, succId, 1) : succ.successor_attempt_id, ladderAllStopped && hasUncertainOrInterrupted);
+		}
+	};
+	for (const entry of manifest.pane_manifest) {
+		if (!entry.model_ladder?.length) continue;
+		observeOneLadderRoot(entry);
+	}
+	if (manifest.review_plan) {
+		for (const loop of manifest.review_plan.loops) {
+			if (!loop.fallback?.instance_id) continue;
+			let esc: EscalationRecord | undefined;
+			try {
+				esc = readEscalation(manifest.session_dir, manifest.task_id, loop);
+			} catch {
+				extras.push({ node_id: `${loop.on_reject} (fallback escalation)`, resource: "planned", execution: "needs_attention", state: "error", process_state: "unknown" });
+				continue;
+			}
+			if (!esc) continue;
+			const targetEntry = manifest.pane_manifest.find(e => e.instance_id === loop.target);
+			if (!targetEntry) {
+				extras.push({ node_id: `${loop.on_reject} (fallback)`, resource: "planned", execution: "needs_attention", state: "error", process_state: "unknown" });
+				continue;
+			}
+			const fbId = esc.fallback_instance_id;
+			const fbAttKey = attemptKey(manifest.review_plan, fbId, esc.fallback_attempt);
+			const fbLabel = `${targetEntry.node_id} (fallback ${esc.fallback_persona})`;
+			const fbEntry: AgentLaunch = {
+				...targetEntry,
+				instance_id: fbId,
+				persona_name: esc.fallback_persona,
+				attempt_id: fbAttKey,
+				...(loop.fallback.model_ladder ? { model_ladder: loop.fallback.model_ladder } : {}),
+			};
+			const fbProc = readReadyState(fbId);
+			const fbWorking = isProgressWorking(fbId);
+			const fbDetached = detachedWithoutOutcome(manifest.session_dir, { instance_id: fbId });
+			const fbHasOutcome = existsSync(resultPath(manifest.session_dir, fbAttKey)) || existsSync(dispositionPath(manifest.session_dir, fbAttKey));
+			const fbHasFinal = Boolean(loop.fallback.model_ladder?.length && existsSync(ladderFinalPath(manifest.session_dir, fbId)));
+			const targetLaunchOwnerAlive = !targetEntry.model_ladder?.length && isLaunchOwnerAlive(manifest.session_dir, loop.target);
+			if (targetLaunchOwnerAlive) {
+				extras.push({ node_id: `${fbLabel} (launch owner)`, resource: "planned", execution: "running", state: "working", process_state: "alive" });
+			}
+			let loopFinalized = false;
+			try {
+				loopFinalized = Boolean(readFinalization(manifest.session_dir, manifest.task_id, loop, loop.reviewer, manifest.topology, manifest.version));
+			} catch {
+				extras.push({ node_id: `${loop.on_reject} (fallback finalization)`, resource: "planned", execution: "needs_attention", state: "error", process_state: "unknown" });
+				continue;
+			}
+			let skipMissingFinal = false;
+			if (esc.phase === "committed" || esc.phase === "fencing_original" || esc.phase === "launching") {
+				if (!loopFinalized) {
+					const phaseProc = esc.phase === "committed" && fbProc === "unknown" ? "exited" : fbProc;
+					extras.push({ node_id: fbLabel, resource: "planned", execution: "waiting", state: "waiting", process_state: phaseProc });
+				} else if (esc.phase === "committed") {
+					// Finalized (e.g. cancelled) before anything launched.
+					if (fbProc === "alive") {
+						extras.push({ node_id: fbLabel, resource: "planned", execution: "running", state: "working", process_state: "alive" });
+					} else if (fbProc !== "exited" && fbWorking) {
+						extras.push({ node_id: fbLabel, resource: "planned", execution: "needs_attention", state: "error", process_state: "unknown", recent_working_heartbeat: true });
+					} else if (fbProc === "unknown" && !fbHasOutcome) {
+						skipMissingFinal = true;
+					}
+				} else {
+					// Finalized while fencing_original or launching: require saved outcome + exited process to settle.
+					if (fbProc === "alive") {
+						extras.push({ node_id: fbLabel, resource: "planned", execution: "running", state: "working", process_state: "alive" });
+					} else if (fbProc !== "exited" && fbWorking) {
+						extras.push({ node_id: fbLabel, resource: "planned", execution: "needs_attention", state: "error", process_state: "unknown", recent_working_heartbeat: true });
+					} else if (fbHasOutcome && fbProc === "exited") {
+						skipMissingFinal = true;
+					} else {
+						extras.push({ node_id: fbLabel, resource: "planned", execution: "needs_attention", state: "error", process_state: "unknown" });
+					}
+				}
+			} else if (esc.phase === "uncertain") {
+				if (fbProc === "alive") {
+					extras.push({ node_id: fbLabel, resource: "planned", execution: "needs_attention", state: "error", process_state: "alive" });
+				} else if (fbProc !== "exited" && fbWorking) {
+					extras.push({ node_id: fbLabel, resource: "planned", execution: "needs_attention", state: "error", process_state: "unknown", recent_working_heartbeat: true });
+				} else {
+					extras.push({ node_id: fbLabel, resource: "planned", execution: "needs_attention", state: "error", process_state: "unknown" });
+				}
+			} else if (esc.phase === "admitted" && !fbHasOutcome && !fbHasFinal) {
+				extras.push({ node_id: fbLabel, resource: "planned", execution: "running", state: "working", process_state: fbProc });
+			}
+			const fbOwnAttemptId = hasReviewPlan ? attemptKey(manifest.review_plan, fbId, 1) : fbAttKey;
+			if (loop.fallback.model_ladder?.length) {
+				observeOneLadderRoot(fbEntry, { labelPrefix: fbLabel, rootAttemptId: fbAttKey, rootOwnershipAttemptId: fbOwnAttemptId, forceCheckRoot: true, alsoCheckLaunchOwnerFor: loop.target, skipMissingFinal });
+			} else {
+				const fbAllStopped = !targetLaunchOwnerAlive && fbProc === "exited" && !fbDetached
+					&& (esc.phase === "uncertain" || (!targetLaunchOwnerAlive && (esc.phase === "fencing_original" || esc.phase === "launching")));
+				if (fbDetached) {
+					extras.push({ node_id: `${fbLabel} (${fbId})`, resource: "planned", execution: "needs_attention", state: "error", detached_without_outcome: true });
+				}
+				checkOwnership(fbEntry, fbId, `${fbLabel} (${fbId})`, fbOwnAttemptId, fbAllStopped);
+				if (fbProc === "alive" && (fbWorking || !fbHasOutcome)) {
+					extras.push({ node_id: `${fbLabel} (${fbId})`, resource: "planned", execution: "running", state: "working", process_state: "alive" });
+				}
+			}
 		}
 	}
 	return { extras, clearableOwnershipRoots };

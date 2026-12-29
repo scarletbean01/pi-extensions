@@ -419,15 +419,31 @@ export function verifyBoundReviewPlan(definition: BoundDirectionDefinition, plan
 	const decisions = definition.agents.filter(agent => agent.decision);
 	if (!plan && decisions.length === 0) return;
 	const instance = (node: string) => roster.find(agent => agent.node_id === node)?.instance_id;
+	const laddersEqual = (a: ReadonlyArray<{ model: string; thinking?: string; tries: number }> | undefined, b: ReadonlyArray<{ model: string; thinking?: string; tries: number }> | undefined): boolean => {
+		if (!a && !b) return true;
+		if (!a || !b || a.length !== b.length) return false;
+		return a.every((rung, idx) => rung.model === b[idx]!.model && rung.thinking === b[idx]!.thinking && rung.tries === b[idx]!.tries);
+	};
 	if (!plan || plan.node_count !== definition.agents.length || plan.max_total_attempts !== definition.max_total_attempts || plan.loops.length !== decisions.length || decisions.some(({ node, decision: d }) => {
 		const loop = plan.loops.find(candidate => candidate.reviewer === instance(node.node_id));
 		const dCodes = d?.reject_exit_codes ?? [];
 		const lCodes = loop?.reject_exit_codes ?? [];
+		const dfb = d?.fallback;
+		const lfb = loop?.fallback;
+		const fallbackMismatch = Boolean(dfb) !== Boolean(lfb) || (
+			dfb && lfb && (
+				dfb.persona !== lfb.persona ||
+				(dfb.model !== undefined && dfb.model !== lfb.model) ||
+				(dfb.thinking !== undefined && dfb.thinking !== lfb.thinking) ||
+				!laddersEqual(dfb.model_ladder, lfb.model_ladder)
+			)
+		);
 		return !loop || !d || loop.field !== d.field || loop.approve !== d.approve || loop.reject !== d.reject ||
 			loop.target !== instance(d.on_reject) || loop.max_revisions !== d.max_revisions || loop.on_exhausted !== d.on_exhausted ||
 			Boolean(loop.structured_review) !== Boolean(d.structured_review) ||
 			(d.structured_review !== undefined && typeof d.structured_review !== "boolean") ||
 			(d.structured_review === true && (d.field === "findings" || d.reject_exit_codes !== undefined)) ||
+			fallbackMismatch ||
 			dCodes.length !== lCodes.length || dCodes.some((c, index) => c !== lCodes[index]) ||
 			loop.members.length !== d.loop_body.length || d.loop_body.some((member, index) => instance(member) !== loop.members[index]);
 	})) throw new Error("Run decision does not match the bound definition");

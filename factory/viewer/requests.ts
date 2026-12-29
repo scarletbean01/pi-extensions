@@ -26,6 +26,7 @@ import {
 	attemptKey,
 	attemptNumber,
 	finalizePath,
+	readEscalation,
 	readFinalization,
 	reviewFeedbackDestination,
 	reviewLoopFor,
@@ -696,13 +697,24 @@ export function createViewerDirectionReader(indexRoot: string) {
 				continue;
 			}
 			const hasLadderExhaustion = Boolean(builderLadder?.evidence.exhausted);
+			const loopEsc = loop.fallback?.instance_id ? readEscalation(dir, manifest.task_id, loop) : undefined;
+			const fallbackStartupFailed = Boolean(
+				loopEsc &&
+				loopEsc.phase === "failed" &&
+				!loop.fallback?.model_ladder?.length &&
+				finalization.finalized_by === "dispatcher" &&
+				finalization.exhausted &&
+				disposition?.state !== "cancelled" &&
+				attempt === loopEsc.fallback_attempt &&
+				!route,
+			);
 			if (route === "approve") continue;
-			if (!hasLadderExhaustion && (!limit || (!explicit && !ladderExplicit && !finalization.settled_capacity))) {
+			if (!hasLadderExhaustion && !fallbackStartupFailed && (!limit || (!explicit && !ladderExplicit && !finalization.settled_capacity))) {
 				if (route === "reject" && finalization.finalized_by !== "dispatcher") throw new Error(`Missing exhaustion cause for ${key}`);
 				continue;
 			}
 			const outboundDests = outboundEdgesOf(manifest.pane_manifest, entry.instance_id).map(target => `${target}.1`);
-			const hasFeedbackTarget = Boolean(route) || !ladderLoop || Boolean(reviewedBuilderAttempt(dir, manifest.task_id, loop, attempt));
+			const hasFeedbackTarget = Boolean(route) || (!ladderLoop && !fallbackStartupFailed) || Boolean(reviewedBuilderAttempt(dir, manifest.task_id, loop, attempt));
 			const feedbackDests = hasFeedbackTarget
 				? (() => {
 					const feedback = reviewFeedbackDestination(dir, manifest.task_id, loop, attempt);
@@ -760,13 +772,16 @@ export function createViewerDirectionReader(indexRoot: string) {
 			if (emittedRequestIds.has(request_id)) continue;
 			emittedRequestIds.add(request_id);
 			handledLadderRoots.add(entry.instance_id);
+			const exhaustionReason = fallbackStartupFailed
+				? `${revisionExhaustionReason(loop, effectiveLimit)}; fallback ${loopEsc!.fallback_persona} failed to start (${finalization.exhausted?.reason ?? loopEsc!.error ?? "startup failed"}); plan on_exhausted: ${loop.on_exhausted}.`
+				: `${revisionExhaustionReason(loop, effectiveLimit)}; plan on_exhausted: ${loop.on_exhausted}.`;
 			results.push({
 				...ids,
 				request_id,
 				node_id: node.node_id,
 				node_attempt_id: key,
 				question: "This review loop is out of revision capacity. What should happen next?",
-				reason: `${revisionExhaustionReason(loop, effectiveLimit)}; plan on_exhausted: ${loop.on_exhausted}.`,
+				reason: exhaustionReason,
 				evidence: [`Run ${manifest.task_id}, finalized review ${key}`],
 				choices: [
 					{ choice_id: "retry", label: "Retry with a new brief" },

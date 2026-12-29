@@ -572,9 +572,9 @@ export function readLoopBuilderLadderEvidence(params: {
 			// Fallback ladder has no final yet: do not report builder's pre-handoff final as exhausted.
 			return undefined;
 		}
-		// Fallback has no ladder: only fall back to builder's ladder if fallback ended non-successfully
-		// and builder was actually used up (not ended_unreachable).
-		if (esc.phase === "completed" || esc.phase === "admitted" || esc.phase === "launching" || esc.phase === "committed" || esc.phase === "fencing_original") {
+		// Fallback has no ladder: do not report the builder's ladder as used up while the fallback may still run
+		// or is uncertain without a finalized loop.
+		if (esc.phase !== "failed" && !(esc.phase === "uncertain" && readFinalization(dir, runId, loop, loop.reviewer))) {
 			return undefined;
 		}
 	}

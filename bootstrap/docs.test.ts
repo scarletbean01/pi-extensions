@@ -227,9 +227,8 @@ test("README fallback capacity and suspicion claims stay aligned with runtime po
 	const oneLoopError = /throw new Error\("(at most one escalating loop \(decision\.fallback\) is supported per run)[^"]*"\)/.exec(decisionsSource)?.[1];
 	assert.ok(oneLoopError, "Could not find the one-escalating-loop error in decisions.ts");
 	assert.ok(readme.toLowerCase().includes(oneLoopError.toLowerCase()), "README must preserve the one-escalating-loop rule from decisions.ts");
-	const factoryRefusal = /throw new Error\("[^"]*(Factory publication rejects decision\.fallback)"\)/.exec(planningSource)?.[1];
-	assert.ok(factoryRefusal, "Could not find the Factory refusal error in planning.ts");
-	assert.ok(readme.replaceAll("`", "").includes(factoryRefusal), "README must document the Factory refusal from planning.ts");
+	assert.equal(/Factory (?:publication )?rejects decision\.fallback/.test(planningSource), false, "planning.ts must no longer reject decision.fallback in factories");
+	assert.ok(readme.replaceAll("`", "").includes("Both Direct runs and Software factories accept decision.fallback"), "README must document that factories accept decision.fallback");
 
 	const reportOnlyLine = /return `(Non-convergence suspected \(report-only suspicion, not a Verdict; the Run is unchanged\))/.exec(reportingSource)?.[1];
 	assert.ok(reportOnlyLine, "Could not find the report-only suspicion label in reporting.ts");

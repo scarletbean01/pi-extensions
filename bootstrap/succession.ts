@@ -945,6 +945,7 @@ export function createReviewFallbackAdapter(loop: ReviewLoop): SuccessionAdapter
 				env: deps.env,
 				home: deps.home,
 				hostBackend: deps.hostBackendOf(manifest),
+				durable: Boolean(manifest.factory_managed),
 			});
 			return {
 				entry: prepared.entry,

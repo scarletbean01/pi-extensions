@@ -506,10 +506,15 @@ export function revisionCapacity(
 	options?: { builderTriesRemaining?: number },
 ): RevisionCapacity {
 	const { reserved, protectedFallback } = computeBudgetState(dir, run, plan, loop, attempt, strict);
-	const run_attempts_remaining = Math.max(0, plan.max_total_attempts - reserved - protectedFallback);
+	const esc = loop.fallback?.instance_id ? readEscalation(dir, run, loop) : undefined;
+	const inFallback = Boolean(esc && attempt >= esc.fallback_attempt);
+	// Inside an escalated fallback, the fallback's own protected pairs are available to it rather than blocking it.
+	const run_attempts_remaining = Math.max(0, plan.max_total_attempts - reserved - (inFallback ? 0 : protectedFallback));
 	const loop_revisions_remaining = options?.builderTriesRemaining !== undefined
 		? Math.max(0, options.builderTriesRemaining)
-		: Math.max(0, loop.max_revisions + 1 - attempt);
+		: inFallback
+			? Math.max(0, fallbackMaxReviewAttempt(loop, esc) - attempt)
+			: Math.max(0, loop.max_revisions + 1 - attempt);
 	const attempts_per_iteration = loop.members.length;
 	const remaining_iterations = Math.min(loop_revisions_remaining, Math.floor(run_attempts_remaining / attempts_per_iteration));
 	const blocked_by = loop_revisions_remaining === 0 ? "loop_limit" : remaining_iterations === 0 ? "run_budget" : undefined;

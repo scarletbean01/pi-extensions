@@ -34,6 +34,7 @@ import {
 } from "../../bootstrap/outcomes.ts";
 import { failFastPath, readFailFast } from "../../bootstrap/ownership.ts";
 import {
+	attemptKey,
 	attemptNumber,
 	blockedReviewForwardEdge,
 	escalationPath,
@@ -41,6 +42,7 @@ import {
 	finalizePath,
 	finalizedReviewRejection,
 	isFallbackInstance,
+	readEscalation,
 	readFinalization,
 	reviewLoopFor,
 	type ReviewLoop,
@@ -448,7 +450,7 @@ interface SharedNodeContext {
 	latestAttemptId?: string;
 	latestSourceInstance?: string;
 	finalization?: ReturnType<typeof readFinalization>;
-	ladderActor?: { instance_id: string; attempt_id: string; key: string };
+	ladderActor?: { instance_id: string; persona_name?: string; attempt_id: string; key: string; is_fallback?: boolean };
 	processState: ResolvedNodeObservation["process_state"];
 	readyAlive: boolean;
 	runCancelRecord?: ReturnType<typeof readRunCancelRecordSafe>["record"];
@@ -456,6 +458,55 @@ interface SharedNodeContext {
 	startedAt?: string;
 	updatedAt?: string;
 	waitingForHumanSince?: string;
+}
+
+/**
+ * Resolve a review loop builder node to its fallback persona's attempt (or fallback ladder's final/active attempt)
+ * once an escalation record exists and the fallback has a recorded outcome or ladder-final record.
+ * Strictly read-only (no symlinks).
+ */
+function resolveSafeFallbackSpeakerActor(
+	manifest: BootstrapManifest,
+	entry: AgentLaunch,
+	loop: ReviewLoop | undefined,
+): { instance_id: string; persona_name: string; attempt_num?: number; attempt_id: string; key: string; is_fallback: true } | undefined {
+	if (!loop || loop.target !== entry.instance_id || !loop.fallback?.instance_id) return undefined;
+	const dir = manifest.session_dir;
+	const task_id = manifest.task_id;
+	const esc = readEscalation(dir, task_id, loop);
+	if (!esc) return undefined;
+	const hasOutcomeAt = (key: string): boolean => {
+		const resP = resultPath(dir, key);
+		const dispP = dispositionPath(dir, key);
+		assertPathInsideDir(dir, resP, "fallback result");
+		assertPathInsideDir(dir, dispP, "fallback disposition");
+		return pathEntryExists(resP) || pathEntryExists(dispP);
+	};
+	if (loop.fallback.model_ladder?.length) {
+		const fbEntry: AgentLaunch = {
+			...entry,
+			instance_id: esc.fallback_instance_id,
+			persona_name: esc.fallback_persona,
+			attempt_id: `${esc.fallback_instance_id}.${esc.fallback_attempt}`,
+			model_ladder: loop.fallback.model_ladder,
+		};
+		const ladderFb = resolveSafeLadderSpeakerActor(manifest, fbEntry, esc.fallback_attempt);
+		if (ladderFb && (pathEntryExists(join(dir, `${esc.fallback_instance_id}.ladder-final.json`)) || hasOutcomeAt(ladderFb.key))) {
+			return { ...ladderFb, persona_name: esc.fallback_persona, is_fallback: true };
+		}
+	}
+	const fbAttKey = attemptKey(manifest.review_plan, esc.fallback_instance_id, esc.fallback_attempt);
+	if (hasOutcomeAt(fbAttKey)) {
+		return {
+			instance_id: esc.fallback_instance_id,
+			persona_name: esc.fallback_persona,
+			attempt_num: esc.fallback_attempt,
+			attempt_id: fbAttKey,
+			key: fbAttKey,
+			is_fallback: true,
+		};
+	}
+	return undefined;
 }
 
 /**
@@ -545,12 +596,15 @@ function resolveSingleAttemptFromContext(
 			? loop.reviewer
 			: (inbound.length === 1 ? inbound[0] : undefined));
 	const hasScopedAttempts = Boolean(review_plan && !manifest.session_dir_removed);
-	const resolvedLadderActor = entry.model_ladder?.length
-		? (isLatest && ctx.ladderActor
-			? ctx.ladderActor
-			: (review_plan ? resolveLadderAttemptRecord(dir, task_id, entry.instance_id, targetAttemptNum, true) : undefined))
-		: undefined;
+	const resolvedLadderActor = isLatest && ctx.ladderActor?.is_fallback
+		? ctx.ladderActor
+		: entry.model_ladder?.length
+			? (isLatest && ctx.ladderActor
+				? ctx.ladderActor
+				: (review_plan ? resolveLadderAttemptRecord(dir, task_id, entry.instance_id, targetAttemptNum, true) : undefined))
+			: undefined;
 	const actorInstanceId = resolvedLadderActor?.instance_id ?? entry.instance_id;
+	const actorPersonaName = (isLatest && ctx.ladderActor?.persona_name) ? ctx.ladderActor.persona_name : entry.persona_name;
 	const attemptId = resolvedLadderActor
 		? resolvedLadderActor.attempt_id
 		: (hasScopedAttempts || targetAttemptNum > 1
@@ -562,7 +616,9 @@ function resolveSingleAttemptFromContext(
 			? (attemptId ?? entry.instance_id)
 			: entry.instance_id);
 	const expected: CompletionExpectation = {
-		...expectationFor(manifest, actorInstanceId !== entry.instance_id ? { ...entry, instance_id: actorInstanceId } : entry),
+		...expectationFor(manifest, actorInstanceId !== entry.instance_id || actorPersonaName !== entry.persona_name
+			? { ...entry, instance_id: actorInstanceId, persona_name: actorPersonaName }
+			: entry),
 		attempt_id: attemptId,
 	};
 
@@ -584,7 +640,7 @@ function resolveSingleAttemptFromContext(
 		const identity = {
 			run_id: task_id,
 			node_id: entry.node_id,
-			persona_name: entry.persona_name,
+			persona_name: actorPersonaName,
 			instance_id: actorInstanceId,
 			...(attemptId ? { attempt_id: attemptId } : {}),
 		};
@@ -1160,32 +1216,40 @@ function resolveSharedNodeContext(
 	let attempt = currentAttempt(manifest, entry);
 	const finalization = loop && readFinalization(dir, task_id, loop, entry.instance_id, manifest.topology, manifest.version);
 	const ladderHint = finalization ? attemptNumber(finalization.attempt_id) : (attempt?.number ?? 1);
-	const ladderSpeaker = resolveSafeLadderSpeakerActor(manifest, entry, ladderHint);
+	const fallbackSpeaker = resolveSafeFallbackSpeakerActor(manifest, entry, loop);
+	const ladderSpeaker = fallbackSpeaker ?? resolveSafeLadderSpeakerActor(manifest, entry, ladderHint);
 	if (finalization && attempt && attemptNumber(finalization.attempt_id) < attempt.number) {
 		attempt = { ...attempt, number: attemptNumber(finalization.attempt_id) };
 	}
 	const attemptNum = ladderSpeaker
-		? (finalization
-			? attemptNumber(finalization.attempt_id)
-			: (ladderSpeaker.attempt_num ?? attempt?.number ?? 1))
+		? (fallbackSpeaker
+			? (fallbackSpeaker.attempt_num ?? attemptNumber(fallbackSpeaker.attempt_id))
+			: finalization
+				? attemptNumber(finalization.attempt_id)
+				: (ladderSpeaker.attempt_num ?? attempt?.number ?? 1))
 		: (attempt?.number ?? 1);
 	const attemptId = ladderSpeaker
-		? (attempt || review_plan ? `${entry.instance_id}.${attemptNum}` : entry.attempt_id)
+		? (fallbackSpeaker
+			? fallbackSpeaker.attempt_id
+			: (attempt || review_plan ? `${entry.instance_id}.${attemptNum}` : entry.attempt_id))
 		: (attempt ? `${entry.instance_id}.${attempt.number}` : entry.attempt_id);
 	const actorInstanceId = ladderSpeaker?.instance_id ?? entry.instance_id;
+	const actorPersonaName = fallbackSpeaker?.persona_name ?? entry.persona_name;
 	const actorAttemptId = ladderSpeaker?.attempt_id ?? attemptId;
 	const actorKey = ladderSpeaker?.key ?? (review_plan && (attempt || finalization) ? (attemptId ?? entry.instance_id) : entry.instance_id);
 	if (tracker) {
 		tracker.attemptNum = attemptNum;
 		tracker.attemptId = actorAttemptId;
 	}
-	if (finalization && attemptId && finalization.attempt_id !== attemptId) {
+	if (!fallbackSpeaker && finalization && attemptId && finalization.attempt_id !== attemptId) {
 		throw new Error("Finalization does not match the latest attempt");
 	}
 	if (tracker) {
 		tracker.key = actorKey;
 		tracker.expected = {
-			...expectationFor(manifest, actorInstanceId !== entry.instance_id ? { ...entry, instance_id: actorInstanceId } : entry),
+			...expectationFor(manifest, actorInstanceId !== entry.instance_id || actorPersonaName !== entry.persona_name
+				? { ...entry, instance_id: actorInstanceId, persona_name: actorPersonaName }
+				: entry),
 			attempt_id: actorAttemptId,
 		};
 	}
@@ -1253,7 +1317,14 @@ function resolveSharedNodeContext(
 		latestAttemptId: attemptId,
 		latestSourceInstance: attempt?.source,
 		finalization,
-		...(ladderSpeaker ? { ladderActor: { instance_id: ladderSpeaker.instance_id, attempt_id: ladderSpeaker.attempt_id, key: ladderSpeaker.key } } : {}),
+		...(ladderSpeaker ? {
+			ladderActor: {
+				instance_id: ladderSpeaker.instance_id,
+				...(fallbackSpeaker ? { persona_name: fallbackSpeaker.persona_name, is_fallback: true } : {}),
+				attempt_id: ladderSpeaker.attempt_id,
+				key: ladderSpeaker.key,
+			},
+		} : {}),
 		processState,
 		readyAlive,
 		runCancelRecord: runCancelInfo.record,

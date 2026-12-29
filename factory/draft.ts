@@ -9,7 +9,7 @@ const AGENT_ONLY_SETTINGS = new Set(["persona", "name", "model", "thinking", "sk
 const COMMAND_ONLY_SETTINGS = new Set(["command", "args", "working_directory"]);
 const DELEGATE_ONLY_SETTINGS = new Set(["delegate"]);
 const NODE_KEYS = "kind command args working_directory delegate name persona node_id sub_task role ownership read_paths write_paths acceptance_criteria constraints output_contract required_checks step predecessor successor depends_on join_policy dependency_policy task_timeout_ms dependency_wait_timeout_ms decision intervention";
-const DECISION_KEYS = "field approve reject on_reject max_revisions on_exhausted reject_exit_codes structured_review";
+const DECISION_KEYS = "field approve reject on_reject max_revisions on_exhausted reject_exit_codes structured_review fallback";
 const CONTRACT_KEYS = "required_fields properties require_artifacts required_artifact_paths required_checks";
 const PROPERTY_KEYS = "type required description min_length max_length enum";
 
@@ -62,10 +62,10 @@ export function validateDraftShape(draft: unknown): asserts draft is GenerateReq
 			if (node[field] !== undefined && typeof node[field] !== "string") throw new Error(`${label}.${field} must be a string`);
 		}
 		if (node.decision !== undefined) {
-			if (isRecord(node.decision) && node.decision.fallback !== undefined) {
-				throw new Error(`${label}.decision.fallback: escalation fallback is only supported on direct runs; Factory publication rejects decision.fallback`);
+			const decision = settings(node.decision, DECISION_KEYS, `${label}.decision`);
+			if (decision.fallback !== undefined) {
+				settings(decision.fallback, "persona", `${label}.decision.fallback`);
 			}
-			settings(node.decision, DECISION_KEYS, `${label}.decision`);
 		}
 		if (node.output_contract === undefined) continue;
 		const contract = settings(node.output_contract, CONTRACT_KEYS, `${label}.output_contract`);

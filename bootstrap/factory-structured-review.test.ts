@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { createManagerAuthority, factoryOperations } from "../factory/operations.ts";
 import { openRequestDatabase } from "./factory-requests.ts";
@@ -1096,14 +1097,14 @@ test("managed recovery refuses invalid saved findings on unclaimed offers even w
 	assert.equal(woke, 0);
 });
 
-test("Factory publication rejects decision.fallback without publishing a definition", t => {
-	const f = serviceFixture(t, ["implementer", "reviewer", "stronger"]);
-	const statePath = join(f.cwd, ".pi", "factories.json");
-	const coordPath = join(f.cwd, ".pi", "factory-coord.db");
+test("Factory publication accepts decision.fallback and enforces its structural limits", t => {
+	const f = serviceFixture(t, ["implementer", "reviewer", "stronger", "mid"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordPath = join(f.root, "factory-coordination.sqlite");
 	const open = () => factoryOperations(statePath, f.service, { coordinationPath: coordPath });
 	const fallbackDraft = {
 		topology: "graph" as const,
-		task: "Reject fallback in Factory",
+		task: "Allow fallback in Factory",
 		project_cwd: f.cwd,
 		agents: [
 			{ node_id: "build", persona: "implementer", sub_task: "Build" },
@@ -1121,9 +1122,67 @@ test("Factory publication rejects decision.fallback without publishing a definit
 		],
 	};
 
+	const published = open()({ action: "publish", name: "allow-fallback", draft: fallbackDraft as never, sessionModel: model });
+	assert.equal(published.current_version, "v1");
+	const db = new DatabaseSync(statePath);
+	try {
+		const row = db.prepare("SELECT definition FROM factory_versions WHERE factory_id = ? AND version = 'v1'").get(published.factory_id) as { definition: string };
+		const def = JSON.parse(row.definition) as { agents: Array<{ node: { node_id: string }; decision?: { fallback?: { persona: string; model?: string } }; fallback_spec?: { persona_name: string; system_prompt: string } }> };
+		const revDef = def.agents.find(a => a.node.node_id === "review");
+		assert.equal(revDef?.decision?.fallback?.persona, "stronger");
+		assert.equal(revDef?.fallback_spec?.persona_name, "stronger");
+		assert.ok(revDef?.fallback_spec?.system_prompt.length);
+	} finally {
+		db.close();
+	}
+
+	// Limits: structured_review required, two-agent loop only, one per run.
 	assert.throws(
-		() => open()({ action: "publish", name: "reject-fallback", draft: fallbackDraft as never, sessionModel: model }),
-		/direct runs.*decision\.fallback|Factory.*rejects decision\.fallback/i,
+		() => open()({
+			action: "publish",
+			name: "no-structured-review",
+			draft: {
+				...fallbackDraft,
+				agents: [
+					{ node_id: "build", persona: "implementer", sub_task: "Build" },
+					{ node_id: "review", persona: "reviewer", depends_on: ["build"], sub_task: "Review", decision: { on_reject: "build", fallback: { persona: "stronger" } } },
+				],
+			} as never,
+			sessionModel: model,
+		}),
+		/structured_review/i,
 	);
-	assert.equal(existsSync(statePath), false);
+	assert.throws(
+		() => open()({
+			action: "publish",
+			name: "three-agent-loop",
+			draft: {
+				...fallbackDraft,
+				agents: [
+					{ node_id: "build", persona: "implementer", sub_task: "Build" },
+					{ node_id: "mid", persona: "mid", depends_on: ["build"], sub_task: "Mid" },
+					{ node_id: "review", persona: "reviewer", depends_on: ["mid"], sub_task: "Review", decision: { on_reject: "build", structured_review: true, fallback: { persona: "stronger" } } },
+				],
+			} as never,
+			sessionModel: model,
+		}),
+		/two-agent loop/i,
+	);
+	assert.throws(
+		() => open()({
+			action: "publish",
+			name: "two-fallbacks",
+			draft: {
+				...fallbackDraft,
+				agents: [
+					{ node_id: "build1", persona: "implementer", sub_task: "Build 1" },
+					{ node_id: "review1", persona: "reviewer", depends_on: ["build1"], sub_task: "Review 1", decision: { on_reject: "build1", structured_review: true, fallback: { persona: "stronger" } } },
+					{ node_id: "build2", persona: "implementer", sub_task: "Build 2" },
+					{ node_id: "review2", persona: "reviewer", depends_on: ["build2"], sub_task: "Review 2", decision: { on_reject: "build2", structured_review: true, fallback: { persona: "stronger" } } },
+				],
+			} as never,
+			sessionModel: model,
+		}),
+		/at most one escalating loop/i,
+	);
 });

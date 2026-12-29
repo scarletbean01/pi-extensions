@@ -289,9 +289,27 @@ export interface ResolvedNodeIsolation extends IsolationPolicy {
 	legacyUnisolated?: boolean;
 }
 
+interface RetainedFactoryFallback {
+	persona_name: string;
+	persona_file: string;
+	persona_source?: string;
+	persona_content_sha256: string;
+	system_prompt: string;
+	system_prompt_sha256: string;
+	model: string;
+	thinking: string;
+	model_ladder?: ResolvedModelRung[];
+	tools: { mode: "declared"; names: string[] } | { mode: "inherit" };
+	skills: { mode: "declared"; names: string[] } | { mode: "inherit" };
+	extensions: { mode: "isolated" | "inherit"; declared: string[]; paths: string[] };
+	mcp: { mode: "disabled" | "inherit" };
+	context_files?: { mode: "disabled" | "inherit" };
+}
+
 interface RetainedFactoryAgent {
 	node: PlannedNode;
 	decision?: PlannedDecision;
+	fallback_spec?: RetainedFactoryFallback;
 	persona_name: string;
 	persona_file: string;
 	system_prompt: string;
@@ -1913,13 +1931,20 @@ export function prepareFactoryDefinition(
 	sessionModel?: { provider: string; id: string; thinkingLevel?: string },
 ): RetainedFactoryDefinition {
 	const prepared = preparePlan(deps, request, sessionModel, true, "publication");
-	const { cwd, cleanup, cleanupSettleMs, goal, acceptance_criteria, constraints, form, collaborationMode, failurePolicy, writeScope, readyTimeout, taskTimeout, dependencyWaitTimeout, livenessTimeout, cancelGrace, mapped, coms, decisionPlan, ladderBudget, lanes } = prepared;
-	if ([...(decisionPlan?.decisions.values() ?? [])].some(decision => decision.fallback !== undefined)) {
-		throw new Error("Escalation fallback is only supported on direct runs; Factory publication rejects decision.fallback");
-	}
+	const { cwd, cleanup, cleanupSettleMs, goal, acceptance_criteria, constraints, form, collaborationMode, failurePolicy, writeScope, readyTimeout, taskTimeout, dependencyWaitTimeout, livenessTimeout, cancelGrace, mapped, coms, decisionPlan, ladderBudget, fallbackSpecs, lanes } = prepared;
 	validateFirstAttempts(prepared);
 	const restart = normalizeRestartPolicy(request.restart);
 	const warnings = closedLanePlanningWarnings(prepared.nodes, decisionPlan?.decisions, lanes, { factoryManaged: true });
+	const resolvePublishedThinking = (modelId: string, explicit: string | undefined, label: string): string => {
+		if (!/^[^\s/:\0]+\/[^\s/\0]+(?:\/[^\s/\0]+)*$/.test(modelId)) {
+			throw new Error(`${label}: model must resolve to a full provider/model ID (got ${JSON.stringify(modelId)})`);
+		}
+		const level = explicit ?? (sessionModel && modelId === `${sessionModel.provider}/${sessionModel.id}` ? sessionModel.thinkingLevel : null);
+		if (!isThinkingLevel(level)) {
+			throw new Error(`${label}: model ${modelId} has no valid resolved thinking level; declare a thinking level in the persona or model alias before publishing`);
+		}
+		return level;
+	};
 	return {
 		topology: request.topology, request_form: form, workspace_strategy: WORKSPACE_STRATEGY,
 		project_cwd: cwd, task: request.task, goal: goal ?? request.task, acceptance_criteria, constraints,
@@ -1945,16 +1970,6 @@ export function prepareFactoryDefinition(
 			const tools = parseToolList(def.tools);
 			// These values will be individual POSIX launcher arguments, not shell source.
 			if (def.allowedSkills?.some(skill => skill.includes("\0"))) throw new Error(`Node ${node.node_id}: skills cannot contain NUL characters`);
-			const resolvePublishedThinking = (modelId: string, explicit: string | undefined, label: string): string => {
-				if (!/^[^\s/:\0]+\/[^\s/\0]+(?:\/[^\s/\0]+)*$/.test(modelId)) {
-					throw new Error(`${label}: model must resolve to a full provider/model ID (got ${JSON.stringify(modelId)})`);
-				}
-				const level = explicit ?? (sessionModel && modelId === `${sessionModel.provider}/${sessionModel.id}` ? sessionModel.thinkingLevel : null);
-				if (!isThinkingLevel(level)) {
-					throw new Error(`${label}: model ${modelId} has no valid resolved thinking level; declare a thinking level in the persona or model alias before publishing`);
-				}
-				return level;
-			};
 			const frozenLadder = modelLadder?.map((rung, idx) => ({
 				model: rung.model,
 				thinking: resolvePublishedThinking(rung.model, rung.thinking, `Node ${node.node_id} rung ${idx + 1}`),
@@ -1965,8 +1980,76 @@ export function prepareFactoryDefinition(
 				? frozenLadder[0]!.thinking
 				: resolvePublishedThinking(resolvedModel.model, resolvedModel.thinking, `Node ${node.node_id}`);
 			const skillNames = effectiveAllowedSkills(def.allowedSkills, isolation);
+			let decision = decisionPlan?.decisions.get(node.node_id);
+			let fallback_spec: RetainedFactoryFallback | undefined;
+			if (decision?.fallback) {
+				const fbSpec = fallbackSpecs?.get(node.node_id);
+				if (!fbSpec) {
+					throw new Error(`Node ${node.node_id}: missing resolved fallback specification for ${decision.fallback.persona}`);
+				}
+				if (fbSpec.def.allowedSkills?.some(skill => skill.includes("\0"))) {
+					throw new Error(`Node ${node.node_id} fallback: skills cannot contain NUL characters`);
+				}
+				const fbTools = parseToolList(fbSpec.def.tools);
+				const fbLadder = fbSpec.modelLadder?.map((rung, idx) => ({
+					model: rung.model,
+					thinking: resolvePublishedThinking(rung.model, rung.thinking, `Node ${node.node_id} fallback rung ${idx + 1}`),
+					tries: rung.tries,
+				}));
+				const fbModel = fbLadder ? fbLadder[0]!.model : fbSpec.resolvedModel.model;
+				const fbThinking = fbLadder
+					? fbLadder[0]!.thinking
+					: resolvePublishedThinking(fbSpec.resolvedModel.model, fbSpec.resolvedModel.thinking, `Node ${node.node_id} fallback`);
+				const fbSkills = effectiveAllowedSkills(fbSpec.def.allowedSkills, fbSpec.isolation);
+				const fbExtensions = [...new Set(fbSpec.extensions)];
+				decision = {
+					...decision,
+					fallback: {
+						...decision.fallback,
+						persona: fbSpec.def.name,
+						persona_file: fbSpec.def.file,
+						...(fbSpec.def.source !== undefined ? { persona_source: fbSpec.def.source } : {}),
+						persona_content_sha256: fbSpec.personaContentSha256,
+						model: fbModel,
+						thinking: fbThinking,
+						...(fbLadder ? { model_ladder: fbLadder } : {}),
+						tools: fbTools,
+						extensions: fbExtensions,
+						...(fbSkills !== undefined ? { allowed_skills: fbSkills } : {}),
+						inherit_extensions: fbSpec.isolation.inheritExtensions,
+						inherit_mcp: fbSpec.isolation.inheritMcp,
+						inherit_skills: fbSpec.isolation.inheritSkills,
+						context_files: fbSpec.isolation.contextFiles,
+						system_prompt_sha256: fbSpec.systemPromptSha256,
+					},
+				};
+				fallback_spec = {
+					persona_name: fbSpec.def.name,
+					persona_file: fbSpec.def.file,
+					...(fbSpec.def.source !== undefined ? { persona_source: fbSpec.def.source } : {}),
+					persona_content_sha256: fbSpec.personaContentSha256,
+					system_prompt: fbSpec.def.systemPrompt,
+					system_prompt_sha256: fbSpec.systemPromptSha256,
+					model: fbModel,
+					thinking: fbThinking,
+					...(fbLadder ? { model_ladder: fbLadder.map(r => ({ ...r })) } : {}),
+					tools: fbTools.length ? { mode: "declared", names: fbTools } : { mode: "inherit" },
+					skills: fbSkills === undefined ? { mode: "inherit" } : { mode: "declared", names: fbSkills },
+					extensions: {
+						mode: fbSpec.isolation.inheritExtensions ? "inherit" : "isolated",
+						declared: fbSpec.def.extensions ?? [],
+						paths: fbExtensions,
+					},
+					mcp: {
+						mode: fbSpec.isolation.inheritMcp ? "inherit" : "disabled",
+					},
+					context_files: {
+						mode: fbSpec.isolation.contextFiles ? "inherit" : "disabled",
+					},
+				};
+			}
 			return {
-				node, decision: decisionPlan?.decisions.get(node.node_id), persona_name: def.name, persona_file: def.file,
+				node, decision, ...(fallback_spec ? { fallback_spec } : {}), persona_name: def.name, persona_file: def.file,
 				system_prompt: def.systemPrompt, model: frozenModel,
 				thinking,
 				...(frozenLadder ? { model_ladder: frozenLadder } : {}),
@@ -2157,10 +2240,38 @@ export function prepareFromRetainedDefinition(
 	const maxTotalAttemptsCeiling = Math.min(projectLimits.ceilings.maxTotalAttempts ?? Infinity, globalLimits.ceilings.maxTotalAttempts ?? Infinity);
 
 	const decisions = new Map<string, PlannedDecision>();
+	let fallbackCount = 0;
 	for (const entry of definition.agents) {
-		if (!entry.decision) continue;
+		const rawFallbackSpec = (entry as { fallback_spec?: unknown }).fallback_spec;
+		if (!entry.decision) {
+			if (rawFallbackSpec !== undefined) {
+				throw new Error(`Node ${entry.node.node_id}: retained fallback_spec requires decision.fallback`);
+			}
+			continue;
+		}
 		if (entry.decision.fallback !== undefined) {
-			throw new Error(`Node ${entry.node.node_id}: escalation fallback is only supported on direct runs; Factory rejects decision.fallback`);
+			if (entry.node.kind === "command" || entry.node.kind === "delegate") {
+				throw new Error(`Node ${entry.node.node_id}: fallback is only supported on agent decision nodes`);
+			}
+			if (!isRecord(entry.decision.fallback) || typeof entry.decision.fallback.persona !== "string" || !entry.decision.fallback.persona.trim()) {
+				throw new Error(`Node ${entry.node.node_id}: retained decision.fallback must name a persona`);
+			}
+			if (entry.decision.structured_review !== true) {
+				throw new Error(`Node ${entry.node.node_id}: decision.fallback requires decision.structured_review: true`);
+			}
+			if (!Array.isArray(entry.decision.loop_body) || entry.decision.loop_body.length !== 2) {
+				throw new Error(`Node ${entry.node.node_id}: decision.fallback requires a two-agent loop body (got ${entry.decision.loop_body.join(" → ")})`);
+			}
+			const targetNode = nodes.find(candidate => candidate.node_id === entry.decision!.on_reject);
+			if (!targetNode || !resolveRunnerCapabilities(targetNode)?.persona_fallback) {
+				throw new Error(`Node ${entry.node.node_id}: decision.fallback target ${entry.decision.on_reject} cannot be a ${targetNode?.kind ?? "missing"} node`);
+			}
+			fallbackCount += 1;
+			if (fallbackCount > 1) {
+				throw new Error("at most one escalating loop (decision.fallback) is supported per run; other review loops stay ordinary");
+			}
+		} else if (rawFallbackSpec !== undefined) {
+			throw new Error(`Node ${entry.node.node_id}: retained fallback_spec requires decision.fallback`);
 		}
 		if (entry.decision.structured_review !== undefined) {
 			if (entry.node.kind === "command" || entry.node.kind === "delegate") {
@@ -2256,13 +2367,43 @@ export function prepareFromRetainedDefinition(
 		write_paths: node.write_paths,
 	})));
 
+	const validateRetainedLadder = (rawLadder: unknown, label: string, expectedModel: string, expectedThinking: string): ResolvedModelRung[] => {
+		if (!Array.isArray(rawLadder) || rawLadder.length === 0 || rawLadder.length > 5) {
+			throw new Error(`${label}: retained model_ladder must be a non-empty array of at most 5 rungs`);
+		}
+		let totalTries = 0;
+		const parsed = rawLadder.map((rung, idx) => {
+			if (!isRecord(rung) || typeof rung.model !== "string" || !/^[^\s/:\0]+\/[^\s/\0]+(?:\/[^\s/\0]+)*$/.test(rung.model)) {
+				throw new Error(`${label}: retained model_ladder rung ${idx + 1} has invalid model`);
+			}
+			if (!isThinkingLevel(rung.thinking)) {
+				throw new Error(`${label}: retained model_ladder rung ${idx + 1} has invalid thinking level ${JSON.stringify(rung.thinking)}`);
+			}
+			if (typeof rung.tries !== "number" || !Number.isSafeInteger(rung.tries) || rung.tries < 1 || rung.tries > 10) {
+				throw new Error(`${label}: retained model_ladder rung ${idx + 1} has invalid tries ${JSON.stringify(rung.tries)}`);
+			}
+			totalTries += rung.tries;
+			return { model: rung.model, thinking: rung.thinking, tries: rung.tries };
+		});
+		if (totalTries > 10) {
+			throw new Error(`${label}: retained model_ladder exceeds 10 total tries (${totalTries})`);
+		}
+		if (totalTries - 1 > maxRevisionsCeiling) {
+			throw new Error(`Retained model ladder for ${label} totals ${totalTries} tries (${totalTries - 1} revisions), exceeding live configured maxRevisions ceiling (${maxRevisionsCeiling})`);
+		}
+		if (parsed[0]!.model !== expectedModel || parsed[0]!.thinking !== expectedThinking) {
+			throw new Error(`${label}: retained model_ladder rung 1 must match retained model/thinking`);
+		}
+		return parsed;
+	};
+	const fallbackSpecs = new Map<string, PreparedFallbackSpec>();
 	const mapped = definition.agents.map((entry): PreparedNodeEntry => {
 		const isCommand = entry.node.kind === "command" || (entry as { kind?: string }).kind === "command";
 		const isDelegate = entry.node.kind === "delegate" || (entry as { kind?: string }).kind === "delegate";
 		if (isCommand || isDelegate) {
 			const agentRec = entry as unknown as Record<string, unknown>;
 			const nonAgentLabel = isDelegate ? "delegate" : "command";
-			for (const forbidden of ["model", "model_ladder", "thinking", "tools", "skills", "extensions", "mcp", "context_files", "system_prompt"] as const) {
+			for (const forbidden of ["model", "model_ladder", "thinking", "tools", "skills", "extensions", "mcp", "context_files", "system_prompt", "fallback_spec"] as const) {
 				if (agentRec[forbidden] !== undefined) {
 					throw new Error(`Node ${entry.node.node_id}: retained ${nonAgentLabel} node cannot carry ${forbidden}`);
 				}
@@ -2283,35 +2424,9 @@ export function prepareFromRetainedDefinition(
 		if (!isThinkingLevel(agentEntry.thinking)) {
 			throw new Error(`Node ${agentEntry.node.node_id}: invalid retained thinking level ${JSON.stringify(agentEntry.thinking)}`);
 		}
-		let modelLadder: ResolvedModelRung[] | undefined;
-		if (agentEntry.model_ladder !== undefined) {
-			if (!Array.isArray(agentEntry.model_ladder) || agentEntry.model_ladder.length === 0 || agentEntry.model_ladder.length > 5) {
-				throw new Error(`Node ${agentEntry.node.node_id}: retained model_ladder must be a non-empty array of at most 5 rungs`);
-			}
-			let totalTries = 0;
-			modelLadder = agentEntry.model_ladder.map((rung, idx) => {
-				if (!isRecord(rung) || typeof rung.model !== "string" || !/^[^\s/:\0]+\/[^\s/\0]+(?:\/[^\s/\0]+)*$/.test(rung.model)) {
-					throw new Error(`Node ${agentEntry.node.node_id}: retained model_ladder rung ${idx + 1} has invalid model`);
-				}
-				if (!isThinkingLevel(rung.thinking)) {
-					throw new Error(`Node ${agentEntry.node.node_id}: retained model_ladder rung ${idx + 1} has invalid thinking level ${JSON.stringify(rung.thinking)}`);
-				}
-				if (typeof rung.tries !== "number" || !Number.isSafeInteger(rung.tries) || rung.tries < 1 || rung.tries > 10) {
-					throw new Error(`Node ${agentEntry.node.node_id}: retained model_ladder rung ${idx + 1} has invalid tries ${JSON.stringify(rung.tries)}`);
-				}
-				totalTries += rung.tries;
-				return { model: rung.model, thinking: rung.thinking, tries: rung.tries };
-			});
-			if (totalTries > 10) {
-				throw new Error(`Node ${agentEntry.node.node_id}: retained model_ladder exceeds 10 total tries (${totalTries})`);
-			}
-			if (totalTries - 1 > maxRevisionsCeiling) {
-				throw new Error(`Retained model ladder for ${agentEntry.node.node_id} totals ${totalTries} tries (${totalTries - 1} revisions), exceeding live configured maxRevisions ceiling (${maxRevisionsCeiling})`);
-			}
-			if (modelLadder[0]!.model !== agentEntry.model || modelLadder[0]!.thinking !== agentEntry.thinking) {
-				throw new Error(`Node ${agentEntry.node.node_id}: retained model_ladder rung 1 must match retained model/thinking`);
-			}
-		}
+		const modelLadder = agentEntry.model_ladder !== undefined
+			? validateRetainedLadder(agentEntry.model_ladder, `Node ${agentEntry.node.node_id}`, agentEntry.model, agentEntry.thinking)
+			: undefined;
 		const toolsList = agentEntry.tools.mode === "declared" ? agentEntry.tools.names : [];
 		const allowedSkills = agentEntry.skills.mode === "declared" ? agentEntry.skills.names : undefined;
 		if (allowedSkills?.some(skill => skill.includes("\0") || skill === "none")) {
@@ -2369,6 +2484,97 @@ export function prepareFromRetainedDefinition(
 				throw new Error(`Node ${agentEntry.node.node_id}: required retained extension not found or unreadable: ${extPath}`);
 			}
 		}
+		if (agentEntry.decision?.fallback) {
+			const fb = agentEntry.fallback_spec;
+			const fbLabel = `Node ${agentEntry.node.node_id} fallback`;
+			if (!fb || !isRecord(fb)) {
+				throw new Error(`${fbLabel}: missing retained fallback_spec`);
+			}
+			if (typeof fb.persona_name !== "string" || fb.persona_name !== agentEntry.decision.fallback.persona) {
+				throw new Error(`${fbLabel}: retained fallback_spec persona_name does not match decision.fallback.persona`);
+			}
+			if (typeof fb.system_prompt !== "string") {
+				throw new Error(`${fbLabel}: missing retained system_prompt`);
+			}
+			const computedPromptSha = createHash("sha256").update(fb.system_prompt).digest("hex");
+			if (fb.system_prompt_sha256 !== computedPromptSha) {
+				throw new Error(`${fbLabel}: retained system_prompt_sha256 does not match system_prompt`);
+			}
+			if (agentEntry.decision.fallback.system_prompt_sha256 !== undefined && agentEntry.decision.fallback.system_prompt_sha256 !== computedPromptSha) {
+				throw new Error(`${fbLabel}: decision.fallback.system_prompt_sha256 does not match retained fallback_spec`);
+			}
+			if (typeof fb.persona_content_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(fb.persona_content_sha256)) {
+				throw new Error(`${fbLabel}: invalid retained persona_content_sha256`);
+			}
+			if (!/^[^\s/:\0]+\/[^\s/\0]+(?:\/[^\s/\0]+)*$/.test(fb.model)) {
+				throw new Error(`${fbLabel}: invalid retained model ${JSON.stringify(fb.model)}`);
+			}
+			if (!isThinkingLevel(fb.thinking)) {
+				throw new Error(`${fbLabel}: invalid retained thinking level ${JSON.stringify(fb.thinking)}`);
+			}
+			if (agentEntry.decision.fallback.model !== undefined && agentEntry.decision.fallback.model !== fb.model) {
+				throw new Error(`${fbLabel}: decision.fallback.model does not match retained fallback_spec`);
+			}
+			if (agentEntry.decision.fallback.thinking !== undefined && agentEntry.decision.fallback.thinking !== fb.thinking) {
+				throw new Error(`${fbLabel}: decision.fallback.thinking does not match retained fallback_spec`);
+			}
+			const fbLadder = fb.model_ladder !== undefined
+				? validateRetainedLadder(fb.model_ladder, fbLabel, fb.model, fb.thinking)
+				: undefined;
+			const decLadder = agentEntry.decision.fallback.model_ladder;
+			if (Boolean(fbLadder) !== Boolean(decLadder) || (fbLadder && decLadder && canonicalJson(fbLadder) !== canonicalJson(decLadder))) {
+				throw new Error(`${fbLabel}: decision.fallback.model_ladder does not match retained fallback_spec`);
+			}
+			const fbToolsList = fb.tools.mode === "declared" ? fb.tools.names : [];
+			const fbSkills = fb.skills.mode === "declared" ? fb.skills.names : undefined;
+			if (fbSkills?.some(skill => skill.includes("\0") || skill === "none")) {
+				throw new Error(`${fbLabel}: invalid retained allowed skills`);
+			}
+			const fbExtMode = fb.extensions?.mode;
+			if (fbExtMode !== "isolated" && fbExtMode !== "inherit") {
+				throw new Error(`${fbLabel}: invalid retained extensions mode ${JSON.stringify(fbExtMode)}`);
+			}
+			if (!isRecord(fb.mcp) || (fb.mcp.mode !== "disabled" && fb.mcp.mode !== "inherit")) {
+				throw new Error(`${fbLabel}: invalid retained mcp policy`);
+			}
+			if (fb.context_files !== undefined && (!isRecord(fb.context_files) || (fb.context_files.mode !== "disabled" && fb.context_files.mode !== "inherit"))) {
+				throw new Error(`${fbLabel}: invalid retained context_files policy`);
+			}
+			const fbExtPaths = [...new Set(fb.extensions?.paths ?? [])];
+			for (const extPath of fbExtPaths) {
+				try {
+					if (!isAbsolute(extPath) || !statSync(extPath).isFile()) throw new Error("not a file");
+					accessSync(extPath, constants.R_OK);
+				} catch {
+					throw new Error(`${fbLabel}: required retained extension not found or unreadable: ${extPath}`);
+				}
+			}
+			fallbackSpecs.set(agentEntry.node.node_id, {
+				reviewerNodeId: agentEntry.node.node_id,
+				targetNodeId: agentEntry.decision.on_reject,
+				def: {
+					name: fb.persona_name,
+					description: "",
+					tools: fbToolsList.join(","),
+					systemPrompt: fb.system_prompt,
+					file: fb.persona_file,
+					...(fb.persona_source !== undefined ? { source: fb.persona_source } : {}),
+					allowedSkills: fbSkills,
+				},
+				extensions: fbExtPaths,
+				resolvedModel: { model: fb.model, thinking: fb.thinking },
+				...(fbLadder ? { modelLadder: fbLadder } : {}),
+				isolation: {
+					inheritExtensions: fbExtMode === "inherit",
+					inheritMcp: fb.mcp.mode === "inherit",
+					inheritSkills: fbSkills === undefined,
+					contextFiles: fb.context_files === undefined ? true : fb.context_files.mode === "inherit",
+					legacyUnisolated: false,
+				},
+				systemPromptSha256: fb.system_prompt_sha256,
+				personaContentSha256: fb.persona_content_sha256,
+			});
+		}
 		return {
 			node: agentEntry.node,
 			def: {
@@ -2397,8 +2603,17 @@ export function prepareFromRetainedDefinition(
 				throw new Error(`Node ${nodeId}: retained decision max_revisions (${decision.max_revisions}) does not match target ${decision.on_reject} model ladder tries (${expectedTries})`);
 			}
 		}
+		const fallbackDecision = [...decisionPlan.decisions.values()].find(d => d.fallback !== undefined);
+		if (fallbackDecision) {
+			const fbTries = fallbackTriesOf(fallbackDecision.fallback);
+			const minRequired = nodes.length + fallbackDecision.max_revisions * fallbackDecision.loop_body.length + 2 * fbTries;
+			if (decisionPlan.max_total_attempts < minRequired) {
+				throw new Error(`Retained max_total_attempts (${decisionPlan.max_total_attempts} from ${decisionPlan.max_total_attempts_source}) cannot cover initial attempts, loop revisions, and the fallback attempts (${minRequired} required)`);
+			}
+		}
 	}
-	const hasModelLadder = ladderByNodeId.size > 0;
+	const hasFallbackLadder = [...fallbackSpecs.values()].some(spec => spec.modelLadder !== undefined);
+	const hasModelLadder = ladderByNodeId.size > 0 || hasFallbackLadder;
 	let ladderBudget: PreparedPlan["ladderBudget"];
 	if (hasModelLadder) {
 		const maxTotal = definition.max_total_attempts;
@@ -2453,6 +2668,7 @@ export function prepareFromRetainedDefinition(
 		ownershipSchedule,
 		decisionPlan,
 		...(ladderBudget ? { ladderBudget } : {}),
+		...(fallbackSpecs.size > 0 ? { fallbackSpecs } : {}),
 		lanes,
 		launchEvidence,
 		learnedConstraints,
