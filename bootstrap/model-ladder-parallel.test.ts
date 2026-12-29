@@ -953,38 +953,185 @@ test("live process group with dead owner blocks new shared admissions and marks 
 	after.release();
 });
 
-test("restarted command node with unusable pgid record blocks new shared admissions on the checkout", async t => {
-	const f = serviceFixture(t, ["helper"], { independentStateRoots: true });
-	const run = await f.service.generate({
-		topology: "team",
-		task: "Corrupt pgid on restart blocks checkout",
-		project_cwd: f.cwd,
-		cleanup: "manual",
-		agents: [
-			{ kind: "command", node_id: "cmd_corrupt", command: process.execPath, args: ["-e", "process.exit(0)"], write_paths: ["src/a/**"] },
-		],
-	}, model);
-	const entry = run.pane_manifest[0]!;
-	writeFileSync(commandProcessGroupPath(run.session_dir, entry.instance_id), "{corrupt-pgid");
+test("restarted command node with unusable pgid record blocks new shared admissions and releases after verified settlement", async t => {
+	// Case 1: no prior process-group lease -> cleanup refuses while corrupt .pgid.json remains,
+	// then full cleanup releases the hold after the operator removes/settles the corrupt file.
+	{
+		const f = serviceFixture(t, ["helper"], { independentStateRoots: true });
+		const run = await f.service.generate({
+			topology: "team",
+			task: "Corrupt pgid on restart without prior lease",
+			project_cwd: f.cwd,
+			cleanup: "manual",
+			agents: [
+				{ kind: "command", node_id: "cmd_corrupt", command: process.execPath, args: ["-e", "process.exit(0)"], write_paths: ["src/a/**"] },
+			],
+		}, model);
+		const entry = run.pane_manifest[0]!;
+		const pgFile = commandProcessGroupPath(run.session_dir, entry.instance_id);
+		writeFileSync(pgFile, "{corrupt-pgid");
 
-	const drv = createCommandDriver(join(run.session_dir, `${entry.instance_id}.config.json`), { skipComsServer: true, pollMs: 10 });
-	t.after(async () => { await drv.shutdown("reload"); });
-	await drv.start();
-	await drv.waitUntilSettled();
+		const drv = createCommandDriver(join(run.session_dir, `${entry.instance_id}.config.json`), { skipComsServer: true, pollMs: 10 });
+		t.after(async () => { await drv.shutdown("reload"); });
+		await drv.start();
+		await drv.waitUntilSettled();
 
-	assert.equal(f.service.status(run.task_id).agents.find(a => a.node_id === "cmd_corrupt")?.execution, "needs_attention");
-	await assert.rejects(
-		() => acquireCheckoutObservation({
+		assert.equal(f.service.status(run.task_id).agents.find(a => a.node_id === "cmd_corrupt")?.execution, "needs_attention");
+		await assert.rejects(
+			() => acquireCheckoutObservation({
+				projectCwd: f.cwd,
+				runId: "other-run",
+				nodeId: "other",
+				instanceId: "other-1",
+				attemptId: "other-1.1",
+				mode: "shared",
+				waitMs: 150,
+			}),
+			new RegExp(`run_id=${run.task_id}, node_id=cmd_corrupt`),
+		);
+
+		// Cleanup while the corrupt .pgid.json is still present must fail and keep the checkout blocked.
+		const failedClean = await f.service.cleanup(run.task_id, undefined, false, f.cwd);
+		assert.equal(failedClean.status, "error");
+		assert.ok(failedClean.cleanup_errors?.some(e => /unusable process group record/.test(e)));
+		await assert.rejects(
+			() => acquireCheckoutObservation({
+				projectCwd: f.cwd,
+				runId: "other-run",
+				nodeId: "other",
+				instanceId: "other-2",
+				attemptId: "other-2.1",
+				mode: "shared",
+				waitMs: 150,
+			}),
+			new RegExp(`run_id=${run.task_id}, node_id=cmd_corrupt`),
+		);
+
+		// Once the operator settles/removes the corrupt .pgid.json and runs full cleanup, admission resumes.
+		rmSync(pgFile, { force: true });
+		const cleaned = await f.service.cleanup(run.task_id, undefined, false, f.cwd);
+		assert.equal(cleaned.status, "cleaned");
+		const after = await acquireCheckoutObservation({
 			projectCwd: f.cwd,
 			runId: "other-run",
 			nodeId: "other",
-			instanceId: "other-1",
-			attemptId: "other-1.1",
+			instanceId: "other-3",
+			attemptId: "other-3.1",
 			mode: "shared",
-			waitMs: 150,
-		}),
-		new RegExp(`run_id=${run.task_id}, node_id=cmd_corrupt`),
-	);
+			waitMs: 500,
+		});
+		after.release();
+	}
+
+	// Case 2a: prior lease still names a live process group -> hold reuses its pgid, blocks while alive, clears once dead.
+	{
+		const f = serviceFixture(t, ["helper"], { independentStateRoots: true });
+		const run = await f.service.generate({
+			topology: "team",
+			task: "Corrupt pgid on restart with live prior lease",
+			project_cwd: f.cwd,
+			cleanup: "manual",
+			agents: [
+				{ kind: "command", node_id: "cmd_corrupt_live", command: process.execPath, args: ["-e", "process.exit(0)"], write_paths: ["src/a/**"] },
+			],
+		}, model);
+		const entry = run.pane_manifest[0]!;
+		const orphan = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+		assert.ok(orphan.pid);
+		await new Promise<void>((res, rej) => { orphan.once("spawn", res); orphan.once("error", rej); });
+		t.after(() => { try { process.kill(-orphan.pid!, "SIGKILL"); } catch { /* already exited */ } });
+
+		const priorLease = await acquireCheckoutObservation({
+			projectCwd: f.cwd,
+			sessionDir: run.session_dir,
+			runId: run.task_id,
+			nodeId: entry.node_id,
+			instanceId: entry.instance_id,
+			attemptId: entry.attempt_id ?? entry.instance_id,
+			mode: "shared",
+			waitMs: 500,
+		});
+		priorLease.trackProcessGroup(orphan.pid!, processStartTime(orphan.pid!));
+		markLeaseExited(f.cwd, run.session_dir, entry.instance_id);
+		writeFileSync(commandProcessGroupPath(run.session_dir, entry.instance_id), "{corrupt-pgid");
+
+		const drv = createCommandDriver(join(run.session_dir, `${entry.instance_id}.config.json`), { skipComsServer: true, pollMs: 10 });
+		t.after(async () => { await drv.shutdown("reload"); });
+		await drv.start();
+		await drv.waitUntilSettled();
+		assert.equal(f.service.status(run.task_id).agents.find(a => a.node_id === "cmd_corrupt_live")?.execution, "needs_attention");
+
+		await assert.rejects(
+			() => acquireCheckoutObservation({
+				projectCwd: f.cwd,
+				runId: "other-run",
+				nodeId: "other",
+				instanceId: "other-live-1",
+				attemptId: "other-live-1.1",
+				mode: "shared",
+				waitMs: 150,
+			}),
+			new RegExp(`run_id=${run.task_id}, node_id=cmd_corrupt_live`),
+		);
+
+		process.kill(-orphan.pid!, "SIGKILL");
+		await new Promise<void>(res => orphan.once("close", () => res()));
+		const afterLive = await acquireCheckoutObservation({
+			projectCwd: f.cwd,
+			runId: "other-run",
+			nodeId: "other",
+			instanceId: "other-live-2",
+			attemptId: "other-live-2.1",
+			mode: "shared",
+			waitMs: 500,
+		});
+		afterLive.release();
+	}
+
+	// Case 2b: prior lease names an already-dead process group -> no permanent lock after restart.
+	{
+		const f = serviceFixture(t, ["helper"], { independentStateRoots: true });
+		const run = await f.service.generate({
+			topology: "team",
+			task: "Corrupt pgid on restart with dead prior lease",
+			project_cwd: f.cwd,
+			cleanup: "manual",
+			agents: [
+				{ kind: "command", node_id: "cmd_corrupt_dead", command: process.execPath, args: ["-e", "process.exit(0)"], write_paths: ["src/a/**"] },
+			],
+		}, model);
+		const entry = run.pane_manifest[0]!;
+		const priorLease = await acquireCheckoutObservation({
+			projectCwd: f.cwd,
+			sessionDir: run.session_dir,
+			runId: run.task_id,
+			nodeId: entry.node_id,
+			instanceId: entry.instance_id,
+			attemptId: entry.attempt_id ?? entry.instance_id,
+			mode: "shared",
+			waitMs: 500,
+		});
+		priorLease.trackProcessGroup(DEAD_PID);
+		markLeaseExited(f.cwd, run.session_dir, entry.instance_id);
+		writeFileSync(commandProcessGroupPath(run.session_dir, entry.instance_id), "{corrupt-pgid");
+
+		const drv = createCommandDriver(join(run.session_dir, `${entry.instance_id}.config.json`), { skipComsServer: true, pollMs: 10 });
+		t.after(async () => { await drv.shutdown("reload"); });
+		await drv.start();
+		await drv.waitUntilSettled();
+		assert.equal(f.service.status(run.task_id).agents.find(a => a.node_id === "cmd_corrupt_dead")?.execution, "needs_attention");
+
+		const afterDead = await acquireCheckoutObservation({
+			projectCwd: f.cwd,
+			runId: "other-run",
+			nodeId: "other",
+			instanceId: "other-dead-1",
+			attemptId: "other-dead-1.1",
+			mode: "shared",
+			waitMs: 500,
+		});
+		afterDead.release();
+	}
 });
 
 test("cancellation between attempts prevents replacement without charging another try", async t => {

@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { existsSync, mkdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import {
-	atomicJson, delay, parseCompletion, parseWorkerConfig, pathEntryExists, processAlive, processGroupAlive, processStartTime, readJson, readRegularJsonNoSymlink, resultPath, withSyncRunLock, type WorkerConfig,
+	atomicJson, commandProcessGroupPath, delay, parseCompletion, parseWorkerConfig, pathEntryExists, processAlive, processGroupAlive, processStartTime, readJson, readRegularJsonNoSymlink, resultPath, withSyncRunLock, type WorkerConfig,
 } from "./session-store.ts";
 import { readFinalization, reviewLoopFor } from "./review-loop.ts";
 import { parseSuccessionCooperationGroup, readNodeSuccessions, successionCooperationGroup, successionCooperationGroupForRoot, successionGroupSettled } from "./succession-store.ts";
@@ -61,6 +61,8 @@ interface CheckoutLeaseRecord {
 	writer_may_survive?: boolean;
 	/** True when a succession hold was placed for an agent that never wrote a readiness file (distinguished from unreadable evidence). */
 	never_ready?: boolean;
+	/** True when a restarted command/delegate found an unusable .pgid.json with no prior process-group lease. */
+	unusable_pgid?: boolean;
 }
 
 export interface CheckoutObservationLease {
@@ -97,7 +99,8 @@ function validRecord(raw: unknown): raw is CheckoutLeaseRecord {
 		(record.process_group_id === undefined || (typeof record.process_group_id === "number" && Number.isInteger(record.process_group_id))) &&
 		(record.process_group_start_time === undefined || typeof record.process_group_start_time === "string") &&
 		(record.writer_may_survive === undefined || typeof record.writer_may_survive === "boolean") &&
-		(record.never_ready === undefined || typeof record.never_ready === "boolean");
+		(record.never_ready === undefined || typeof record.never_ready === "boolean") &&
+		(record.unusable_pgid === undefined || typeof record.unusable_pgid === "boolean");
 }
 
 function checkoutIdentity(projectCwd: string): string {
@@ -520,9 +523,14 @@ export function releaseCheckoutObservationRun(request: {
 				return true;
 			}
 			// A Host resource closure alone cannot settle an uncertain lease without PID evidence,
-			// unless full cleanup verified every recorded terminal closed and the replaced agent never wrote a readiness file.
+			// unless full cleanup verified every recorded terminal closed and either the replaced agent
+			// never wrote a readiness file or an unusable .pgid.json record has been removed/settled.
 			if (lease.writer_may_survive && lease.pid === undefined && lease.process_group_id === undefined) {
-				if (!(lease.never_ready === true && request.releaseGroups === true && request.verifiedAllClosed === true)) {
+				const neverReadySettled = lease.never_ready === true && request.releaseGroups === true && request.verifiedAllClosed === true;
+				const unusablePgidSettled = lease.unusable_pgid === true && request.releaseGroups === true && request.verifiedAllClosed === true &&
+					!pathEntryExists(commandProcessGroupPath(request.sessionDir, lease.attempt_id)) &&
+					!pathEntryExists(commandProcessGroupPath(request.sessionDir, lease.instance_id));
+				if (!neverReadySettled && !unusablePgidSettled) {
 					kept.push({ node_id: lease.node_id, instance_id: lease.instance_id, reason: "unverified_writer" });
 					return true;
 				}
@@ -687,6 +695,100 @@ export function holdCheckoutObservationForSurvivingProcessGroup(params: {
 			if (i === existingIdx || leases[i]!.parked) continue;
 			leases[i] = { ...leases[i]!, interference_detected: true, interference_reason: UNCERTAIN_WRITER_OVERLAP_REASON };
 		}
+		if (existingIdx >= 0) leases[existingIdx] = { ...leases[existingIdx]!, ...record };
+		else leases.push(record);
+		persist(path, leases);
+	});
+}
+
+/**
+ * Record an exclusive surviving-writer hold when a restarted command/delegate finds an unusable
+ * `.pgid.json` record. Reuses the prior lease's `process_group_id`/`start_time` when available so
+ * the hold clears once that group exits; otherwise marks `unusable_pgid: true` (never `never_ready`)
+ * so full cleanup can release it after the operator removes/settles the corrupt record.
+ */
+export function holdCheckoutObservationForUnusableProcessGroup(params: {
+	projectCwd: string;
+	sessionDir: string;
+	runId: string;
+	nodeId: string;
+	instanceId: string;
+	attemptId: string;
+	cooperationGroup?: string;
+	registryDirectory?: string;
+}): void {
+	let checkout: string;
+	try { checkout = checkoutIdentity(params.projectCwd); }
+	catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+		throw error;
+	}
+	const path = registryPath(checkout, params.registryDirectory);
+	mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
+	const key = path.slice(0, -5);
+	withSyncRunLock(key, () => {
+		const rawLeases = readLeases(path);
+		const priorPgLease = rawLeases.find(
+			lease => lease.run_id === params.runId &&
+				lease.session_dir === params.sessionDir &&
+				lease.instance_id === params.instanceId &&
+				lease.attempt_id === params.attemptId &&
+				lease.process_group_id !== undefined,
+		);
+		const leases = compact(path);
+		const markPeers = (skipId?: string) => {
+			for (let i = 0; i < leases.length; i++) {
+				if (leases[i]!.id === skipId || leases[i]!.parked) continue;
+				leases[i] = { ...leases[i]!, interference_detected: true, interference_reason: UNCERTAIN_WRITER_OVERLAP_REASON };
+			}
+		};
+		if (priorPgLease?.process_group_id !== undefined) {
+			const existingIdx = leases.findIndex(lease => lease.id === priorPgLease.id);
+			const updated: CheckoutLeaseRecord = {
+				version: 1,
+				id: existingIdx >= 0 ? leases[existingIdx]!.id : `pg-hold:${randomUUID()}`,
+				checkout,
+				run_id: params.runId,
+				node_id: params.nodeId,
+				instance_id: params.instanceId,
+				attempt_id: params.attemptId,
+				mode: "exclusive",
+				...(params.cooperationGroup ? { cooperation_group: params.cooperationGroup } : {}),
+				parked: true,
+				session_dir: params.sessionDir,
+				process_group_id: priorPgLease.process_group_id,
+				...(priorPgLease.process_group_start_time ? { process_group_start_time: priorPgLease.process_group_start_time } : {}),
+				writer_may_survive: true,
+			};
+			markPeers(existingIdx >= 0 ? leases[existingIdx]!.id : undefined);
+			if (existingIdx >= 0) leases[existingIdx] = { ...leases[existingIdx]!, ...updated };
+			else leases.push(updated);
+			persist(path, leases);
+			return;
+		}
+		const existingIdx = leases.findIndex(
+			lease => lease.run_id === params.runId &&
+				lease.session_dir === params.sessionDir &&
+				lease.instance_id === params.instanceId &&
+				lease.attempt_id === params.attemptId &&
+				lease.unusable_pgid === true,
+		);
+		const record: CheckoutLeaseRecord = {
+			version: 1,
+			id: existingIdx >= 0 ? leases[existingIdx]!.id : `pg-unusable:${randomUUID()}`,
+			checkout,
+			run_id: params.runId,
+			node_id: params.nodeId,
+			instance_id: params.instanceId,
+			attempt_id: params.attemptId,
+			mode: "exclusive",
+			...(params.cooperationGroup ? { cooperation_group: params.cooperationGroup } : {}),
+			parked: true,
+			session_dir: params.sessionDir,
+			writer_may_survive: true,
+			unusable_pgid: true,
+		};
+		markPeers(existingIdx >= 0 ? leases[existingIdx]!.id : undefined);
 		if (existingIdx >= 0) leases[existingIdx] = { ...leases[existingIdx]!, ...record };
 		else leases.push(record);
 		persist(path, leases);

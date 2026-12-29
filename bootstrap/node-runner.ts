@@ -17,7 +17,7 @@ import {
 	type UpstreamIndex,
 } from "./contracts.ts";
 import { verifyManagedBoundReviewPlan } from "./factory-requests.ts";
-import { acquireCheckoutObservation, checkoutObservationModeFor, holdCheckoutObservationForSuccession, holdCheckoutObservationForSurvivingProcessGroup, nodeCooperationGroup, riskLaneCheckoutPrerequisites, type CheckoutObservationLease } from "./checkout-observation.ts";
+import { acquireCheckoutObservation, checkoutObservationModeFor, holdCheckoutObservationForSurvivingProcessGroup, holdCheckoutObservationForUnusableProcessGroup, nodeCooperationGroup, riskLaneCheckoutPrerequisites, type CheckoutObservationLease } from "./checkout-observation.ts";
 import { requireReviewedBuilderAttempt, reviewMemberAttempt } from "./review-pairing.ts";
 import { assessAttemptRiskLane, evaluateDecisionApprovalRiskLane, captureLaneSnapshot, laneBeforePath, prepareLaneSnapshot, recordLaneObservationError, writePreparedLaneSnapshot } from "./lanes.ts";
 import { blockingWriteScopeFailure, captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, settleWriteScopeOnAbnormalEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
@@ -2223,15 +2223,14 @@ export function createNodeRunnerDriver(
 						const reason = `unusable process group record on restart: ${errorMessage(error)}`;
 						if (hasLocalCheckout) {
 							try {
-								holdCheckoutObservationForSuccession({
+								holdCheckoutObservationForUnusableProcessGroup({
 									projectCwd: config.project_cwd,
 									sessionDir: config.session_dir,
 									runId: config.task_id,
 									nodeId: config.node_id,
 									instanceId: config.instance_id,
 									attemptId: config.attempt_id ?? config.instance_id,
-									cooperationGroup: nodeCooperationGroup(config) ?? `succession:${config.task_id}:${config.instance_id}`,
-									writerMaySurvive: true,
+									cooperationGroup: nodeCooperationGroup(config),
 								});
 							} catch { /* unreadable registry fails closed */ }
 						}
