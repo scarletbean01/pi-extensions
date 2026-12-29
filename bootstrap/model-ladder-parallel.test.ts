@@ -1,15 +1,19 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { acquireCheckoutObservation } from "./checkout-observation.ts";
+import { createCommandDriver } from "./command-runner.ts";
 import { handoffOfferPath } from "./handoff.ts";
 import { ladderFinalPath, readLadderFinal } from "./ladder-state.ts";
 import { ownershipPath, parseOwnershipRecord, readFailFast } from "./ownership.ts";
 import { formatAgentStates } from "./reporting.ts";
-import { atomicJson, parseManifest, readJson, readyPath, type WorkerConfig } from "./session-store.ts";
+import { atomicJson, commandProcessGroupPath, parseManifest, processStartTime, readJson, readyPath, type WorkerConfig } from "./session-store.ts";
 import { readNodeSuccessions } from "./succession-store.ts";
 import { model, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
+import { writeScopePath, type WriteScopeRecord } from "./write-scope.ts";
 
 const DEAD_PID = 2 ** 22 + 54323;
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -679,9 +683,9 @@ test("crashed attempt without after record counts as concurrent until proven sto
 	assert.equal(betaStatus.write_scope?.status, "unknown");
 	assert.equal(betaStatus.write_scope?.attributable, false);
 
-	// Now prove alpha stopped and fence it via statusWithCleanup.
-	await alpha1.shutdown("quit");
+	// Now prove alpha stopped (leaving its crashed dead-PID lease in the registry, without shutdown release) and fence it.
 	markReadyExited(manifest.session_dir, by.get("alpha")!.instance_id);
+	markLeaseExited(f.cwd, manifest.session_dir, by.get("alpha")!.instance_id);
 	await f.service.statusWithCleanup(manifest.task_id, f.cwd);
 
 	// A later non-overlapping attempt (gamma) in the same Run must NOT be marked unknown because of crashed alpha1.
@@ -692,10 +696,295 @@ test("crashed attempt without after record counts as concurrent until proven sto
 	await gamma.complete({ status: "success", summary: "gamma after alpha proven stopped" });
 	await gamma.shutdown("quit");
 
+	const gammaScope = readJson<WriteScopeRecord>(writeScopePath(manifest.session_dir, by.get("gamma")!.instance_id));
+	assert.equal(gammaScope.assessment.status, "clean", `gamma should be clean, got ${gammaScope.assessment.reason}`);
+	assert.equal(gammaScope.assessment.attributable, true);
 	const gammaStatus = f.service.status(manifest.task_id).agents.find(a => a.node_id === "gamma")!;
 	assert.equal(gammaStatus.write_scope?.status, "clean");
 	assert.equal(gammaStatus.write_scope?.attributable, true);
-	assert.equal(existsSync(ladderFinalPath(manifest.session_dir, by.get("alpha")!.instance_id)), false);
+
+	// Crashed alpha1's own replacement (alpha2) must also be clean and attributable.
+	const alphaRec = readNodeSuccessions(manifest.session_dir, manifest.task_id, by.get("alpha")!.instance_id)[0]!;
+	const alpha2 = workerFromConfig(t, join(manifest.session_dir, `${alphaRec.successor_instance_id}.config.json`), makeModelOverrides("test-provider/strong"));
+	await alpha2.start();
+	await alpha2.beforeStart(successionWake(manifest.session_dir, manifest.token, by.get("alpha")!.instance_id, alphaRec.successor_instance_id, alphaRec.successor_attempt_id, alphaRec));
+	writeProjectFile(f.cwd, "src/a/a.txt", "2\n");
+	await alpha2.complete({ status: "success", summary: "alpha2 clean after crashed alpha1" });
+	await alpha2.shutdown("quit");
+	const alpha2Scope = readJson<WriteScopeRecord>(writeScopePath(manifest.session_dir, alphaRec.successor_instance_id));
+	assert.equal(alpha2Scope.assessment.status, "clean", `alpha2 should be clean, got ${alpha2Scope.assessment.reason}`);
+	assert.equal(alpha2Scope.assessment.attributable, true);
+});
+
+test("sole warning_only replacement attempt is clean and does not report lost Risk-lane continuity", async t => {
+	const f = serviceFixture(t, ["helper"]);
+	writePersona(f.cwd, "climber", ["models: test-provider/cheap x1, test-provider/strong x1"]);
+	writeProjectFile(f.cwd, "src/a/a.txt", "0\n");
+
+	const manifest = await f.service.generate({
+		topology: "graph",
+		task: "Sole standalone ladder replacement attribution",
+		project_cwd: f.cwd,
+		cleanup: "manual",
+		agents: [{ node_id: "alpha", persona: "climber", write_paths: ["src/a/**"], sub_task: "Alpha" }],
+	}, model);
+	const alphaEntry = manifest.pane_manifest[0]!;
+
+	const alpha1 = workerFromConfig(t, join(manifest.session_dir, `${alphaEntry.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+	await alpha1.start();
+	await alpha1.beforeStart();
+	writeProjectFile(f.cwd, "src/a/a.txt", "1\n");
+	await alpha1.complete({ status: "failure", summary: "alpha try 1 failed" });
+	await alpha1.shutdown("quit");
+	markReadyExited(manifest.session_dir, alphaEntry.instance_id);
+	const a1Scope = readJson<WriteScopeRecord>(writeScopePath(manifest.session_dir, alphaEntry.instance_id));
+	assert.equal(a1Scope.assessment.status, "clean");
+	assert.equal(a1Scope.assessment.attributable, true);
+
+	await f.service.statusWithCleanup(manifest.task_id, f.cwd);
+	const rec = readNodeSuccessions(manifest.session_dir, manifest.task_id, alphaEntry.instance_id)[0]!;
+	const alpha2 = workerFromConfig(t, join(manifest.session_dir, `${rec.successor_instance_id}.config.json`), makeModelOverrides("test-provider/strong"));
+	await alpha2.start();
+	await alpha2.beforeStart(successionWake(manifest.session_dir, manifest.token, alphaEntry.instance_id, rec.successor_instance_id, rec.successor_attempt_id, rec));
+	writeProjectFile(f.cwd, "src/a/a.txt", "2\n");
+	await alpha2.complete({ status: "success", summary: "alpha try 2 succeeded" });
+	await alpha2.shutdown("quit");
+
+	const a2Scope = readJson<WriteScopeRecord>(writeScopePath(manifest.session_dir, rec.successor_instance_id));
+	assert.equal(a2Scope.assessment.status, "clean", `replacement must stay clean, got ${a2Scope.assessment.reason}`);
+	assert.equal(a2Scope.assessment.attributable, true);
+});
+
+test("three-rung ladder where rung 2 crashes and rung 3 launches then fails does not poison later disjoint node", async t => {
+	const f = serviceFixture(t, ["helper"]);
+	writePersona(f.cwd, "climber", ["models: test-provider/cheap x1, test-provider/mid x1, test-provider/strong x1"]);
+	writePersona(f.cwd, "plain", ["model: test-provider/helper"]);
+	writeProjectFile(f.cwd, "src/a/a.txt", "0\n");
+	writeProjectFile(f.cwd, "src/after/b.txt", "0\n");
+
+	const manifest = await f.service.generate({
+		topology: "graph",
+		task: "Three-rung crash on rung 2 then failed rung 3",
+		project_cwd: f.cwd,
+		cleanup: "manual",
+		agents: [
+			{ node_id: "alpha", persona: "climber", write_paths: ["src/a/**"], sub_task: "Alpha" },
+			{ node_id: "after", persona: "plain", write_paths: ["src/after/**"], sub_task: "After" },
+		],
+	}, model);
+	const alphaEntry = manifest.pane_manifest.find(e => e.node_id === "alpha")!;
+	const afterEntry = manifest.pane_manifest.find(e => e.node_id === "after")!;
+
+	// Rung 1 fails cleanly.
+	const a1 = workerFromConfig(t, join(manifest.session_dir, `${alphaEntry.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+	await a1.start();
+	await a1.beforeStart();
+	await a1.complete({ status: "failure", summary: "rung 1 failed" });
+	await a1.shutdown("quit");
+	markReadyExited(manifest.session_dir, alphaEntry.instance_id);
+	await f.service.statusWithCleanup(manifest.task_id, f.cwd);
+
+	// Rung 2 (-s2) starts and crashes without write-scope.json or result.json (leaving dead-PID lease in registry).
+	const s1 = readNodeSuccessions(manifest.session_dir, manifest.task_id, alphaEntry.instance_id)[0]!;
+	const a2 = workerFromConfig(t, join(manifest.session_dir, `${s1.successor_instance_id}.config.json`), makeModelOverrides("test-provider/mid"));
+	await a2.start();
+	await a2.beforeStart(successionWake(manifest.session_dir, manifest.token, alphaEntry.instance_id, s1.successor_instance_id, s1.successor_attempt_id, s1));
+	rmSync(writeScopePath(manifest.session_dir, s1.successor_instance_id), { force: true });
+	markReadyExited(manifest.session_dir, s1.successor_instance_id);
+	markLeaseExited(f.cwd, manifest.session_dir, s1.successor_instance_id);
+
+	// Rung 2 is fenced and rung 3 launches, then fails for good (succession phase becomes "failed").
+	await f.service.statusWithCleanup(manifest.task_id, f.cwd);
+	const s2 = readNodeSuccessions(manifest.session_dir, manifest.task_id, alphaEntry.instance_id).find(r => r.sequence === 2)!;
+	const a3 = workerFromConfig(t, join(manifest.session_dir, `${s2.successor_instance_id}.config.json`), makeModelOverrides("test-provider/strong"));
+	await a3.start();
+	await a3.beforeStart(successionWake(manifest.session_dir, manifest.token, s1.successor_instance_id, s2.successor_instance_id, s2.successor_attempt_id, s2));
+	await a3.complete({ status: "failure", summary: "rung 3 failed for good" });
+	await a3.shutdown("quit");
+	markReadyExited(manifest.session_dir, s2.successor_instance_id);
+	assert.equal(readNodeSuccessions(manifest.session_dir, manifest.task_id, alphaEntry.instance_id).find(r => r.sequence === 2)?.phase, "failed");
+
+	// Later disjoint node runs alone and must be clean and attributable.
+	const after = workerFromConfig(t, join(manifest.session_dir, `${afterEntry.instance_id}.config.json`), makeModelOverrides("test-provider/helper"));
+	await after.start();
+	await after.beforeStart();
+	writeProjectFile(f.cwd, "src/after/b.txt", "1\n");
+	await after.complete({ status: "success", summary: "after ran cleanly" });
+	await after.shutdown("quit");
+
+	const afterScope = readJson<WriteScopeRecord>(writeScopePath(manifest.session_dir, afterEntry.instance_id));
+	assert.equal(afterScope.assessment.status, "clean", `after node must be clean, got ${afterScope.assessment.reason}`);
+	assert.equal(afterScope.assessment.attributable, true);
+});
+
+test("failed succession cancelled before launch does not prove crashed predecessor stopped", async t => {
+	const f = serviceFixture(t, ["helper"]);
+	writePersona(f.cwd, "climber", ["models: test-provider/cheap x1, test-provider/strong x1"]);
+	writePersona(f.cwd, "plain", ["model: test-provider/helper"]);
+	writeProjectFile(f.cwd, "src/a/a.txt", "0\n");
+	writeProjectFile(f.cwd, "src/b/b.txt", "0\n");
+
+	const manifest = await f.service.generate({
+		topology: "graph",
+		task: "Cancel before launch leaves crashed predecessor unproved",
+		project_cwd: f.cwd,
+		cleanup: "manual",
+		agents: [
+			{ node_id: "alpha", persona: "climber", write_paths: ["src/a/**"], sub_task: "Alpha" },
+			{ node_id: "later", persona: "plain", write_paths: ["src/b/**"], sub_task: "Later" },
+		],
+	}, model);
+	const alphaEntry = manifest.pane_manifest.find(e => e.node_id === "alpha")!;
+	const laterEntry = manifest.pane_manifest.find(e => e.node_id === "later")!;
+
+	// Rung 1 starts and crashes without write-scope.json or result.json.
+	const a1 = workerFromConfig(t, join(manifest.session_dir, `${alphaEntry.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+	await a1.start();
+	await a1.beforeStart();
+	rmSync(writeScopePath(manifest.session_dir, alphaEntry.instance_id), { force: true });
+	markReadyExited(manifest.session_dir, alphaEntry.instance_id);
+	markLeaseExited(f.cwd, manifest.session_dir, alphaEntry.instance_id);
+
+	// Commit a succession record that ended failed before launch (no host handle, ready, result, or disposition).
+	atomicJson(join(manifest.session_dir, `${alphaEntry.instance_id}.1.succession.json`), {
+		version: 1,
+		kind: "node_failure",
+		run_id: manifest.task_id,
+		node_id: "alpha",
+		root_instance_id: alphaEntry.instance_id,
+		sequence: 1,
+		predecessor_instance_id: alphaEntry.instance_id,
+		predecessor_attempt_id: alphaEntry.instance_id,
+		predecessor_persona: "climber",
+		successor_instance_id: `${alphaEntry.instance_id}-s2`,
+		successor_attempt_id: `${alphaEntry.instance_id}-s2`,
+		successor_persona: "climber",
+		successor_model: "test-provider/strong",
+		trigger_reason: "cancelled before launch",
+		input_digest: "deadbeef",
+		phase: "failed",
+		handoff_id: "cancelled-handoff",
+		committed_at: new Date().toISOString(),
+		updated_at: new Date().toISOString(),
+	});
+
+	const later = workerFromConfig(t, join(manifest.session_dir, `${laterEntry.instance_id}.config.json`), makeModelOverrides("test-provider/helper"));
+	await later.start();
+	await later.beforeStart();
+	writeProjectFile(f.cwd, "src/b/b.txt", "1\n");
+	await later.complete({ status: "success", summary: "later sees unproved crashed predecessor" });
+	await later.shutdown("quit");
+
+	const laterScope = readJson<WriteScopeRecord>(writeScopePath(manifest.session_dir, laterEntry.instance_id));
+	assert.equal(laterScope.assessment.status, "unknown");
+	assert.equal(laterScope.assessment.attributable, false);
+	assert.ok(laterScope.assessment.concurrent_writers?.includes(alphaEntry.instance_id));
+});
+
+test("live process group with dead owner blocks new shared admissions and marks active peer overlapped", async t => {
+	const f = serviceFixture(t, ["helper"]);
+	const orphan = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+	assert.ok(orphan.pid);
+	await new Promise<void>((res, rej) => { orphan.once("spawn", res); orphan.once("error", rej); });
+	t.after(() => { try { process.kill(-orphan.pid!, "SIGKILL"); } catch { /* already exited */ } });
+
+	const runnerLease = await acquireCheckoutObservation({
+		projectCwd: f.cwd,
+		runId: "run-orphan",
+		nodeId: "cmd_orphan",
+		instanceId: "a1-cmd_orphan",
+		attemptId: "a1-cmd_orphan.1",
+		mode: "shared",
+		waitMs: 500,
+	});
+	runnerLease.trackProcessGroup(orphan.pid!, processStartTime(orphan.pid!));
+
+	const peerLease = await acquireCheckoutObservation({
+		projectCwd: f.cwd,
+		runId: "run-peer",
+		nodeId: "peer",
+		instanceId: "a1-peer",
+		attemptId: "a1-peer.1",
+		mode: "shared",
+		waitMs: 500,
+	});
+
+	// Simulate runner dying while its detached process group stays alive (no writer_may_survive flag set).
+	const obsDir = process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR!;
+	const realCheckout = realpathSync(resolve(f.cwd));
+	const info = statSync(realCheckout, { bigint: true });
+	const regPath = join(obsDir, `${createHash("sha256").update(`${info.dev}:${info.ino}`).digest("hex")}.json`);
+	const leases = readJson<Array<Record<string, unknown>>>(regPath);
+	atomicJson(regPath, leases.map(l => l.instance_id === "a1-cmd_orphan" ? { ...l, pid: DEAD_PID, start_time: undefined } : l));
+
+	// Already-admitted peer immediately reports uncertain-writer overlap even before another admission runs compact().
+	assert.match(peerLease.observationError() ?? "", /uncertain writer/i);
+
+	// New compatible shared admission must be blocked naming the orphan holder.
+	await assert.rejects(
+		() => acquireCheckoutObservation({
+			projectCwd: f.cwd,
+			runId: "run-incoming",
+			nodeId: "incoming",
+			instanceId: "a1-incoming",
+			attemptId: "a1-incoming.1",
+			mode: "shared",
+			waitMs: 150,
+		}),
+		/run_id=run-orphan, node_id=cmd_orphan/,
+	);
+
+	// Still reports uncertain-writer overlap after compact() persists the marker.
+	assert.match(peerLease.observationError() ?? "", /uncertain writer/i);
+	peerLease.release();
+
+	// Once the orphan process group exits, new shared admission proceeds.
+	process.kill(-orphan.pid!, "SIGKILL");
+	await new Promise<void>(res => orphan.once("close", () => res()));
+	const after = await acquireCheckoutObservation({
+		projectCwd: f.cwd,
+		runId: "run-incoming",
+		nodeId: "incoming",
+		instanceId: "a1-incoming",
+		attemptId: "a1-incoming.1",
+		mode: "shared",
+		waitMs: 500,
+	});
+	after.release();
+});
+
+test("restarted command node with unusable pgid record blocks new shared admissions on the checkout", async t => {
+	const f = serviceFixture(t, ["helper"], { independentStateRoots: true });
+	const run = await f.service.generate({
+		topology: "team",
+		task: "Corrupt pgid on restart blocks checkout",
+		project_cwd: f.cwd,
+		cleanup: "manual",
+		agents: [
+			{ kind: "command", node_id: "cmd_corrupt", command: process.execPath, args: ["-e", "process.exit(0)"], write_paths: ["src/a/**"] },
+		],
+	}, model);
+	const entry = run.pane_manifest[0]!;
+	writeFileSync(commandProcessGroupPath(run.session_dir, entry.instance_id), "{corrupt-pgid");
+
+	const drv = createCommandDriver(join(run.session_dir, `${entry.instance_id}.config.json`), { skipComsServer: true, pollMs: 10 });
+	t.after(async () => { await drv.shutdown("reload"); });
+	await drv.start();
+	await drv.waitUntilSettled();
+
+	assert.equal(f.service.status(run.task_id).agents.find(a => a.node_id === "cmd_corrupt")?.execution, "needs_attention");
+	await assert.rejects(
+		() => acquireCheckoutObservation({
+			projectCwd: f.cwd,
+			runId: "other-run",
+			nodeId: "other",
+			instanceId: "other-1",
+			attemptId: "other-1.1",
+			mode: "shared",
+			waitMs: 150,
+		}),
+		new RegExp(`run_id=${run.task_id}, node_id=cmd_corrupt`),
+	);
 });
 
 test("cancellation between attempts prevents replacement without charging another try", async t => {

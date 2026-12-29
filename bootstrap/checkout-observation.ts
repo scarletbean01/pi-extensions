@@ -225,11 +225,25 @@ function groupSettled(record: CheckoutLeaseRecord): boolean {
 	return loopFinalized(record);
 }
 
+function isUncertainWriter(record: CheckoutLeaseRecord): boolean {
+	if (record.writer_may_survive && writerMayBeActive(record)) return true;
+	// A detached process group still alive after its runner exited may continue writing.
+	return processGroupIsAlive(record) && record.pid !== undefined && !ownerIsAlive(record);
+}
+
 function compact(path: string): CheckoutLeaseRecord[] {
-	const now = readLeases(path).filter(record => {
+	const raw = readLeases(path);
+	const hasOrphanGroup = raw.some(record => processGroupIsAlive(record) && record.pid !== undefined && !ownerIsAlive(record));
+	const now = raw.filter(record => {
 		if (processGroupIsAlive(record) || (!record.parked && ownerIsAlive(record))) return true;
+		if (record.mode === "shared" && !record.writer_may_survive) return false;
 		const retained = writerMayBeActive(record) || (record.cooperation_group && !groupSettled(record));
 		return retained && !factoryRetired(record);
+	}).map(record => {
+		if (hasOrphanGroup && !record.parked && !(processGroupIsAlive(record) && record.pid !== undefined && !ownerIsAlive(record))) {
+			return { ...record, interference_detected: true, interference_reason: UNCERTAIN_WRITER_OVERLAP_REASON };
+		}
+		return record;
 	});
 	if (now.length === 0) {
 		try { rmSync(path, { force: true }); } catch { /* another transaction may already have removed it */ }
@@ -246,7 +260,7 @@ function persist(path: string, records: CheckoutLeaseRecord[]): void {
 }
 
 function conflicts(candidate: CheckoutLeaseRecord, existing: CheckoutLeaseRecord): boolean {
-	if (existing.writer_may_survive && writerMayBeActive(existing)) return true;
+	if (isUncertainWriter(existing)) return true;
 	if (sameGroup(candidate, existing)) return writerMayBeActive(existing);
 	if (existing.parked && existing.mode === "shared" && !existing.writer_may_survive) return false;
 	return candidate.mode === "exclusive" || existing.mode === "exclusive";
@@ -300,7 +314,9 @@ export async function acquireCheckoutObservation(request: CheckoutObservationReq
 		pid: process.pid,
 		...(processStartTime(process.pid) ? { start_time: processStartTime(process.pid) } : {}),
 	};
-	const markerPath = request.cooperationGroup && request.sessionDir ? continuityPath(request.sessionDir, request.cooperationGroup) : undefined;
+	// Track cumulative continuity only for exclusive/Risk-lane windows, not shared standalone successions.
+	const tracksContinuity = Boolean(request.cooperationGroup && request.sessionDir && (request.mode === "exclusive" || request.cooperationGroup.startsWith("risk-lane:")));
+	const markerPath = tracksContinuity ? continuityPath(request.sessionDir!, request.cooperationGroup!) : undefined;
 	const markContinuity = (continuityLost: boolean) => {
 		if (markerPath) atomicJson(markerPath, { version: 1, run_id: request.runId, cooperation_group: request.cooperationGroup, checkout, continuity_lost: continuityLost });
 	};
@@ -375,7 +391,7 @@ export async function acquireCheckoutObservation(request: CheckoutObservationReq
 			// without restoring attribution for this Attempt or others admitted in the gap.
 			lost = true;
 			for (const lease of leases) lease.interference_detected = true;
-			const updated = change({ ...candidate, continuity_lost: Boolean(candidate.cooperation_group) });
+			const updated = change({ ...candidate, continuity_lost: Boolean(markerPath) });
 			becameUncertain = Boolean(updated.writer_may_survive);
 			leases.push(updated);
 		} else {
@@ -399,13 +415,18 @@ export async function acquireCheckoutObservation(request: CheckoutObservationReq
 		valid: () => withSyncRunLock(key, () => Boolean(current())),
 		observationError: () => {
 			try {
-				const record = current();
+				const all = readLeases(path);
+				const record = all.find(lease => lease.id === candidate.id);
 				if (!record || lost) {
 					markContinuity(true);
 					return "Checkout observation lease was lost during the Attempt";
 				}
 				if (record.continuity_lost) return "Risk-lane checkout continuity was lost before this Attempt";
-				if (record.interference_detected) return record.interference_reason ?? "Another participating shared observation overlapped this Attempt";
+				if (record.interference_reason) return record.interference_reason;
+				if (all.some(lease => lease.id !== candidate.id && isUncertainWriter(lease))) {
+					return UNCERTAIN_WRITER_OVERLAP_REASON;
+				}
+				if (record.interference_detected) return "Another participating shared observation overlapped this Attempt";
 			} catch { return "Checkout observation record is unreadable"; }
 		},
 		park: () => {

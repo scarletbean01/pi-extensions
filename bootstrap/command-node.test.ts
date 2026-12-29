@@ -3448,6 +3448,11 @@ test("A1 cleanup: full, subset, and automatic cleanup kill live .pgid.json orpha
 		run_id: badCase.run.task_id,
 		instance_id: badCase.entry.instance_id,
 	}).state, "admitted", "ownership must remain held when cleanup cannot verify pgid dead");
+	// Stop badCase's live orphan process group before sub-case 4 runs on the same checkout.
+	try { process.kill(-badCase.childPid, "SIGKILL"); } catch { /* ignore */ }
+	try { process.kill(badCase.childPid, "SIGKILL"); } catch { /* ignore */ }
+	try { process.kill(badCase.grandchildPid, "SIGKILL"); } catch { /* ignore */ }
+	for (let i = 0; i < 20 && (pidAlive(badCase.childPid) || pidAlive(badCase.grandchildPid)); i++) await delay(25);
 
 	// 4. Automatic cleanup (statusWithCleanup) also verifies/kills .pgid.json and fails closed on corrupt .pgid.json
 	const autoPidFile = join(f.cwd, "auto-orphan.pid");

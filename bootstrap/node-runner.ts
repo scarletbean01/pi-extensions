@@ -17,7 +17,7 @@ import {
 	type UpstreamIndex,
 } from "./contracts.ts";
 import { verifyManagedBoundReviewPlan } from "./factory-requests.ts";
-import { acquireCheckoutObservation, checkoutObservationModeFor, holdCheckoutObservationForSurvivingProcessGroup, nodeCooperationGroup, riskLaneCheckoutPrerequisites, type CheckoutObservationLease } from "./checkout-observation.ts";
+import { acquireCheckoutObservation, checkoutObservationModeFor, holdCheckoutObservationForSuccession, holdCheckoutObservationForSurvivingProcessGroup, nodeCooperationGroup, riskLaneCheckoutPrerequisites, type CheckoutObservationLease } from "./checkout-observation.ts";
 import { requireReviewedBuilderAttempt, reviewMemberAttempt } from "./review-pairing.ts";
 import { assessAttemptRiskLane, evaluateDecisionApprovalRiskLane, captureLaneSnapshot, laneBeforePath, prepareLaneSnapshot, recordLaneObservationError, writePreparedLaneSnapshot } from "./lanes.ts";
 import { blockingWriteScopeFailure, captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, settleWriteScopeOnAbnormalEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
@@ -2221,6 +2221,20 @@ export function createNodeRunnerDriver(
 						);
 					} catch (error) {
 						const reason = `unusable process group record on restart: ${errorMessage(error)}`;
+						if (hasLocalCheckout) {
+							try {
+								holdCheckoutObservationForSuccession({
+									projectCwd: config.project_cwd,
+									sessionDir: config.session_dir,
+									runId: config.task_id,
+									nodeId: config.node_id,
+									instanceId: config.instance_id,
+									attemptId: config.attempt_id ?? config.instance_id,
+									cooperationGroup: nodeCooperationGroup(config) ?? `succession:${config.task_id}:${config.instance_id}`,
+									writerMaySurvive: true,
+								});
+							} catch { /* unreadable registry fails closed */ }
+						}
 						endWithoutExecuting("needs_attention", reason, [{ node_id: config.node_id, state: "needs_attention", reason }], reason, undefined, config, { writerMaySurvive: true });
 						return;
 					}

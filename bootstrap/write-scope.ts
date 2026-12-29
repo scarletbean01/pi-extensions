@@ -223,6 +223,19 @@ export function evaluateWriteScopePaths(
 	);
 }
 
+function successorWasLaunched(sessionDir: string, rec: Record<string, unknown>): boolean {
+	if (rec.host_ref || rec.tab_id || rec.pane_id || rec.terminal_id) return true;
+	const succInst = typeof rec.successor_instance_id === "string" ? rec.successor_instance_id : undefined;
+	const succAtt = typeof rec.successor_attempt_id === "string" ? rec.successor_attempt_id : undefined;
+	if (succInst && pathEntryExists(path.join(sessionDir, `${succInst}.ready.json`))) return true;
+	for (const id of [succAtt, succInst]) {
+		if (!id) continue;
+		if (pathEntryExists(path.join(sessionDir, `${id}.result.json`))) return true;
+		if (pathEntryExists(path.join(sessionDir, `${id}.disposition.json`))) return true;
+	}
+	return false;
+}
+
 const SUCCESSION_FILE_RE = /^([a-zA-Z0-9][a-zA-Z0-9_.-]*)\.([1-9]\d*)\.succession\.json$/;
 
 function checkPgidFileStopped(filePath: string): "absent" | "stopped" | "alive_or_unreadable" {
@@ -318,7 +331,9 @@ function isProvenStoppedAttempt(sessionDir: string, key: string, entries: readon
 			if (!matches) continue;
 			const phase = rec.phase;
 			if (phase === "uncertain" || phase === "committed" || phase === "fencing_original") return false;
-			if (phase === "launching" || phase === "admitted" || phase === "completed") provenFenced = true;
+			if (phase === "launching" || phase === "admitted" || phase === "completed" || (phase === "failed" && successorWasLaunched(sessionDir, rec))) {
+				provenFenced = true;
+			}
 		} catch {
 			return false;
 		}
