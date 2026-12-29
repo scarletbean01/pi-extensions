@@ -57,6 +57,16 @@ export function classifyModelFailure(messages: readonly unknown[]): ModelFailure
 		error === `Provider is not configured: ${message.provider}` ||
 		error.startsWith(`API key auth failed for provider ${message.provider}: `)
 	)) return "authentication";
+	// Pi AI 1.12's openai-codex-responses reports usage limits in two ways:
+	// - Default WebSocket transport (mapCodexEvents): "Codex error: <message|code>"
+	// - SSE fallback (parseErrorResponse): "You have hit your ChatGPT usage limit[ (<plan> plan)].[ Try again in ~<mins> min.]"
+	if (message.api === "openai-codex-responses" && (
+		error === "Codex error: The usage limit has been reached" ||
+		error === "Codex error: usage_limit_reached" ||
+		/^You have hit your ChatGPT usage limit(?: \([^()\r\n]+ plan\))?\.(?: Try again in ~\d+ min\.)?$/.test(error)
+	)) {
+		return "quota";
+	}
 	// Chat Completions and Anthropic start with the status; Responses prefixes the provider label.
 	const match = /^(401|403|429):? (\{[\s\S]*\})$/.exec(error)
 		?? /^[^{}\r\n]+ API error \((401|403|429)\): (\{[\s\S]*\})$/.exec(error);
@@ -66,12 +76,15 @@ export function classifyModelFailure(messages: readonly unknown[]): ModelFailure
 		if (!isRecord(parsed)) return;
 		const body = isRecord(parsed.error) ? parsed.error : parsed;
 		const quota = match[1] === "429";
+		const statusCode = Number(match[1]);
+		// Treat a code that merely echoes the HTTP status (e.g. 429 {"type":"rate_limit_error","code":429}) as absent.
+		const hasSpecificCode = (code: unknown) => hasCode(code) && code !== statusCode && code !== match[1];
 		const codes = quota ? QUOTA_CODES : AUTH_CODES;
 		const matchesCode = (code: unknown) => typeof code === "string" && codes.includes(code);
 		// A more specific code can contradict the type, including on a proxy's outer envelope.
-		if (body !== parsed && hasCode(parsed.code) && !matchesCode(parsed.code)) return;
+		if (body !== parsed && hasSpecificCode(parsed.code) && !matchesCode(parsed.code)) return;
 		if (quota && (hasOverflowWording(parsed.message) || hasOverflowWording(body.message))) return;
-		const recognized = hasCode(body.code) ? matchesCode(body.code) : quota
+		const recognized = hasSpecificCode(body.code) ? matchesCode(body.code) : quota
 			? body.type === "insufficient_quota" || body.type === "rate_limit_error"
 			: body.type === "authentication_error";
 		if (recognized) return quota ? "quota" : "authentication";

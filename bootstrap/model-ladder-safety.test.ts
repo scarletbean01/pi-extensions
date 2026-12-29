@@ -2675,3 +2675,595 @@ test("Round 5 Blocking 1: cancel then cleanup keeps write paths held while rung-
 		}
 	}
 });
+
+test("refused force-close of the only ladder node shows needs_attention with close error until retried (BUG-47)", async t => {
+	const rootDir = mkdtempSync(join(tmpdir(), "bootstrap-bug47-"));
+	const prevObs = process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR;
+	const obsDir = join(rootDir, "obs");
+	fsMkdirSync(obsDir, { recursive: true, mode: 0o700 });
+	process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR = obsDir;
+	t.after(() => {
+		if (prevObs === undefined) delete process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR;
+		else process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR = prevObs;
+		fsRmSync(rootDir, { recursive: true, force: true });
+	});
+	const cwd = join(rootDir, "project");
+	const home = join(rootDir, "home");
+	const bin = join(rootDir, "bin");
+	const stateDir = join(rootDir, "state");
+	const extensionDir = dirname(dirname(fileURLToPath(import.meta.url)));
+	for (const d of [join(cwd, ".pi", "agents"), join(cwd, "extensions"), bin]) fsMkdirSync(d, { recursive: true });
+	fsWriteFileSync(join(bin, "pi"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+	fsWriteFileSync(join(bin, "herdr"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+	fsWriteFileSync(join(cwd, "extensions", "coms.ts"), "export default function () {}\n");
+	writeProjectConfig(cwd, { modelAliases: { m1: { model: "test-provider/cheap" }, m2: { model: "test-provider/strong" } } });
+	writePersona(cwd, "helper", ["models: m1 x2, m2"]);
+	const tabs: Array<{ tab_id: string; pane_id: string; terminal_id: string; label: string; cwd: string }> = [];
+	let seq = 0;
+	let allowClose = false;
+	const service = new BootstrapService({
+		extensionDir, stateDir, home, pollMs: 5,
+		env: { PATH: bin, HERDR_ENV: "1", HERDR_PANE_ID: "caller" },
+		exec: async (_cmd, args) => {
+			const ok = (v: unknown = "") => ({ code: 0, stdout: typeof v === "string" ? v : JSON.stringify({ result: v }), stderr: "" });
+			if (args[0] === "pane" && args[1] === "get") return ok({ pane: { workspace_id: "origin-workspace" } });
+			if (args[0] === "tab" && args[1] === "create") {
+				seq++;
+				const tab = { tab_id: `t${seq}`, pane_id: `p${seq}`, terminal_id: `term${seq}`, label: args[args.indexOf("--label") + 1], cwd: args[args.indexOf("--cwd") + 1] };
+				tabs.push(tab);
+				return ok({ tab: { tab_id: tab.tab_id }, root_pane: { pane_id: tab.pane_id, terminal_id: tab.terminal_id } });
+			}
+			if (args[0] === "pane" && args[1] === "run") {
+				const tab = tabs.find(item => item.pane_id === args[2])!;
+				const [task, instance] = tab.label.split(":");
+				const sessionDir = join(cwd, ".pi", "agent-sessions", task);
+				const config = readJson<WorkerConfig>(join(sessionDir, `${instance}.config.json`));
+				const ready = { task_id: task, token: config.token, instance_id: instance, name: instance, pid: process.pid, session_id: `session-${instance}`, endpoint: "/tmp/fake-coms", model: config.expected_model, steering: 1 };
+				atomicJson(readyPath(sessionDir, instance), ready);
+				const regDir = join(config.coms_dir, "projects", config.coms_project, "agents");
+				fsMkdirSync(regDir, { recursive: true });
+				atomicJson(join(regDir, `${instance}.json`), ready);
+				return ok();
+			}
+			if (args[0] === "api" && args[1] === "snapshot") return ok({ workspaces: [{ workspace_id: "origin-workspace" }], tabs, panes: tabs });
+			if (args[0] === "workspace" && args[1] === "list") return ok({ workspaces: [{ workspace_id: "origin-workspace" }] });
+			if (args[0] === "tab" && args[1] === "list") return ok({ tabs });
+			if (args[0] === "pane" && args[1] === "list") return ok({ panes: tabs });
+			if ((args[0] === "tab" || args[0] === "pane") && args[1] === "close") {
+				const idx = tabs.findIndex(tab => tab.tab_id === args[2] || tab.pane_id === args[2]);
+				if (idx >= 0) {
+					if (!allowClose) return { code: 1, stdout: "", stderr: "tab close refused by host" };
+					tabs.splice(idx, 1);
+				}
+				return ok();
+			}
+			return ok();
+		},
+	});
+	const run = await service.generate({
+		topology: "graph", task: "Single node refused force-close", project_cwd: cwd, cleanup: "manual",
+		agents: [{ node_id: "build", persona: "helper", write_paths: ["src/**"], sub_task: "Build" }],
+	}, model);
+	const root = run.pane_manifest[0]!;
+	const w1 = workerFromConfig(t, join(run.session_dir, `${root.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+	await w1.start(); await w1.beforeStart(); await w1.complete({ status: "failure", summary: "attempt 1 fail", detail: "d" });
+	await service.cancel(run.task_id, { reason: "stop", grace_ms: 0, cwd });
+	const f1 = await service.cancel(run.task_id, { reason: "stop", grace_ms: 0, force_close: true, cwd });
+	assert.deepEqual(f1.force_closed, []);
+	assert.equal(f1.cleanup_errors.length, 1);
+	assert.equal(readLadderFinal(run.session_dir, run.task_id, root.instance_id), undefined);
+	assert.equal(parseOwnershipRecord(readJson(ownershipPath(run.session_dir, root.instance_id)), expectedOwn(run, root)).state, "admitted");
+	const stRefused = await service.statusWithCleanup(run.task_id, cwd);
+	const buildRefused = stRefused.agents.find(a => a.node_id === "build")!;
+	assert.equal(buildRefused.execution, "needs_attention", "must not report failed while tab is open after refused force-close");
+	assert.match(buildRefused.error ?? "", /tab close refused by host/);
+	assert.match(buildRefused.execution_reason ?? "", /tab close refused by host/);
+	assert.equal(stRefused.outcome.state, "needs_attention");
+	assert.equal(stRefused.outcome.terminal, false);
+	assert.ok(stRefused.worker_errors.some(err => err.includes("tab close refused by host")));
+
+	allowClose = true;
+	const f2 = await service.cancel(run.task_id, { reason: "stop", grace_ms: 0, force_close: true, cwd });
+	assert.deepEqual(f2.force_closed, ["build"]);
+	assert.equal(readLadderFinal(run.session_dir, run.task_id, root.instance_id)?.final_outcome, "cancelled");
+	const stDone = await service.statusWithCleanup(run.task_id, cwd);
+	assert.equal(stDone.agents.find(a => a.node_id === "build")?.execution, "cancelled");
+	assert.equal(stDone.outcome.state, "cancelled");
+	assert.equal(stDone.outcome.terminal, true);
+});
+
+test("refused force-close on attempt 2 persists close error without latching uncertain, survives subset cleanup of another node, and clears on retry (BUG-47, BUG-194)", async t => {
+	const rootDir = mkdtempSync(join(tmpdir(), "bootstrap-bug47-r2-"));
+	const prevObs = process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR;
+	const obsDir = join(rootDir, "obs");
+	fsMkdirSync(obsDir, { recursive: true, mode: 0o700 });
+	process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR = obsDir;
+	t.after(() => {
+		if (prevObs === undefined) delete process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR;
+		else process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR = prevObs;
+		fsRmSync(rootDir, { recursive: true, force: true });
+	});
+	const cwd = join(rootDir, "project");
+	const home = join(rootDir, "home");
+	const bin = join(rootDir, "bin");
+	const stateDir = join(rootDir, "state");
+	const extensionDir = dirname(dirname(fileURLToPath(import.meta.url)));
+	for (const d of [join(cwd, ".pi", "agents"), join(cwd, "extensions"), bin]) fsMkdirSync(d, { recursive: true });
+	fsWriteFileSync(join(bin, "pi"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+	fsWriteFileSync(join(bin, "herdr"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+	fsWriteFileSync(join(cwd, "extensions", "coms.ts"), "export default function () {}\n");
+	writeProjectConfig(cwd, { modelAliases: { m1: { model: "test-provider/cheap" }, m2: { model: "test-provider/strong" } } });
+	writePersona(cwd, "helper", ["models: m1 x2, m2"]);
+	writePersona(cwd, "plain", ["model: test-provider/cheap"]);
+	const tabs: Array<{ tab_id: string; pane_id: string; terminal_id: string; label: string; cwd: string }> = [];
+	let seq = 0;
+	let allowSuccClose = false;
+	const service = new BootstrapService({
+		extensionDir, stateDir, home, pollMs: 5,
+		env: { PATH: bin, HERDR_ENV: "1", HERDR_PANE_ID: "caller" },
+		exec: async (_cmd, args) => {
+			const ok = (v: unknown = "") => ({ code: 0, stdout: typeof v === "string" ? v : JSON.stringify({ result: v }), stderr: "" });
+			if (args[0] === "pane" && args[1] === "get") return ok({ pane: { workspace_id: "origin-workspace" } });
+			if (args[0] === "tab" && args[1] === "create") {
+				seq++;
+				const tab = { tab_id: `t${seq}`, pane_id: `p${seq}`, terminal_id: `term${seq}`, label: args[args.indexOf("--label") + 1], cwd: args[args.indexOf("--cwd") + 1] };
+				tabs.push(tab);
+				return ok({ tab: { tab_id: tab.tab_id }, root_pane: { pane_id: tab.pane_id, terminal_id: tab.terminal_id } });
+			}
+			if (args[0] === "pane" && args[1] === "run") {
+				const tab = tabs.find(item => item.pane_id === args[2])!;
+				const [task, instance] = tab.label.split(":");
+				const sessionDir = join(cwd, ".pi", "agent-sessions", task);
+				const config = readJson<WorkerConfig>(join(sessionDir, `${instance}.config.json`));
+				const ready = { task_id: task, token: config.token, instance_id: instance, name: instance, pid: process.pid, session_id: `session-${instance}`, endpoint: "/tmp/fake-coms", model: config.expected_model, steering: 1 };
+				atomicJson(readyPath(sessionDir, instance), ready);
+				const regDir = join(config.coms_dir, "projects", config.coms_project, "agents");
+				fsMkdirSync(regDir, { recursive: true });
+				atomicJson(join(regDir, `${instance}.json`), ready);
+				return ok();
+			}
+			if (args[0] === "api" && args[1] === "snapshot") return ok({ workspaces: [{ workspace_id: "origin-workspace" }], tabs, panes: tabs });
+			if (args[0] === "workspace" && args[1] === "list") return ok({ workspaces: [{ workspace_id: "origin-workspace" }] });
+			if (args[0] === "tab" && args[1] === "list") return ok({ tabs });
+			if (args[0] === "pane" && args[1] === "list") return ok({ panes: tabs });
+			if ((args[0] === "tab" || args[0] === "pane") && args[1] === "close") {
+				const idx = tabs.findIndex(tab => tab.tab_id === args[2] || tab.pane_id === args[2]);
+				if (idx >= 0) {
+					const tab = tabs[idx]!;
+					if (tab.label.includes("-s2") && !allowSuccClose) return { code: 1, stdout: "", stderr: "successor close refused by host" };
+					tabs.splice(idx, 1);
+				}
+				return ok();
+			}
+			return ok();
+		},
+	});
+	const run = await service.generate({
+		topology: "graph", task: "Attempt 2 refused force-close + subset cleanup", project_cwd: cwd, cleanup: "manual",
+		agents: [
+			{ node_id: "build", persona: "helper", write_paths: ["src/**"], sub_task: "Build" },
+			{ node_id: "third", persona: "helper", write_paths: ["lib/**"], sub_task: "Third" },
+			{ node_id: "other", persona: "plain", sub_task: "Other" },
+		],
+	}, model);
+	const root = run.pane_manifest.find(e => e.node_id === "build")!;
+	const third = run.pane_manifest.find(e => e.node_id === "third")!;
+	const other = run.pane_manifest.find(e => e.node_id === "other")!;
+	const wOther = workerFromConfig(t, join(run.session_dir, `${other.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+	await wOther.start(); await wOther.beforeStart(); await wOther.complete({ status: "success", summary: "other done", detail: "ok" });
+	await wOther.shutdown("quit");
+	markReadyExited(run.session_dir, other.instance_id);
+
+	// Attempt 1 fails -> launches attempt 2 (closing root entry's tab).
+	const w1 = workerFromConfig(t, join(run.session_dir, `${root.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+	await w1.start(); await w1.beforeStart(); await w1.complete({ status: "failure", summary: "attempt 1 fail", detail: "d" });
+	await w1.shutdown("quit");
+	markLeaseExited(cwd, run.session_dir, root.instance_id);
+	markReadyExited(run.session_dir, root.instance_id);
+	await service.statusWithCleanup(run.task_id, cwd);
+	const succ = readNodeSuccessions(run.session_dir, run.task_id, root.instance_id)[0]!;
+
+	// Attempt 2 fails and exits while its tab stays open.
+	const w2 = workerFromConfig(t, join(run.session_dir, `${succ.successor_instance_id}.config.json`), makeModelOverrides(succ.successor_model!));
+	await w2.start();
+	await w2.beforeStart(successionWake(run.session_dir, run.token, root.instance_id, succ.successor_instance_id, succ.successor_attempt_id, succ));
+	await w2.complete({ status: "failure", summary: "attempt 2 fail", detail: "d" });
+	await w2.shutdown("quit");
+	markLeaseExited(cwd, run.session_dir, succ.successor_instance_id);
+	markReadyExited(run.session_dir, succ.successor_instance_id);
+
+	// Cancel and refuse force-close on attempt 2 (root entry is already closed).
+	await service.cancel(run.task_id, { agents: ["build"], reason: "stop", grace_ms: 0, cwd });
+	const f1 = await service.cancel(run.task_id, { agents: ["build"], reason: "stop", grace_ms: 0, force_close: true, cwd });
+	assert.deepEqual(f1.force_closed, []);
+	assert.ok(f1.cleanup_errors.some(err => err.includes("successor close refused by host")));
+	assert.equal(f1.manifest.status, "applied", "refused successor close must leave run applied");
+	assert.notEqual(readNodeSuccessions(run.session_dir, run.task_id, root.instance_id)[0]!.phase, "uncertain", "refused close must not latch succession uncertain");
+	assert.equal(readLadderFinal(run.session_dir, run.task_id, root.instance_id), undefined);
+	assert.equal(parseOwnershipRecord(readJson(ownershipPath(run.session_dir, root.instance_id)), expectedOwn(run, root)).state, "admitted");
+
+	const stRefused = await service.statusWithCleanup(run.task_id, cwd);
+	const buildRefused = stRefused.agents.find(a => a.node_id === "build")!;
+	assert.equal(buildRefused.execution, "needs_attention");
+	assert.match(buildRefused.error ?? "", /successor close refused by host/);
+	assert.equal(stRefused.outcome.state, "needs_attention");
+	assert.equal(stRefused.outcome.terminal, false);
+	assert.equal(readLadderFinal(run.session_dir, run.task_id, root.instance_id), undefined, "statusWithCleanup must not finalize while close error is open");
+
+	// Subset cleanup of ONLY `other` must NOT wipe `build`'s refused-close error AND must leave run status applied (BUG-194).
+	const cOther = await service.cleanup(run.task_id, undefined, false, cwd, undefined, ["other"]);
+	assert.equal(cOther.status, "applied", "successful subset close must keep run applied so other ladders can still advance");
+	assert.equal(cOther.phase, "partially-cleaned");
+	assert.ok(cOther.cleanup_errors?.some(err => err.includes("successor close refused by host")));
+	assert.equal(cOther.pane_manifest.find(e => e.node_id === "other")?.status, "closed");
+	const stAfterOther = await service.statusWithCleanup(run.task_id, cwd);
+	const buildAfterOther = stAfterOther.agents.find(a => a.node_id === "build")!;
+	assert.equal(buildAfterOther.execution, "needs_attention");
+	assert.match(buildAfterOther.error ?? "", /successor close refused by host/);
+	assert.equal(stAfterOther.outcome.state, "needs_attention");
+	assert.equal(stAfterOther.outcome.terminal, false);
+	assert.equal(parseOwnershipRecord(readJson(ownershipPath(run.session_dir, root.instance_id)), expectedOwn(run, root)).state, "admitted");
+
+	// Successful retry of force-close clears the close error, keeps run applied, and finalizes `build` cancelled.
+	allowSuccClose = true;
+	const f2 = await service.cancel(run.task_id, { agents: ["build"], reason: "stop", grace_ms: 0, force_close: true, cwd });
+	assert.deepEqual(f2.force_closed, ["build"]);
+	assert.deepEqual(f2.cleanup_errors, []);
+	assert.equal(f2.manifest.status, "applied");
+	assert.equal(readLadderFinal(run.session_dir, run.task_id, root.instance_id)?.final_outcome, "cancelled");
+	assert.equal(parseOwnershipRecord(readJson(ownershipPath(run.session_dir, root.instance_id)), expectedOwn(run, root)).state, "released");
+
+	// Unrelated ladder `third` must still advance after `other` was closed and `build` was retried.
+	const wThird = workerFromConfig(t, join(run.session_dir, `${third.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+	await wThird.start(); await wThird.beforeStart(); await wThird.complete({ status: "failure", summary: "third fail", detail: "d" });
+	await wThird.shutdown("quit");
+	markLeaseExited(cwd, run.session_dir, third.instance_id);
+	markReadyExited(run.session_dir, third.instance_id);
+	const stThird = await service.statusWithCleanup(run.task_id, cwd);
+	assert.equal(stThird.agents.find(a => a.node_id === "build")?.execution, "cancelled");
+	assert.equal(readNodeSuccessions(run.session_dir, run.task_id, third.instance_id).length, 1, "unrelated ladder must advance to attempt 2");
+});
+
+test("cleanup whose tab close is refused does not finalize a cancelled ladder or release its hold (BUG-196)", async t => {
+	const rootDir = mkdtempSync(join(tmpdir(), "bootstrap-bug196-"));
+	const prevObs = process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR;
+	const obsDir = join(rootDir, "obs");
+	fsMkdirSync(obsDir, { recursive: true, mode: 0o700 });
+	process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR = obsDir;
+	t.after(() => {
+		if (prevObs === undefined) delete process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR;
+		else process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR = prevObs;
+		fsRmSync(rootDir, { recursive: true, force: true });
+	});
+	const cwd = join(rootDir, "project");
+	const home = join(rootDir, "home");
+	const bin = join(rootDir, "bin");
+	const stateDir = join(rootDir, "state");
+	const extensionDir = dirname(dirname(fileURLToPath(import.meta.url)));
+	for (const d of [join(cwd, ".pi", "agents"), join(cwd, "extensions"), bin]) fsMkdirSync(d, { recursive: true });
+	fsWriteFileSync(join(bin, "pi"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+	fsWriteFileSync(join(bin, "herdr"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+	fsWriteFileSync(join(cwd, "extensions", "coms.ts"), "export default function () {}\n");
+	writeProjectConfig(cwd, { modelAliases: { m1: { model: "test-provider/cheap" }, m2: { model: "test-provider/strong" } } });
+	writePersona(cwd, "helper", ["models: m1 x2, m2"]);
+	const tabs: Array<{ tab_id: string; pane_id: string; terminal_id: string; label: string; cwd: string }> = [];
+	let seq = 0;
+	let allowSuccClose = false;
+	const service = new BootstrapService({
+		extensionDir, stateDir, home, pollMs: 5,
+		env: { PATH: bin, HERDR_ENV: "1", HERDR_PANE_ID: "caller" },
+		exec: async (_cmd, args) => {
+			const ok = (v: unknown = "") => ({ code: 0, stdout: typeof v === "string" ? v : JSON.stringify({ result: v }), stderr: "" });
+			if (args[0] === "pane" && args[1] === "get") return ok({ pane: { workspace_id: "origin-workspace" } });
+			if (args[0] === "tab" && args[1] === "create") {
+				seq++;
+				const tab = { tab_id: `t${seq}`, pane_id: `p${seq}`, terminal_id: `term${seq}`, label: args[args.indexOf("--label") + 1], cwd: args[args.indexOf("--cwd") + 1] };
+				tabs.push(tab);
+				return ok({ tab: { tab_id: tab.tab_id }, root_pane: { pane_id: tab.pane_id, terminal_id: tab.terminal_id } });
+			}
+			if (args[0] === "pane" && args[1] === "run") {
+				const tab = tabs.find(item => item.pane_id === args[2])!;
+				const [task, instance] = tab.label.split(":");
+				const sessionDir = join(cwd, ".pi", "agent-sessions", task);
+				const config = readJson<WorkerConfig>(join(sessionDir, `${instance}.config.json`));
+				const ready = { task_id: task, token: config.token, instance_id: instance, name: instance, pid: process.pid, session_id: `session-${instance}`, endpoint: "/tmp/fake-coms", model: config.expected_model, steering: 1 };
+				atomicJson(readyPath(sessionDir, instance), ready);
+				const regDir = join(config.coms_dir, "projects", config.coms_project, "agents");
+				fsMkdirSync(regDir, { recursive: true });
+				atomicJson(join(regDir, `${instance}.json`), ready);
+				return ok();
+			}
+			if (args[0] === "api" && args[1] === "snapshot") return ok({ workspaces: [{ workspace_id: "origin-workspace" }], tabs, panes: tabs });
+			if (args[0] === "workspace" && args[1] === "list") return ok({ workspaces: [{ workspace_id: "origin-workspace" }] });
+			if (args[0] === "tab" && args[1] === "list") return ok({ tabs });
+			if (args[0] === "pane" && args[1] === "list") return ok({ panes: tabs });
+			if ((args[0] === "tab" || args[0] === "pane") && args[1] === "close") {
+				const idx = tabs.findIndex(tab => tab.tab_id === args[2] || tab.pane_id === args[2]);
+				if (idx >= 0) {
+					const tab = tabs[idx]!;
+					if (tab.label.includes("-s2") && !allowSuccClose) return { code: 1, stdout: "", stderr: "tab close refused during cleanup" };
+					tabs.splice(idx, 1);
+				}
+				return ok();
+			}
+			return ok();
+		},
+	});
+	const run = await service.generate({
+		topology: "graph", task: "Cleanup refused close", project_cwd: cwd, cleanup: "manual",
+		agents: [{ node_id: "build", persona: "helper", write_paths: ["src/**"], sub_task: "Build" }],
+	}, model);
+	const root = run.pane_manifest[0]!;
+	const w1 = workerFromConfig(t, join(run.session_dir, `${root.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+	await w1.start(); await w1.beforeStart(); await w1.complete({ status: "failure", summary: "attempt 1 fail", detail: "d" });
+	await w1.shutdown("quit");
+	markLeaseExited(cwd, run.session_dir, root.instance_id);
+	markReadyExited(run.session_dir, root.instance_id);
+	await service.statusWithCleanup(run.task_id, cwd);
+	const succ = readNodeSuccessions(run.session_dir, run.task_id, root.instance_id)[0]!;
+
+	const w2 = workerFromConfig(t, join(run.session_dir, `${succ.successor_instance_id}.config.json`), makeModelOverrides(succ.successor_model!));
+	await w2.start();
+	await w2.beforeStart(successionWake(run.session_dir, run.token, root.instance_id, succ.successor_instance_id, succ.successor_attempt_id, succ));
+	await w2.complete({ status: "failure", summary: "attempt 2 fail", detail: "d" });
+	await w2.shutdown("quit");
+	markLeaseExited(cwd, run.session_dir, succ.successor_instance_id);
+	markReadyExited(run.session_dir, succ.successor_instance_id);
+
+	await service.cancel(run.task_id, { reason: "stop", grace_ms: 0, cwd });
+	const c1 = await service.cleanup(run.task_id, undefined, false, cwd);
+	assert.equal(c1.status, "error");
+	assert.ok(c1.cleanup_errors?.some(err => err.includes("tab close refused during cleanup")));
+	assert.equal(readLadderFinal(run.session_dir, run.task_id, root.instance_id), undefined, "refused cleanup close must not finalize ladder");
+	assert.equal(parseOwnershipRecord(readJson(ownershipPath(run.session_dir, root.instance_id)), expectedOwn(run, root)).state, "admitted", "refused cleanup close must keep ownership held");
+	const stRefused = service.statusWithCleanup(run.task_id, cwd);
+	assert.equal(stRefused.agents.find(a => a.node_id === "build")?.execution, "needs_attention");
+	assert.equal(stRefused.outcome.terminal, false);
+
+	allowSuccClose = true;
+	const c2 = await service.cleanup(run.task_id, undefined, false, cwd);
+	assert.equal(c2.status, "cleaned");
+	assert.deepEqual(c2.cleanup_errors, []);
+	assert.equal(readLadderFinal(run.session_dir, run.task_id, root.instance_id)?.final_outcome, "cancelled");
+	assert.equal(parseOwnershipRecord(readJson(ownershipPath(run.session_dir, root.instance_id)), expectedOwn(run, root)).state, "released");
+	const stDone = service.statusWithCleanup(run.task_id, cwd);
+	assert.equal(stDone.agents.find(a => a.node_id === "build")?.execution, "cancelled");
+	assert.equal(stDone.outcome.state, "cancelled");
+	assert.equal(stDone.outcome.terminal, true);
+});
+
+test("second cleanup finalizes closed ladder entry after a slow successor exits (>1s after first cleanup) (BUG-50)", async t => {
+	const rootDir = mkdtempSync(join(tmpdir(), "bootstrap-bug50-"));
+	const prevObs = process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR;
+	const obsDir = join(rootDir, "obs");
+	fsMkdirSync(obsDir, { recursive: true, mode: 0o700 });
+	process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR = obsDir;
+	t.after(() => {
+		if (prevObs === undefined) delete process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR;
+		else process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR = prevObs;
+		fsRmSync(rootDir, { recursive: true, force: true });
+	});
+	const cwd = join(rootDir, "project");
+	const home = join(rootDir, "home");
+	const bin = join(rootDir, "bin");
+	const stateDir = join(rootDir, "state");
+	const extensionDir = dirname(dirname(fileURLToPath(import.meta.url)));
+	for (const d of [join(cwd, ".pi", "agents"), join(cwd, "extensions"), bin]) fsMkdirSync(d, { recursive: true });
+	fsWriteFileSync(join(bin, "pi"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+	fsWriteFileSync(join(bin, "herdr"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+	fsWriteFileSync(join(cwd, "extensions", "coms.ts"), "export default function () {}\n");
+	writeProjectConfig(cwd, { modelAliases: { m1: { model: "test-provider/cheap" }, m2: { model: "test-provider/strong" } } });
+	writePersona(cwd, "helper", ["models: m1 x2, m2"]);
+	const tabs: Array<{ tab_id: string; pane_id: string; terminal_id: string; label: string; cwd: string }> = [];
+	let seq = 0;
+	const service = new BootstrapService({
+		extensionDir, stateDir, home, pollMs: 5,
+		env: { PATH: bin, HERDR_ENV: "1", HERDR_PANE_ID: "caller" },
+		exec: async (_cmd, args) => {
+			const ok = (v: unknown = "") => ({ code: 0, stdout: typeof v === "string" ? v : JSON.stringify({ result: v }), stderr: "" });
+			if (args[0] === "pane" && args[1] === "get") return ok({ pane: { workspace_id: "origin-workspace" } });
+			if (args[0] === "tab" && args[1] === "create") {
+				seq++;
+				const tab = { tab_id: `t${seq}`, pane_id: `p${seq}`, terminal_id: `term${seq}`, label: args[args.indexOf("--label") + 1], cwd: args[args.indexOf("--cwd") + 1] };
+				tabs.push(tab);
+				return ok({ tab: { tab_id: tab.tab_id }, root_pane: { pane_id: tab.pane_id, terminal_id: tab.terminal_id } });
+			}
+			if (args[0] === "pane" && args[1] === "run") {
+				const tab = tabs.find(item => item.pane_id === args[2])!;
+				const [task, instance] = tab.label.split(":");
+				const sessionDir = join(cwd, ".pi", "agent-sessions", task);
+				const config = readJson<WorkerConfig>(join(sessionDir, `${instance}.config.json`));
+				const ready = { task_id: task, token: config.token, instance_id: instance, name: instance, pid: process.pid, session_id: `session-${instance}`, endpoint: "/tmp/fake-coms", model: config.expected_model, steering: 1 };
+				atomicJson(readyPath(sessionDir, instance), ready);
+				const regDir = join(config.coms_dir, "projects", config.coms_project, "agents");
+				fsMkdirSync(regDir, { recursive: true });
+				atomicJson(join(regDir, `${instance}.json`), ready);
+				return ok();
+			}
+			if (args[0] === "api" && args[1] === "snapshot") return ok({ workspaces: [{ workspace_id: "origin-workspace" }], tabs, panes: tabs });
+			if (args[0] === "workspace" && args[1] === "list") return ok({ workspaces: [{ workspace_id: "origin-workspace" }] });
+			if (args[0] === "tab" && args[1] === "list") return ok({ tabs });
+			if (args[0] === "pane" && args[1] === "list") return ok({ panes: tabs });
+			if ((args[0] === "tab" || args[0] === "pane") && args[1] === "close") {
+				const idx = tabs.findIndex(tab => tab.tab_id === args[2] || tab.pane_id === args[2]);
+				if (idx >= 0) tabs.splice(idx, 1);
+				return ok();
+			}
+			return ok();
+		},
+	});
+	const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], { stdio: "ignore" });
+	t.after(() => { try { child.kill("SIGKILL"); } catch { /* already gone */ } });
+	const run = await service.generate({ topology: "graph", task: "Slow agent cleanup", project_cwd: cwd, cleanup: "manual", agents: [{ node_id: "build", persona: "helper", write_paths: ["src/**"], sub_task: "Build" }] }, model);
+	const root = run.pane_manifest[0]!;
+	const w1 = workerFromConfig(t, join(run.session_dir, `${root.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+	await w1.start(); await w1.beforeStart(); await w1.complete({ status: "failure", summary: "a fail", detail: "d" });
+	await w1.shutdown("quit");
+	markLeaseExited(cwd, run.session_dir, root.instance_id);
+	markReadyExited(run.session_dir, root.instance_id);
+	await service.statusWithCleanup(run.task_id, cwd);
+	const succ = readNodeSuccessions(run.session_dir, run.task_id, root.instance_id)[0]!;
+	const w2 = workerFromConfig(t, join(run.session_dir, `${succ.successor_instance_id}.config.json`), makeModelOverrides(succ.successor_model!));
+	await w2.start();
+	await w2.beforeStart(successionWake(run.session_dir, run.token, root.instance_id, succ.successor_instance_id, succ.successor_attempt_id, succ));
+	const rf = readyPath(run.session_dir, succ.successor_instance_id);
+	const rd = readJson<Record<string, unknown>>(rf);
+	delete rd.start_time;
+	atomicJson(rf, { ...rd, pid: child.pid! });
+	await service.statusWithCleanup(run.task_id, cwd);
+	await service.cancel(run.task_id, { reason: "stop", grace_ms: 0, cwd });
+
+	// First cleanup finishes while rung-2 is still alive past the 1s wait: run is cleaned, hold stays kept, no final record yet.
+	const c1 = await service.cleanup(run.task_id, undefined, false, cwd);
+	assert.equal(c1.status, "cleaned");
+	assert.equal(parseOwnershipRecord(readJson(ownershipPath(run.session_dir, root.instance_id)), expectedOwn(run, root)).state, "admitted");
+	assert.equal(readLadderFinal(run.session_dir, run.task_id, root.instance_id), undefined);
+
+	// A second cleanup while rung-2 is still alive must still keep the hold and leave ladder unfinalized.
+	await service.cleanup(run.task_id, undefined, false, cwd);
+	assert.equal(parseOwnershipRecord(readJson(ownershipPath(run.session_dir, root.instance_id)), expectedOwn(run, root)).state, "admitted");
+	assert.equal(readLadderFinal(run.session_dir, run.task_id, root.instance_id), undefined);
+
+	// Once the slow agent exits, the run is stuck at needs_attention until the second cleanup finalizes it.
+	const exited = new Promise<void>(resolve => child.once("exit", () => resolve()));
+	child.kill("SIGKILL");
+	await exited;
+	assert.equal(service.statusWithCleanup(run.task_id, cwd).outcome.state, "needs_attention");
+	await service.cleanup(run.task_id, undefined, false, cwd);
+	const final = readLadderFinal(run.session_dir, run.task_id, root.instance_id);
+	assert.equal(final?.final_outcome, "cancelled");
+	assert.equal(final?.last_instance_id, succ.successor_instance_id);
+	assert.equal(parseOwnershipRecord(readJson(ownershipPath(run.session_dir, root.instance_id)), expectedOwn(run, root)).state, "released");
+	const stDone = await service.statusWithCleanup(run.task_id, cwd);
+	assert.equal(stDone.agents.find(a => a.node_id === "build")?.execution, "cancelled");
+	assert.equal(stDone.outcome.state, "cancelled");
+	assert.equal(stDone.outcome.terminal, true);
+});
+
+test("reviewer-only cleanup in a fallback loop preserves refused builder close errors for first and replacement agents", async t => {
+	for (const which of ["first", "replacement"] as const) {
+		const rootDir = mkdtempSync(join(tmpdir(), `bootstrap-fb-close-${which}-`));
+		const prevObs = process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR;
+		const obsDir = join(rootDir, "obs");
+		fsMkdirSync(obsDir, { recursive: true, mode: 0o700 });
+		process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR = obsDir;
+		t.after(() => {
+			if (prevObs === undefined) delete process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR;
+			else process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR = prevObs;
+			fsRmSync(rootDir, { recursive: true, force: true });
+		});
+		const cwd = join(rootDir, "project");
+		const home = join(rootDir, "home");
+		const bin = join(rootDir, "bin");
+		const stateDir = join(rootDir, "state");
+		const extensionDir = dirname(dirname(fileURLToPath(import.meta.url)));
+		for (const d of [join(cwd, ".pi", "agents"), join(cwd, "extensions"), bin]) fsMkdirSync(d, { recursive: true });
+		fsWriteFileSync(join(bin, "pi"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+		fsWriteFileSync(join(bin, "herdr"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+		fsWriteFileSync(join(cwd, "extensions", "coms.ts"), "export default function () {}\n");
+		writeProjectConfig(cwd, { modelAliases: { m1: { model: "test-provider/cheap" }, m2: { model: "test-provider/strong" } } });
+		writePersona(cwd, "helper", ["models: m1 x2, m2"]);
+		writePersona(cwd, "reviewer", ["model: test-provider/rev"]);
+		writePersona(cwd, "fb", ["model: test-provider/strong"]);
+		const tabs: Array<{ tab_id: string; pane_id: string; terminal_id: string; label: string; cwd: string }> = [];
+		let seq = 0;
+		const closeErrText = `builder close refused (${which})`;
+		const service = new BootstrapService({
+			extensionDir, stateDir, home, pollMs: 5,
+			env: { PATH: bin, HERDR_ENV: "1", HERDR_PANE_ID: "caller" },
+			exec: async (_cmd, args) => {
+				const ok = (v: unknown = "") => ({ code: 0, stdout: typeof v === "string" ? v : JSON.stringify({ result: v }), stderr: "" });
+				if (args[0] === "pane" && args[1] === "get") return ok({ pane: { workspace_id: "origin-workspace" } });
+				if (args[0] === "tab" && args[1] === "create") {
+					seq++;
+					const tab = { tab_id: `t${seq}`, pane_id: `p${seq}`, terminal_id: `term${seq}`, label: args[args.indexOf("--label") + 1], cwd: args[args.indexOf("--cwd") + 1] };
+					tabs.push(tab);
+					return ok({ tab: { tab_id: tab.tab_id }, root_pane: { pane_id: tab.pane_id, terminal_id: tab.terminal_id } });
+				}
+				if (args[0] === "pane" && args[1] === "run") {
+					const tab = tabs.find(item => item.pane_id === args[2])!;
+					const [task, instance] = tab.label.split(":");
+					const sessionDir = join(cwd, ".pi", "agent-sessions", task);
+					const config = readJson<WorkerConfig>(join(sessionDir, `${instance}.config.json`));
+					const ready = { task_id: task, token: config.token, instance_id: instance, name: instance, pid: process.pid, session_id: `session-${instance}`, endpoint: "/tmp/fake-coms", model: config.expected_model, steering: 1 };
+					atomicJson(readyPath(sessionDir, instance), ready);
+					const regDir = join(config.coms_dir, "projects", config.coms_project, "agents");
+					fsMkdirSync(regDir, { recursive: true });
+					atomicJson(join(regDir, `${instance}.json`), ready);
+					return ok();
+				}
+				if (args[0] === "api" && args[1] === "snapshot") return ok({ workspaces: [{ workspace_id: "origin-workspace" }], tabs, panes: tabs });
+				if (args[0] === "workspace" && args[1] === "list") return ok({ workspaces: [{ workspace_id: "origin-workspace" }] });
+				if (args[0] === "tab" && args[1] === "list") return ok({ tabs });
+				if (args[0] === "pane" && args[1] === "list") return ok({ panes: tabs });
+				if ((args[0] === "tab" || args[0] === "pane") && args[1] === "close") {
+					const idx = tabs.findIndex(tab => tab.tab_id === args[2] || tab.pane_id === args[2]);
+					if (idx >= 0) {
+						const tab = tabs[idx]!;
+						const refuse = which === "first"
+							? tab.label.includes("-build") && !tab.label.includes("-s2")
+							: tab.label.includes("-s2");
+						if (refuse) return { code: 1, stdout: "", stderr: closeErrText };
+						tabs.splice(idx, 1);
+					}
+					return ok();
+				}
+				return ok();
+			},
+		});
+		const run = await service.generate({
+			topology: "graph", task: `Fallback loop reviewer cleanup (${which})`, project_cwd: cwd, cleanup: "manual",
+			agents: [
+				{ node_id: "build", persona: "helper", write_paths: ["src/**"], sub_task: "Build" },
+				{
+					node_id: "review", persona: "reviewer", depends_on: ["build"], sub_task: "Review",
+					decision: {
+						structured_review: true, field: "verdict", approve: "approve", reject: "changes_requested",
+						on_reject: "build", fallback: { persona: "fb" },
+					},
+				},
+			],
+		}, model);
+		const root = run.pane_manifest.find(e => e.node_id === "build")!;
+		const w1 = workerFromConfig(t, join(run.session_dir, `${root.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+		await w1.start(); await w1.beforeStart(); await w1.complete({ status: "failure", summary: "attempt 1 fail", detail: "d" });
+		await w1.shutdown("quit");
+		markLeaseExited(cwd, run.session_dir, root.instance_id);
+		markReadyExited(run.session_dir, root.instance_id);
+
+		if (which === "first") {
+			await service.cancel(run.task_id, { reason: "stop", grace_ms: 0, cwd });
+			const c1 = await service.cleanup(run.task_id, undefined, false, cwd);
+			assert.equal(c1.status, "error");
+			assert.ok(c1.cleanup_errors?.some(err => err.includes(closeErrText)), `${which}: expected builder close error`);
+		} else {
+			await service.statusWithCleanup(run.task_id, cwd);
+			const succ = readNodeSuccessions(run.session_dir, run.task_id, root.instance_id)[0]!;
+			const w2 = workerFromConfig(t, join(run.session_dir, `${succ.successor_instance_id}.config.json`), makeModelOverrides(succ.successor_model!));
+			await w2.start();
+			await w2.beforeStart(successionWake(run.session_dir, run.token, root.instance_id, succ.successor_attempt_id, succ.successor_attempt_id, succ));
+			await w2.complete({ status: "failure", summary: "attempt 2 fail", detail: "d" });
+			await w2.shutdown("quit");
+			markLeaseExited(cwd, run.session_dir, succ.successor_instance_id);
+			markReadyExited(run.session_dir, succ.successor_instance_id);
+			await service.cancel(run.task_id, { agents: ["build"], reason: "stop", grace_ms: 0, cwd });
+			const f1 = await service.cancel(run.task_id, { agents: ["build"], reason: "stop", grace_ms: 0, force_close: true, cwd });
+			assert.deepEqual(f1.force_closed, []);
+			assert.ok(f1.cleanup_errors.some(err => err.includes(closeErrText)), `${which}: expected successor close error`);
+		}
+
+		// Reviewer-only cleanup must NOT erase the builder's refused-close error or mark the run cleaned.
+		const cRev = await service.cleanup(run.task_id, undefined, false, cwd, undefined, ["review"]);
+		assert.notEqual(cRev.status, "cleaned", `${which}: run must not become cleaned after reviewer-only cleanup`);
+		assert.equal(cRev.pane_manifest.find(e => e.node_id === "review")?.status, "closed");
+		assert.ok(cRev.cleanup_errors?.some(err => err.includes(closeErrText)), `${which}: builder close error must survive reviewer-only cleanup`);
+		assert.equal(readLadderFinal(run.session_dir, run.task_id, root.instance_id), undefined, `${which}: ladder must not finalize`);
+		assert.equal(parseOwnershipRecord(readJson(ownershipPath(run.session_dir, root.instance_id)), expectedOwn(run, root)).state, "admitted", `${which}: ownership must stay held`);
+		const st = await service.statusWithCleanup(run.task_id, cwd);
+		const buildState = st.agents.find(a => a.node_id === "build")!;
+		assert.equal(buildState.execution, "needs_attention", `${which}: build must stay needs_attention`);
+		assert.match(buildState.error ?? "", new RegExp(closeErrText.replace(/[()]/g, "\\$&")));
+		assert.equal(st.outcome.state, "needs_attention", `${which}: run outcome must stay needs_attention`);
+		assert.equal(st.outcome.terminal, false, `${which}: run outcome must stay non-terminal`);
+	}
+});

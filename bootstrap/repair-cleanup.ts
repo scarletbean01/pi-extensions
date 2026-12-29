@@ -385,6 +385,32 @@ async function stopLocalExecution(
 	return { verifiedDead: true, hadLiveProcess };
 }
 
+function isCleanupErrorForEntries(err: string, selected: readonly AgentLaunch[], manifest: BootstrapManifest): boolean {
+	if (
+		(!manifest.session_dir_removed && err.startsWith("Node successions:")) ||
+		err.startsWith("Checkout observation cleanup failed:")
+	) {
+		return true;
+	}
+	for (const entry of selected) {
+		if (
+			err.startsWith(`${nodeLabel(entry)}:`) ||
+			err.startsWith(`${nodeLabel(entry)} (`) ||
+			err.startsWith(`${entry.node_id} (`)
+		) {
+			return true;
+		}
+	}
+	if (manifest.review_plan) {
+		for (const loop of manifest.review_plan.loops) {
+			if (!loop.fallback?.instance_id) continue;
+			if (!selected.some(entry => entry.instance_id === loop.target || entry.instance_id === loop.reviewer)) continue;
+			if (err.startsWith(`${loop.fallback.instance_id}:`) || err.startsWith(`${loop.on_reject} (${loop.fallback.persona}):`)) return true;
+		}
+	}
+	return false;
+}
+
 /** Verify Host ownership and close only the selected owned terminals, updating manifest state. */
 export async function closeOwnedEntries(
 	deps: Pick<RepairCleanupDeps, "store" | "now" | "hostForManifest" | "killProcessGroup">,
@@ -396,7 +422,9 @@ export async function closeOwnedEntries(
 ): Promise<{ closed: string[] }> {
 	if (persist) deps.store.applyLaunchHandlesRecovery(manifest);
 	const automatic = manifest.phase === "auto-cleaning";
-	manifest.cleanup_errors = [];
+	const preservedErrors = subset ? (manifest.cleanup_errors ?? []).filter(err => !isCleanupErrorForEntries(err, selected, manifest)) : [];
+	const selectedErrors: string[] = [];
+	manifest.cleanup_errors = [...preservedErrors];
 	manifest.cleanup_notes = [];
 	const closed: string[] = [];
 	const host = deps.hostForManifest(manifest);
@@ -445,7 +473,8 @@ export async function closeOwnedEntries(
 			closed.push(entry.node_id);
 			if (persist) deps.store.save(manifest);
 		} catch (error) {
-			manifest.cleanup_errors.push(`${nodeLabel(entry)}: ${errorMessage(error)}`);
+			selectedErrors.push(`${nodeLabel(entry)}: ${errorMessage(error)}`);
+			manifest.cleanup_errors = [...preservedErrors, ...selectedErrors];
 			if (automatic && persist) {
 				manifest.status = "error";
 				manifest.phase = "cleanup-incomplete";
@@ -461,7 +490,7 @@ export async function closeOwnedEntries(
 			try {
 				esc = readEscalation(manifest.session_dir, manifest.task_id, loop);
 			} catch (error) {
-				manifest.cleanup_errors.push(`${loop.fallback.instance_id}: ${errorMessage(error)}`);
+				selectedErrors.push(`${loop.fallback.instance_id}: ${errorMessage(error)}`);
 				continue;
 			}
 			if (!esc || (!esc.host_ref && !esc.tab_id && !esc.pane_id && !esc.terminal_id)) continue;
@@ -498,7 +527,7 @@ export async function closeOwnedEntries(
 					manifest.cleanup_notes.push(closeResult.note);
 				}
 			} catch (error) {
-				manifest.cleanup_errors.push(`${loop.on_reject} (${esc.fallback_persona}): ${errorMessage(error)}`);
+				selectedErrors.push(`${loop.on_reject} (${esc.fallback_persona}): ${errorMessage(error)}`);
 			}
 		}
 	}
@@ -507,7 +536,7 @@ export async function closeOwnedEntries(
 		try {
 			succRecords = readNodeSuccessions(manifest.session_dir, manifest.task_id);
 		} catch (error) {
-			manifest.cleanup_errors.push(`Node successions: ${errorMessage(error)}`);
+			selectedErrors.push(`Node successions: ${errorMessage(error)}`);
 		}
 		for (const succ of succRecords) {
 			if (subset && !selected.some(entry => entry.instance_id === succ.root_instance_id)) continue;
@@ -530,7 +559,7 @@ export async function closeOwnedEntries(
 					manifest.cleanup_notes.push(closeResult.note);
 				}
 			} catch (error) {
-				manifest.cleanup_errors.push(`${succ.node_id} (${succ.successor_instance_id}): ${errorMessage(error)}`);
+				selectedErrors.push(`${succ.node_id} (${succ.successor_instance_id}): ${errorMessage(error)}`);
 			}
 		}
 		for (const entry of manifest.pane_manifest) {
@@ -542,7 +571,7 @@ export async function closeOwnedEntries(
 		}
 	}
 	const allClosed = manifest.pane_manifest.every(entry => entry.status === "closed" || entry.status === "planned");
-	if (!manifest.cleanup_errors.length) {
+	if (!selectedErrors.length) {
 		try {
 			const fullClose = !subset && allClosed;
 			// Closure scopes reconciliation; the registry still checks the original writer's liveness.
@@ -554,12 +583,14 @@ export async function closeOwnedEntries(
 				const note = formatKeptHoldNote(hold);
 				if (!manifest.cleanup_notes.includes(note)) manifest.cleanup_notes.push(note);
 			}
-		} catch (error) { manifest.cleanup_errors.push(`Checkout observation cleanup failed: ${errorMessage(error)}`); }
+		} catch (error) { selectedErrors.push(`Checkout observation cleanup failed: ${errorMessage(error)}`); }
 	}
+	manifest.cleanup_errors = [...preservedErrors, ...selectedErrors];
 	if (persist) {
 		if (allClosed && !manifest.cleanup_errors.length) { manifest.status = "cleaned"; manifest.phase = "cleaned"; }
-		// A successful subset close leaves the run's status alone; the other agents keep running.
-		else if (subset && !manifest.cleanup_errors.length) manifest.phase = "partially-cleaned";
+		// A successful subset close leaves the run's status alone; preserved errors from unselected
+		// entries stay in cleanup_errors while other nodes keep running and advancing.
+		else if (subset && !selectedErrors.length) manifest.phase = "partially-cleaned";
 		else { manifest.status = "error"; manifest.phase = "cleanup-incomplete"; }
 	}
 	return { closed };
@@ -1488,7 +1519,7 @@ async function propagateLoopBodyCancel(
 }
 
 async function cancelEntries(
-	deps: Pick<RepairCleanupDeps, "now" | "signalWorker" | "killProcessGroup" | "hostForManifest">,
+	deps: Pick<RepairCleanupDeps, "store" | "now" | "signalWorker" | "killProcessGroup" | "hostForManifest">,
 	params: {
 		manifest: BootstrapManifest;
 		selected: AgentLaunch[];
@@ -1592,6 +1623,27 @@ async function cancelEntries(
 				return false;
 			}
 		};
+		const instanceCloseErrorPrefixes = (entry: AgentLaunch, instanceId: string) => [
+			`${nodeLabel(entry)} (${instanceId}):`,
+			`${entry.node_id} (${instanceId}):`,
+		];
+		const setInstanceCloseError = (entry: AgentLaunch, instanceId: string, message: string): void => {
+			const prefixes = instanceCloseErrorPrefixes(entry, instanceId);
+			const next = (manifest.cleanup_errors ?? []).filter(err => !prefixes.some(prefix => err.startsWith(prefix)));
+			next.push(message);
+			manifest.cleanup_errors = next;
+			deps.store.save(manifest);
+		};
+		const clearInstanceCloseError = (entry: AgentLaunch, instanceId: string): void => {
+			const prev = manifest.cleanup_errors ?? [];
+			if (!prev.length) return;
+			const prefixes = instanceCloseErrorPrefixes(entry, instanceId);
+			const next = prev.filter(err => !prefixes.some(prefix => err.startsWith(prefix)));
+			if (next.length !== prev.length) {
+				manifest.cleanup_errors = next;
+				deps.store.save(manifest);
+			}
+		};
 		const closeSuccessorInstance = async (
 			entry: AgentLaunch,
 			succRec: ReturnType<typeof readNodeSuccessions>[number],
@@ -1638,9 +1690,12 @@ async function cancelEntries(
 			if (closeError) {
 				// Do NOT write a needs_attention disposition here: reconcileAdmittedNodeOutcome would latch
 				// the succession record to permanent "uncertain", blocking a subsequent successful force_close.
-				problems.set(succRec.successor_instance_id, `${nodeLabel(entry)} (${succRec.successor_instance_id}): ${closeError}`);
+				const fullError = `${nodeLabel(entry)} (${succRec.successor_instance_id}): ${closeError}`;
+				problems.set(succRec.successor_instance_id, fullError);
+				setInstanceCloseError(entry, succRec.successor_instance_id, fullError);
 				return { hasHandle, error: closeError };
 			}
+			clearInstanceCloseError(entry, succRec.successor_instance_id);
 			return { hasHandle };
 		};
 		const enqueueForceClose = async (entry: AgentLaunch, speakingInstanceId: string): Promise<boolean> => {
@@ -1723,8 +1778,11 @@ async function cancelEntries(
 								host_ref: prevHandle.host_ref,
 							});
 							forceClosedSuccessors.push(entry.node_id);
+							clearInstanceCloseError(entry, prevId);
 						} catch (error) {
-							problems.set(prevId, `${nodeLabel(entry)} (${prevId}): Failed to close previous agent ${prevId}: ${errorMessage(error)}`);
+							const prevError = `${nodeLabel(entry)} (${prevId}): Failed to close previous agent ${prevId}: ${errorMessage(error)}`;
+							problems.set(prevId, prevError);
+							setInstanceCloseError(entry, prevId, prevError);
 							return;
 						}
 					}
@@ -2130,6 +2188,7 @@ async function cancelRun(
 				try { atomicJson(join(manifest.session_dir, "abort.json"), { task_id: taskId, token: manifest.token, error: reason }); } catch { /* best effort */ }
 			}
 		}
+
 		if (available && manifest.review_plan) {
 			for (const loop of manifest.review_plan.loops) {
 				if (!loop.fallback?.instance_id) continue;
@@ -2205,6 +2264,15 @@ async function cancelRun(
 					if (!(entry.model_ladder?.length && cancelled.includes(entry.node_id)) && !already_completed.includes(entry.node_id)) {
 						already_completed.push(entry.node_id);
 					}
+				}
+			}
+		}
+
+		if (options.force_close && !manifest.session_dir_removed && forceClosedSuccessors.length) {
+			for (const entry of selected) {
+				if (entry.status === "closed" && entry.model_ladder?.length &&
+					cancelled.includes(entry.node_id) && forceClosedSuccessors.includes(entry.node_id)) {
+					finalizeCancelledLadderEntry(manifest, entry);
 				}
 			}
 		}
@@ -2315,6 +2383,13 @@ export async function cleanup(
 			if (!manifest.cleanup_errors?.length && !tabIds?.length && !agentNames?.length) {
 				const allClosed = manifest.pane_manifest.every(entry => entry.status === "closed" || entry.status === "planned");
 				if (allClosed) {
+					let finalizedAny = false;
+					if (!manifest.session_dir_removed) {
+						for (const entry of manifest.pane_manifest) {
+							if (entry.status !== "closed" || !entry.model_ladder?.length) continue;
+							if (finalizeCancelledLadderEntry(manifest, entry)) finalizedAny = true;
+						}
+					}
 					const kept = releaseCheckoutObservationRun({
 						projectCwd: manifest.project_cwd, runId: manifest.task_id, sessionDir: manifest.session_dir,
 						releaseGroups: true, verifiedAllClosed: true,
@@ -2325,7 +2400,7 @@ export async function cleanup(
 						const note = formatKeptHoldNote(hold);
 						if (!retainedNotes.includes(note)) retainedNotes.push(note);
 					}
-					if (JSON.stringify(prevNotes) !== JSON.stringify(retainedNotes)) {
+					if (finalizedAny || JSON.stringify(prevNotes) !== JSON.stringify(retainedNotes)) {
 						manifest.cleanup_notes = retainedNotes;
 						deps.store.save(manifest);
 					}
@@ -2351,6 +2426,12 @@ export async function cleanup(
 		if (!manifest.session_dir_removed) {
 			for (const entry of selected) {
 				if (entry.status !== "closed" || !entry.model_ladder?.length) continue;
+				if (manifest.cleanup_errors?.some(err =>
+					err.startsWith("Node successions:") ||
+					err.startsWith(`${nodeLabel(entry)}:`) ||
+					err.startsWith(`${nodeLabel(entry)} (`) ||
+					err.startsWith(`${entry.node_id} (`)
+				)) continue;
 				const activeSucc = activeLadderSuccessor(manifest, entry);
 				if (activeSucc && !manifest.cleanup_errors?.some(err => err.includes(activeSucc.launch.instance_id))) {
 					const rdyFile = readyPath(manifest.session_dir, activeSucc.launch.instance_id);

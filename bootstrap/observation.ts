@@ -3223,6 +3223,31 @@ export function observeRunStatus(
 					}
 					continue;
 				}
+				const rootTerminalOpen = rootEntry.status !== "closed" && rootEntry.status !== "planned";
+				const nodeClosePrefix = `${nodeLabel(rootEntry)}:`;
+				const succClosePrefix = `${rootEntry.node_id} (`;
+				const succLabelClosePrefix = `${nodeLabel(rootEntry)} (`;
+				const activeSuccHasHandle = Boolean(
+					latestSucc && (latestSucc.host_ref || latestSucc.tab_id || latestSucc.pane_id || latestSucc.terminal_id),
+				);
+				const openCloseError = !collected.final_record && collected.cancelled
+					? manifest.cleanup_errors?.find(err =>
+						(rootTerminalOpen && err.startsWith(nodeClosePrefix)) ||
+						(activeSuccHasHandle && (err.startsWith(succLabelClosePrefix) || err.startsWith(succClosePrefix))) ||
+						(rootTerminalOpen && err.startsWith(succClosePrefix)),
+					)
+					: undefined;
+				if (openCloseError) {
+					rootState.waiting_for_next_agent = false;
+					rootState.execution = "needs_attention";
+					rootState.execution_reason = openCloseError;
+					rootState.error = openCloseError;
+					if (!pending.includes(rootState.node_id)) pending.push(rootState.node_id);
+					if (!workerErrors.includes(openCloseError)) {
+						workerErrors.push(openCloseError);
+					}
+					continue;
+				}
 				if (collected.has_stopped_for_attention && !collected.pending && !collected.root_blocked) {
 					const reason = collected.attempts.find(a => a.outcome === "stopped_for_attention")?.reason
 						?? (summary.next_step.action === "needs_attention" ? summary.next_step.reason : "Model ladder stopped for attention");
@@ -3524,7 +3549,7 @@ export function observeRunStatus(
 			if (item.write_scope) item.agent.write_scope = item.write_scope;
 		}
 	}
-	const outcome = aggregateRun([...agents.map(agent => unsettledReviews.has(agent.node_id) ? "waiting" as const : agent.execution), ...(failFastInfo.error ? ["needs_attention" as const] : [])]);
+	const outcome = aggregateRun([...agents.map(agent => unsettledReviews.has(agent.node_id) && agent.execution !== "needs_attention" ? "waiting" as const : agent.execution), ...(failFastInfo.error ? ["needs_attention" as const] : [])]);
 	// Exhaustion needs an operator's attention, but leaves no attempt that can still run.
 	if (settledAttention.size > 0 && settledAttention.size === outcome.counts.needs_attention &&
 		!outcome.counts.pending && !outcome.counts.waiting && !outcome.counts.running) outcome.terminal = true;

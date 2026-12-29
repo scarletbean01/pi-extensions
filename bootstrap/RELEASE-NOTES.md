@@ -12,7 +12,6 @@
 
 ## Known limits and live check
 
-- **Quota-error detection gaps:** `classifyModelFailure` recognizes a quota error only as a `429` with a JSON error body; Codex plain-text usage-limit errors and responses whose `code` repeats the HTTP status are classified as ordinary unsuccessful attempts and therefore consume remaining tries on that rung instead of skipping it.
 - **Exclusive checkout hold across ladder attempts:** Because ladder nodes set `retain_hold_on_failure: true`, they hold the physical checkout observation exclusively across attempts — even with disjoint `write_paths` or read-only nodes — so ladder nodes do not run in parallel with other nodes.
 - **Opt-in live check:** `bootstrap/model-ladder-live.test.ts` (gated by `PI_BOOTSTRAP_LIVE_MODEL_LADDER=1`) runs a two-rung ladder through real Pi + Coms processes with rung 1's local HTTP endpoint stopped and rung 2 finishing the work. It is skipped by default in the deterministic suite.
 

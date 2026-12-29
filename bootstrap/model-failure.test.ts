@@ -143,3 +143,75 @@ test("a later low-level run without terminal model evidence cannot inherit a tra
 	await f.worker.hooks.get("agent_settled")!({ aborted: false });
 	assert.deepEqual(JSON.parse(readFileSync(f.failurePath, "utf8")), { error: "Worker settled without calling bootstrap_complete" });
 });
+
+for (const [label, errorMessage] of [
+	["captured WebSocket Codex usage limit", "Codex error: The usage limit has been reached"],
+	["code-only WebSocket Codex usage limit", "Codex error: usage_limit_reached"],
+	["plain Codex usage limit", "You have hit your ChatGPT usage limit."],
+	["Codex usage limit with plan", "You have hit your ChatGPT usage limit (plus plan)."],
+	["Codex usage limit with retry hint", "You have hit your ChatGPT usage limit. Try again in ~42 min."],
+	["Codex usage limit with plan and retry hint", "You have hit your ChatGPT usage limit (pro plan). Try again in ~0 min."],
+] as const) {
+	test(`${label} from openai-codex-responses classifies as quota (BUG-08)`, async t => {
+		const f = await begin(t);
+		await f.worker.hooks.get("agent_end")!({
+			messages: [{ role: "assistant", api: "openai-codex-responses", stopReason: "error", errorMessage }],
+		});
+		await f.worker.hooks.get("agent_settled")!({ aborted: false });
+		assert.deepEqual(JSON.parse(readFileSync(f.failurePath, "utf8")), {
+			error: "Model provider usage quota or rate limit reached",
+			model_failure_cause: "quota",
+		});
+		assert.equal(f.status().agents[0].model_failure_cause, "quota");
+	});
+}
+
+for (const [label, api, errorMessage] of [
+	["SSE wording outside openai-codex-responses", "openai-completions", "You have hit your ChatGPT usage limit (plus plan)."],
+	["WebSocket text outside openai-codex-responses", "openai-completions", "Codex error: The usage limit has been reached"],
+	["WebSocket code outside openai-codex-responses", "openai-completions", "Codex error: usage_limit_reached"],
+	["other Codex error: server error", "openai-codex-responses", "Codex error: Internal server error"],
+	["other Codex error: overloaded", "openai-codex-responses", "Codex error: The model is currently overloaded"],
+	["other Codex error: context overflow", "openai-codex-responses", "Codex error: Your input exceeds the context window"],
+] as const) {
+	test(`${label} is not classified as quota (BUG-08)`, async t => {
+		const f = await begin(t);
+		await f.worker.hooks.get("agent_end")!({
+			messages: [{ role: "assistant", api, stopReason: "error", errorMessage }],
+		});
+		await f.worker.hooks.get("agent_settled")!({ aborted: false });
+		assert.deepEqual(JSON.parse(readFileSync(f.failurePath, "utf8")), {
+			error: "Worker settled without calling bootstrap_complete",
+		});
+	});
+}
+
+for (const [label, errorMessage, cause] of [
+	["HTTP 429 echoing numeric status code", '429 {"type":"rate_limit_error","code":429}', "quota"],
+	["HTTP 429 echoing string status code", '429 {"type":"rate_limit_error","code":"429"}', "quota"],
+	["HTTP 429 echoing status code on outer and nested error", '429 {"code":429,"error":{"type":"rate_limit_error","code":429}}', "quota"],
+	["HTTP 401 echoing numeric status code", '401 {"type":"authentication_error","code":401}', "authentication"],
+] as const) {
+	test(`${label} does not block classification (BUG-09)`, async t => {
+		const f = await begin(t);
+		await f.worker.hooks.get("agent_end")!({ messages: [assistant("error", errorMessage)] });
+		await f.worker.hooks.get("agent_settled")!({ aborted: false });
+		assert.equal(JSON.parse(readFileSync(f.failurePath, "utf8")).model_failure_cause, cause);
+		assert.equal(f.status().agents[0].model_failure_cause, cause);
+	});
+}
+
+for (const [label, errorMessage] of [
+	["HTTP 429 echoing status code without recognized type", '429 {"code":429,"message":"too many requests"}'],
+	["HTTP 429 with different numeric code", '429 {"type":"rate_limit_error","code":400}'],
+	["HTTP 429 echoing status code with overflow wording", '429 {"type":"rate_limit_error","code":429,"message":"prompt is too long"}'],
+] as const) {
+	test(`${label} remains unclassified (BUG-09)`, async t => {
+		const f = await begin(t);
+		await f.worker.hooks.get("agent_end")!({ messages: [assistant("error", errorMessage)] });
+		await f.worker.hooks.get("agent_settled")!({ aborted: false });
+		assert.deepEqual(JSON.parse(readFileSync(f.failurePath, "utf8")), {
+			error: "Worker settled without calling bootstrap_complete",
+		});
+	});
+}

@@ -18,7 +18,7 @@ import { buildMarkdownReport, formatReportDigest } from "./reporting.ts";
 import { finalizeReview, readEscalation, readFinalization, reviewBudgetSummary, revisionCapacity, revisionReserved, settleReviewFailure } from "./review-loop.ts";
 import { recordReviewedBuilderAttempt, requireReviewedBuilderAttempt } from "./review-pairing.ts";
 import { atomicJson, dispositionPath, LADDER_VERSION, parseManifest, readJson, readyPath, resultPath, type WorkerCompletion, type WorkerConfig } from "./session-store.ts";
-import { readNodeSuccessions } from "./succession-store.ts";
+import { readNodeSuccessions, updateNodeSuccession } from "./succession-store.ts";
 import { commandFromConfig, model, notification, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
 
 const DEAD_PID = 2 ** 22 + 54321;
@@ -3611,4 +3611,54 @@ test("r2 Finding 3 & #5: partial after earlier failure or rejection offers the r
 		assert.equal(stDone.agents.find(a => a.node_id === "build")?.execution, "succeeded");
 		assert.equal(readLadderFinal(manifest.session_dir, manifest.task_id, bEntry.instance_id)?.last_key, s1.successor_attempt_id);
 	}
+});
+
+test("dead replacement builder with unsettled review preserves needs_attention outcome (BUG-76)", async t => {
+	const f = serviceFixture(t, ["builder", "reviewer"]);
+	writePersona(f.cwd, "builder", ["models: test-provider/a, test-provider/b"]);
+	writePersona(f.cwd, "reviewer", ["model: test-provider/rev"]);
+
+	const manifest = await f.service.generate({
+		topology: "graph",
+		task: "BUG-76 dead replacement builder",
+		project_cwd: f.cwd,
+		agents: [
+			{ node_id: "build", persona: "builder", sub_task: "build" },
+			{
+				node_id: "review",
+				persona: "reviewer",
+				depends_on: ["build"],
+				sub_task: "review",
+				decision: { field: "verdict", approve: "approve", reject: "changes_requested", on_reject: "build", on_exhausted: "needs_attention" },
+			},
+		],
+	}, model);
+	const bEntry = manifest.pane_manifest.find(e => e.node_id === "build")!;
+	const b1 = workerFromConfig(t, join(manifest.session_dir, `${bEntry.instance_id}.config.json`), makeModelOverrides("test-provider/a"));
+	await b1.start();
+	await b1.beforeStart();
+	await b1.complete({ status: "success", summary: "initial build" });
+	await b1.shutdown("quit");
+	markReadyExited(manifest.session_dir, bEntry.instance_id);
+
+	// Reviewer rejects attempt 1 so review is unsettled and builder is waiting for revision.
+	const rEntry = manifest.pane_manifest.find(e => e.node_id === "review")!;
+	const rev = workerFromConfig(t, join(manifest.session_dir, `${rEntry.instance_id}.config.json`), makeModelOverrides("test-provider/rev"));
+	await rev.start();
+	await rev.beforeStart(notification(b1, rev));
+	await rev.complete({ status: "success", summary: "needs fix", outputs: { verdict: "changes_requested" } });
+
+	// Replacement builder starts on attempt 2, then stops with an uncertain succession (e.g. dead/unproven stop).
+	await advanceModelLadders(manifest);
+	const s1 = readNodeSuccessions(manifest.session_dir, manifest.task_id, bEntry.instance_id)[0]!;
+	updateNodeSuccession(manifest.session_dir, manifest.task_id, bEntry.instance_id, s1.sequence, () => ({
+		phase: "uncertain",
+		error: "replacement builder exited unexpectedly",
+	}));
+
+	const st = await f.service.statusWithCleanup(manifest.task_id);
+	const buildAgent = st.agents.find(a => a.node_id === "build")!;
+	assert.equal(buildAgent.execution, "needs_attention");
+	assert.equal(st.outcome.state, "needs_attention", "unsettled review must not downgrade needs_attention to waiting/incomplete");
+	assert.equal(st.outcome.terminal, false);
 });
