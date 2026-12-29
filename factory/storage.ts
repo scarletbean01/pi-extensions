@@ -697,7 +697,7 @@ export interface FactoryOperationsOptions {
 
 export type ReleasedFactoryRun = { manifest: BootstrapManifest; definition: Definition; attempt_id: string; bound_version: string };
 export type NonReleaseEvidenceReader = Partial<Pick<BootstrapService, "validateFactoryNonReleaseEvidence" | "validateFactoryPreReleaseAbortAndExit">>;
-export type FactoryBootstrapService = NonReleaseEvidenceReader & Pick<BootstrapService, "prepareDefinition"> & Partial<Pick<BootstrapService, "prepareFromDefinition" | "launchFromDefinition" | "status" | "readPassiveStatus" | "defaultCoordinationPath" | "store" | "cancelFactoryRun" | "advanceFactoryRun" | "settlementObservations" | "retryFactoryDelivery" | "directionObservation" | "directionRouting" | "directionExhaustions">>;
+export type FactoryBootstrapService = NonReleaseEvidenceReader & Pick<BootstrapService, "prepareDefinition"> & Partial<Pick<BootstrapService, "prepareFromDefinition" | "launchFromDefinition" | "status" | "readPassiveStatus" | "defaultCoordinationPath" | "store" | "cancelFactoryRun" | "advanceFactoryRun" | "releaseFactoryCheckoutHolds" | "recoverFactoryNodeHold" | "settlementObservations" | "retryFactoryDelivery" | "directionObservation" | "directionRouting" | "directionExhaustions">>;
 
 export const MANAGER_TABLE_SQL = `
 	CREATE TABLE factory_managers (

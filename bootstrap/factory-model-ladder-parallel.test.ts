@@ -10,7 +10,13 @@ import {
 } from "../factory/operations.ts";
 import { createFactoryQueueScheduler } from "../factory/scheduler.ts";
 import { listTemplates, materializeTemplate } from "../factory/templates.ts";
-import { acquireCheckoutObservation, checkoutObservationModeFor } from "./checkout-observation.ts";
+import {
+	acquireCheckoutObservation,
+	checkoutObservationModeFor,
+	holdCheckoutObservationForSuccession,
+	holdCheckoutObservationForUnusableProcessGroup,
+	nodeCooperationGroupForRoot,
+} from "./checkout-observation.ts";
 import { handoffOfferPath } from "./handoff.ts";
 import { resolveBuilderAttemptRecord } from "./ladder-speaker.ts";
 import { SHARED_CHECKOUT_REWRITE_NOTE } from "./model-ladder.ts";
@@ -18,6 +24,7 @@ import { ownershipPath, parseOwnershipRecord } from "./ownership.ts";
 import { requireReviewedBuilderAttempt } from "./review-pairing.ts";
 import {
 	atomicJson,
+	commandProcessGroupPath,
 	dispositionPath,
 	parseWorkerConfig,
 	readJson,
@@ -692,4 +699,307 @@ test("unfenced writer in factory parallel run retains capacity, refuses unsafe s
 
 	// Clean up temporary marker if present.
 	rmSync(join(launch.manifest.session_dir, `${by.get("build_a")!.instance_id}.progress.json`), { force: true });
+});
+
+test("clear_hold retires never_ready and unusable_pgid holds only with verified terminal closure and removed corrupt pgid record", async t => {
+	// Case A: never_ready hold stays blocked while terminal closure fails, and retires once verified closed.
+	for (const closeShouldFail of [true, false] as const) {
+		const f = makeFactoryParallelFixture(t);
+		const pub = f.factory({
+			action: "publish",
+			name: `never-ready-${closeShouldFail ? "live" : "closed"}`,
+			sessionModel: SESSION_MODEL,
+			draft: {
+				topology: "chain",
+				task: "Never-ready hold clearance",
+				project_cwd: f.cwd,
+				coms_extension: f.coms,
+				write_scope_mode: "warning_only",
+				agents: [{ node_id: "build", persona: "builder", write_paths: ["src/a/**"], sub_task: "Build" }],
+			},
+		});
+		const auth = createManagerAuthority();
+		f.factory({ action: "resume", factory_id: pub.factory_id, authority: auth });
+		const inp = f.factory({ action: "submit", factory_id: pub.factory_id, authority: auth, reference: "nr-1", brief: "Never ready" });
+		const launch = await f.factory({ action: "launch", factory_id: pub.factory_id, input_id: inp.input_id, authority: auth });
+		const root = launch.manifest.pane_manifest[0]!;
+		const rootCfg = parseWorkerConfig(readJson(join(launch.manifest.session_dir, `${root.instance_id}.config.json`)));
+
+		const w1 = workerFromConfig(t, join(launch.manifest.session_dir, `${root.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+		await w1.start();
+		await w1.beforeStart();
+		await w1.complete({ status: "failure", summary: "attempt 1 failed" });
+		markExitedReady(rootCfg);
+
+		// Place a never_ready uncertain hold (no pid, no process_group_id) matching an unacknowledged replacement.
+		holdCheckoutObservationForSuccession({
+			projectCwd: f.cwd,
+			sessionDir: launch.manifest.session_dir,
+			runId: launch.task_id,
+			nodeId: root.node_id,
+			instanceId: `${root.instance_id}-s2`,
+			attemptId: `${root.instance_id}-s2.2`,
+			cooperationGroup: nodeCooperationGroupForRoot(launch.task_id, root.instance_id, launch.manifest),
+			writerMaySurvive: true,
+			neverReady: true,
+		});
+		// Ensure rung-1 hold matches the production shape with no pid/pgid.
+		const heldBefore = registryLeases(f.cwd).find(l => l.run_id === launch.task_id && l.never_ready === true);
+		assert.ok(heldBefore, "expected never_ready hold without pid/pgid");
+		assert.equal(heldBefore.pid, undefined);
+		assert.equal(heldBefore.process_group_id, undefined);
+
+		// Before recovery, new work waits.
+		await assert.rejects(
+			() => acquireCheckoutObservation({ projectCwd: f.cwd, runId: "probe", nodeId: "probe", instanceId: "probe", attemptId: "probe.1", mode: "shared", waitMs: 120 }),
+			new RegExp(`holder:.*run_id=${launch.task_id}`),
+		);
+
+		if (closeShouldFail) {
+			f.onTabClose.set(root.tab_id!, async () => { throw new Error("terminal still open"); });
+		}
+		await f.factory({
+			action: "cancel_run",
+			factory_id: pub.factory_id,
+			input_id: inp.input_id,
+			attempt_id: launch.attempt_id,
+			task_id: launch.task_id,
+			authority: auth,
+			confirm: async () => true,
+		});
+		rmSync(join(launch.manifest.session_dir, `${root.instance_id}.progress.json`), { force: true });
+		const cleared = await f.factory({
+			action: "clear_hold",
+			factory_id: pub.factory_id,
+			input_id: inp.input_id,
+			attempt_id: launch.attempt_id,
+			task_id: launch.task_id,
+			authority: auth,
+			confirm: async () => ({
+				reason: "No readiness recorded",
+				evidence: "Verified host state",
+				acknowledged_unknown_effects: true,
+			}),
+		});
+		assert.equal(cleared.cleared, true);
+		assert.equal(f.factory({ action: "inspect", factory_id: pub.factory_id }).capacity.factory_slot, "free");
+
+		if (closeShouldFail) {
+			assert.ok(registryLeases(f.cwd).some(l => l.run_id === launch.task_id && l.never_ready === true), "unverified close must keep never_ready hold");
+			await assert.rejects(
+				() => acquireCheckoutObservation({ projectCwd: f.cwd, runId: "probe-after", nodeId: "probe", instanceId: "probe", attemptId: "probe.1", mode: "shared", waitMs: 120 }),
+				new RegExp(`holder:.*run_id=${launch.task_id}`),
+			);
+		} else {
+			assert.equal(cleared.retirement_diagnostics, undefined, `unexpected retirement diagnostics: ${JSON.stringify(cleared.retirement_diagnostics)}`);
+			assert.equal(registryLeases(f.cwd).some(l => l.run_id === launch.task_id), false, "verified close after clear_hold must retire never_ready hold");
+			const inp2 = f.factory({ action: "submit", factory_id: pub.factory_id, authority: auth, reference: "nr-2", brief: "Next run" });
+			const launch2 = await f.factory({ action: "launch", factory_id: pub.factory_id, input_id: inp2.input_id, authority: auth });
+			const nextW = workerFromConfig(t, join(launch2.manifest.session_dir, `${launch2.manifest.pane_manifest[0]!.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+			await nextW.start();
+			assert.ok(await nextW.beforeStart(), "next Factory run's first Attempt must admit cleanly after never_ready hold retires");
+		}
+	}
+
+	// Case B: unusable_pgid hold stays blocked while corrupt .pgid.json exists, and retires once removed and terminals closed.
+	{
+		const f = makeFactoryParallelFixture(t);
+		const pub = f.factory({
+			action: "publish",
+			name: "unusable-pgid-clear",
+			sessionModel: SESSION_MODEL,
+			draft: {
+				topology: "chain",
+				task: "Unusable pgid hold clearance",
+				project_cwd: f.cwd,
+				coms_extension: f.coms,
+				write_scope_mode: "warning_only",
+				agents: [{ node_id: "build", persona: "builder", write_paths: ["src/a/**"], sub_task: "Build" }],
+			},
+		});
+		const auth = createManagerAuthority();
+		f.factory({ action: "resume", factory_id: pub.factory_id, authority: auth });
+		const inp = f.factory({ action: "submit", factory_id: pub.factory_id, authority: auth, reference: "up-1", brief: "Unusable pgid" });
+		const launch = await f.factory({ action: "launch", factory_id: pub.factory_id, input_id: inp.input_id, authority: auth });
+		const root = launch.manifest.pane_manifest[0]!;
+		const rootCfg = parseWorkerConfig(readJson(join(launch.manifest.session_dir, `${root.instance_id}.config.json`)));
+		const pgidFile = commandProcessGroupPath(launch.manifest.session_dir, root.instance_id);
+		writeFileSync(pgidFile, "{corrupt");
+
+		holdCheckoutObservationForUnusableProcessGroup({
+			projectCwd: f.cwd,
+			sessionDir: launch.manifest.session_dir,
+			runId: launch.task_id,
+			nodeId: root.node_id,
+			instanceId: root.instance_id,
+			attemptId: root.attempt_id ?? `${root.instance_id}.1`,
+		});
+		markExitedReady(rootCfg);
+		await f.factory({
+			action: "cancel_run",
+			factory_id: pub.factory_id,
+			input_id: inp.input_id,
+			attempt_id: launch.attempt_id,
+			task_id: launch.task_id,
+			authority: auth,
+			confirm: async () => true,
+		});
+		rmSync(join(launch.manifest.session_dir, `${root.instance_id}.progress.json`), { force: true });
+
+		const cleared = await f.factory({
+			action: "clear_hold",
+			factory_id: pub.factory_id,
+			input_id: inp.input_id,
+			attempt_id: launch.attempt_id,
+			task_id: launch.task_id,
+			authority: auth,
+			confirm: async () => ({
+				reason: "Corrupt pgid verified dead",
+				evidence: "Process group gone",
+				acknowledged_unknown_effects: true,
+			}),
+		});
+		assert.equal(cleared.cleared, true);
+
+		// While the corrupt .pgid.json remains on disk, the checkout stays blocked.
+		await assert.rejects(
+			() => acquireCheckoutObservation({ projectCwd: f.cwd, runId: "probe-pgid", nodeId: "probe", instanceId: "probe", attemptId: "probe.1", mode: "shared", waitMs: 120 }),
+			new RegExp(`holder:.*run_id=${launch.task_id}`),
+		);
+
+		// Once the corrupt .pgid.json is removed (and terminals were already verified closed), the next Attempt admits.
+		rmSync(pgidFile, { force: true });
+		const admitted = await acquireCheckoutObservation({ projectCwd: f.cwd, runId: "probe-pgid-after", nodeId: "probe", instanceId: "probe", attemptId: "probe.1", mode: "shared", waitMs: 500 });
+		assert.equal(admitted.valid(), true);
+		admitted.release();
+	}
+});
+
+test("manager-authorised recover_node_hold settles one stopped node's uncertain hold so an independent real reviewer worker finishes", async t => {
+	const f = makeFactoryParallelFixture(t);
+	const pub = f.factory({
+		action: "publish",
+		name: "recover-node-parallel",
+		sessionModel: SESSION_MODEL,
+		draft: parallelLoopDraft(f.cwd, f.coms, "warning_only"),
+	});
+	const auth = createManagerAuthority();
+	f.factory({ action: "resume", factory_id: pub.factory_id, authority: auth });
+	const inp = f.factory({ action: "submit", factory_id: pub.factory_id, authority: auth, reference: "rn-1", brief: "Per-node recovery" });
+	const launch = await f.factory({ action: "launch", factory_id: pub.factory_id, input_id: inp.input_id, authority: auth });
+	const by = new Map(launch.manifest.pane_manifest.map(e => [e.node_id, e]));
+	const loopB = launch.manifest.review_plan!.loops.find(l => l.target === by.get("build_b")!.instance_id)!;
+
+	const ba1 = workerFromConfig(t, join(launch.manifest.session_dir, `${by.get("build_a")!.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+	const bb1 = workerFromConfig(t, join(launch.manifest.session_dir, `${by.get("build_b")!.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+	const rb = workerFromConfig(t, join(launch.manifest.session_dir, `${by.get("review_b")!.instance_id}.config.json`), makeModelOverrides("test-provider/helper"));
+	for (const w of [ba1, bb1, rb]) await w.start();
+
+	assert.ok(await ba1.beforeStart());
+	assert.ok(await bb1.beforeStart());
+
+	// build_a fails attempt 1 while its PID stays alive -> advance_run marks it uncertain with writer_may_survive hold.
+	await ba1.complete({ status: "failure", summary: "attempt 1 failed" });
+	markAliveReady(ba1.config);
+	await f.factory({ action: "advance_run", factory_id: pub.factory_id, authority: auth });
+	assert.equal(readNodeSuccessions(launch.manifest.session_dir, launch.task_id, by.get("build_a")!.instance_id)[0]?.phase, "uncertain");
+
+	// Sibling build_b completes attempt 1 without being cancelled, and real review_b worker waits on build_a's hold.
+	writeProjectFile(f.cwd, "src/b/mod.ts", "export const b = 1;\n");
+	await bb1.verify({ action: "run", check_id: "check_b", scope: ["src/b/**"], command: "true" });
+	await bb1.complete({ status: "success", summary: "build_b completed" });
+	let reviewBAdmitted = false;
+	const reviewBPromise = rb.beforeStart(wakeFrom(bb1, by.get("review_b")!.instance_id)).then(res => {
+		reviewBAdmitted = Boolean(res);
+		return res;
+	});
+	await new Promise(resolve => setTimeout(resolve, 150));
+	assert.equal(reviewBAdmitted, false, "real review_b worker must wait while build_a holds uncertain checkout");
+
+	// Foreign authority cannot recover the node hold.
+	const foreignAuth = createManagerAuthority();
+	await assert.rejects(
+		() => f.factory({
+			action: "recover_node_hold" as any,
+			factory_id: pub.factory_id,
+			input_id: inp.input_id,
+			attempt_id: launch.attempt_id,
+			task_id: launch.task_id,
+			node_id: "build_a",
+			authority: foreignAuth,
+		} as any),
+		/authority/i,
+	);
+
+	// While build_a is still alive, recover_node_hold refuses and keeps the hold.
+	const whileLive = await f.factory({
+		action: "recover_node_hold" as any,
+		factory_id: pub.factory_id,
+		input_id: inp.input_id,
+		attempt_id: launch.attempt_id,
+		task_id: launch.task_id,
+		node_id: "build_a",
+		authority: auth,
+	} as any);
+	assert.equal(whileLive.recovered, false);
+	assert.ok(whileLive.kept_holds.length > 0);
+	assert.equal(reviewBAdmitted, false);
+
+	// Once build_a stops, manager-authorised recover_node_hold closes only build_a, settles its hold, and unblocks review_b.
+	markExitedReady(ba1.config);
+	markLeaseExited(f.cwd, launch.manifest.session_dir, by.get("build_a")!.instance_id);
+	const recovered = await f.factory({
+		action: "recover_node_hold" as any,
+		factory_id: pub.factory_id,
+		input_id: inp.input_id,
+		attempt_id: launch.attempt_id,
+		task_id: launch.task_id,
+		node_id: "build_a",
+		authority: auth,
+	} as any);
+	assert.equal(recovered.recovered, true, recovered.reason);
+	assert.equal(recovered.settled_successions, 1);
+	assert.deepEqual(recovered.kept_holds, []);
+	assert.equal(readNodeSuccessions(launch.manifest.session_dir, launch.task_id, by.get("build_a")!.instance_id)[0]?.checkout_hold_settled, true);
+
+	// Real review_b worker unblocks automatically and approves loop B (without cancelling loop B).
+	assert.ok(await reviewBPromise, "real review_b worker must proceed after build_a hold recovery");
+	await rb.complete({ status: "success", summary: "approve loop B", outputs: { verdict: "approve" } });
+	assert.deepEqual(
+		requireReviewedBuilderAttempt(launch.manifest.session_dir, launch.task_id, loopB, 1),
+		{ instance: by.get("build_b")!.instance_id, attempt: 1 },
+	);
+	assert.equal(existsSync(dispositionPath(launch.manifest.session_dir, `${by.get("review_b")!.instance_id}.1`)), false, "review_b must not be cancelled");
+
+	// Re-running advance_run must NOT re-place the settled hold.
+	await f.factory({ action: "advance_run", factory_id: pub.factory_id, authority: auth });
+	assert.equal(registryLeases(f.cwd).some(l => l.instance_id === by.get("build_a")!.instance_id && l.writer_may_survive === true), false);
+
+	// build_a remains truthfully uncertain/needs_attention so settle_run does not silently auto-settle it.
+	const afterAdvance = await f.factory({ action: "settle_run", factory_id: pub.factory_id, authority: auth });
+	assert.equal(afterAdvance.settled, false);
+
+	// After the remaining run processes stop, clear_hold releases capacity cleanly with no stuck checkout lease.
+	for (const nodeId of ["build_b", "review_a", "review_b", "join"] as const) {
+		const entry = by.get(nodeId)!;
+		markExitedReady(parseWorkerConfig(readJson(join(launch.manifest.session_dir, `${entry.instance_id}.config.json`))));
+		rmSync(join(launch.manifest.session_dir, `${entry.instance_id}.progress.json`), { force: true });
+	}
+	rmSync(join(launch.manifest.session_dir, `${by.get("build_a")!.instance_id}.progress.json`), { force: true });
+	const cleared = await f.factory({
+		action: "clear_hold",
+		factory_id: pub.factory_id,
+		input_id: inp.input_id,
+		attempt_id: launch.attempt_id,
+		task_id: launch.task_id,
+		authority: auth,
+		confirm: async () => ({
+			reason: "Loop B completed; build_a stopped and recovered",
+			evidence: "Verified all run processes exited",
+			acknowledged_unknown_effects: true,
+		}),
+	});
+	assert.equal(cleared.cleared, true);
+	assert.equal(f.factory({ action: "inspect", factory_id: pub.factory_id }).capacity.factory_slot, "free");
+	assert.equal(registryLeases(f.cwd).some(l => l.run_id === launch.task_id), false);
 });

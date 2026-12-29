@@ -51,6 +51,7 @@ import {
 	addSteeringNote as addRunSteeringNote, advanceFactoryRun as advanceManagedRun, autoReport as persistAutoReport,
 	broadcastSteeringNote as broadcastRunSteeringNote, cancel as cancelDirectRun, type AutoReportResult,
 	cancelFactoryRun as cancelManagedRun, cancelSteeringNote as cancelRunSteeringNote,
+	recoverFactoryNodeHold as recoverManagedNodeHold, releaseFactoryCheckoutHolds as releaseManagedCheckoutHolds,
 	cancelSteeringNotesBulk as cancelRunSteeringNotesBulk,
 	cleanup as cleanupRun, closeOwnedEntries, persistPreReleaseCancel,
 	reconcileRun, recover as recoverRun, report as persistReport,
@@ -503,6 +504,14 @@ export class BootstrapService {
 	/** Factory operation boundary only: advance eligible model-ladder/succession steps under verified managing authority. */
 	async advanceFactoryRun(taskId: string, gate: (manifest: BootstrapManifest) => void, cwd: string, signal?: AbortSignal): Promise<{ advanced: boolean; committed: number; finalized: number }> {
 		return advanceManagedRun(this.repairCleanupDeps(), taskId, gate, cwd, signal);
+	}
+
+	async releaseFactoryCheckoutHolds(taskId: string, cwd: string): Promise<{ kept: Array<{ node_id: string; instance_id: string; pid?: number; process_group_id?: number; reason: "writer_alive" | "process_group_alive" | "unverified_writer" }>; errors: string[] }> {
+		return releaseManagedCheckoutHolds(this.repairCleanupDeps(), taskId, cwd);
+	}
+
+	async recoverFactoryNodeHold(taskId: string, nodeId: string, gate: (manifest: BootstrapManifest) => void, cwd: string, signal?: AbortSignal): Promise<{ recovered: boolean; node_id: string; instance_id: string; settled_successions: number; kept_holds: Array<{ node_id: string; instance_id: string; pid?: number; process_group_id?: number; reason: "writer_alive" | "process_group_alive" | "unverified_writer" }>; reason: string }> {
+		return recoverManagedNodeHold(this.repairCleanupDeps(), taskId, nodeId, gate, cwd, signal);
 	}
 
 	async cleanup(taskId: string, tabIds?: string[], deleteSessionFiles = false, cwd?: string, signal?: AbortSignal, agentNames?: string[]): Promise<BootstrapManifest> {

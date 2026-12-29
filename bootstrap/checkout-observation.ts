@@ -145,14 +145,62 @@ function leaseConfig(record: CheckoutLeaseRecord): WorkerConfig | undefined {
 	if (cfg.task_id === record.run_id && cfg.instance_id === record.instance_id && cfg.node_id === record.node_id && cfg.session_dir === record.session_dir) return cfg;
 }
 
+function noProcessIdHoldSettled(record: CheckoutLeaseRecord, sessionDir: string, verifiedClosed: boolean): boolean {
+	if (!verifiedClosed) return false;
+	if (record.never_ready === true) return true;
+	if (record.unusable_pgid === true) {
+		return !pathEntryExists(commandProcessGroupPath(sessionDir, record.attempt_id)) &&
+			!pathEntryExists(commandProcessGroupPath(sessionDir, record.instance_id));
+	}
+	return false;
+}
+
+function factoryAllTerminalsVerifiedClosed(record: CheckoutLeaseRecord, cfg: WorkerConfig): boolean {
+	try {
+		const manifestPath = join(cfg.session_dir, "manifest.json");
+		if (!pathEntryExists(manifestPath)) return false;
+		const manifest = readRegularJsonNoSymlink<{
+			task_id?: unknown;
+			token?: unknown;
+			session_dir_removed?: unknown;
+			pane_manifest?: Array<{ instance_id?: unknown; status?: unknown }>;
+		}>(manifestPath, "checkout observation run manifest");
+		if (manifest.task_id !== cfg.task_id || manifest.token !== cfg.token || manifest.session_dir_removed === true) return false;
+		if (!Array.isArray(manifest.pane_manifest) || manifest.pane_manifest.length === 0) return false;
+		if (!manifest.pane_manifest.every(entry => entry.status === "closed" || entry.status === "planned")) return false;
+		const instanceIds = new Set<string>([record.instance_id]);
+		for (const entry of manifest.pane_manifest) {
+			if (typeof entry.instance_id === "string") instanceIds.add(entry.instance_id);
+		}
+		for (const succ of readNodeSuccessions(cfg.session_dir, cfg.task_id)) {
+			instanceIds.add(succ.predecessor_instance_id);
+			instanceIds.add(succ.successor_instance_id);
+		}
+		for (const instanceId of instanceIds) {
+			const rdyFile = join(cfg.session_dir, `${instanceId}.ready.json`);
+			if (!pathEntryExists(rdyFile)) continue;
+			const ready = readRegularJsonNoSymlink<{ pid?: unknown; start_time?: unknown }>(rdyFile, "checkout observation worker ready");
+			if (typeof ready.pid !== "number" || !Number.isInteger(ready.pid)) return false;
+			if (processAlive({ pid: ready.pid, ...(typeof ready.start_time === "string" ? { start_time: ready.start_time } : {}) })) return false;
+		}
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 function factoryRetired(record: CheckoutLeaseRecord): boolean {
 	// Clearance is a recovery decision, not permission to disregard a live writer.
-	if ((!record.pid && !record.process_group_id) || ownerIsAlive(record) || processGroupIsAlive(record)) return false;
+	if (ownerIsAlive(record) || processGroupIsAlive(record)) return false;
 	try {
 		const cfg = leaseConfig(record);
 		if (!cfg?.factory_managed || checkoutIdentity(cfg.factory_managed.canonical_checkout) !== record.checkout) return false;
 		const evidence = inspectFactoryReleaseState({ taskId: cfg.task_id, token: cfg.token, sessionDir: cfg.session_dir, primaryMeta: cfg.factory_managed });
-		return evidence.kind === "released" && (evidence.attempt_state === "cleared" || evidence.attempt_state === "settled");
+		if (evidence.kind !== "released" || (evidence.attempt_state !== "cleared" && evidence.attempt_state !== "settled")) return false;
+		if (record.pid === undefined && record.process_group_id === undefined) {
+			return noProcessIdHoldSettled(record, cfg.session_dir, factoryAllTerminalsVerifiedClosed(record, cfg));
+		}
+		return true;
 	} catch { return false; }
 }
 
@@ -492,9 +540,35 @@ export interface KeptCheckoutHold {
 	reason: "writer_alive" | "process_group_alive" | "unverified_writer";
 }
 
+/** True when the checkout registry holds any surviving-writer lease for this run lacking both PID and process-group ID. */
+export function hasNoProcessIdUncertainHold(params: {
+	projectCwd: string;
+	sessionDir: string;
+	runId: string;
+	registryDirectory?: string;
+}): boolean {
+	let checkout: string;
+	try { checkout = checkoutIdentity(params.projectCwd); }
+	catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+		throw error;
+	}
+	const path = registryPath(checkout, params.registryDirectory);
+	if (!pathEntryExists(path)) return false;
+	return withSyncRunLock(path.slice(0, -5), () =>
+		readLeases(path).some(lease =>
+			lease.run_id === params.runId &&
+			(lease.session_dir === undefined || lease.session_dir === params.sessionDir) &&
+			lease.writer_may_survive === true &&
+			lease.pid === undefined &&
+			lease.process_group_id === undefined,
+		),
+	);
+}
+
 /** Cleanup calls this only after existing recovery has verified the selected writers stopped. Returns any matched holds kept for live or unverified writers. */
 export function releaseCheckoutObservationRun(request: {
-	projectCwd: string; sessionDir: string; runId: string; instanceIds?: ReadonlyArray<string>; releaseGroups?: boolean; verifiedAllClosed?: boolean; registryDirectory?: string;
+	projectCwd: string; sessionDir: string; runId: string; instanceIds?: ReadonlyArray<string>; releaseGroups?: boolean; verifiedAllClosed?: boolean; verifiedNodeClosed?: boolean; registryDirectory?: string;
 }): KeptCheckoutHold[] {
 	let checkout: string;
 	try { checkout = checkoutIdentity(request.projectCwd); }
@@ -526,11 +600,8 @@ export function releaseCheckoutObservationRun(request: {
 			// unless full cleanup verified every recorded terminal closed and either the replaced agent
 			// never wrote a readiness file or an unusable .pgid.json record has been removed/settled.
 			if (lease.writer_may_survive && lease.pid === undefined && lease.process_group_id === undefined) {
-				const neverReadySettled = lease.never_ready === true && request.releaseGroups === true && request.verifiedAllClosed === true;
-				const unusablePgidSettled = lease.unusable_pgid === true && request.releaseGroups === true && request.verifiedAllClosed === true &&
-					!pathEntryExists(commandProcessGroupPath(request.sessionDir, lease.attempt_id)) &&
-					!pathEntryExists(commandProcessGroupPath(request.sessionDir, lease.instance_id));
-				if (!neverReadySettled && !unusablePgidSettled) {
+				const noPidProof = (request.releaseGroups === true && request.verifiedAllClosed === true) || request.verifiedNodeClosed === true;
+				if (!noProcessIdHoldSettled(lease, request.sessionDir, noPidProof)) {
 					kept.push({ node_id: lease.node_id, instance_id: lease.instance_id, reason: "unverified_writer" });
 					return true;
 				}

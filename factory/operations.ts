@@ -74,6 +74,7 @@ import {
 	cancelRun,
 	clearHold,
 	heldReleasedAttempt,
+	recoverNodeHold,
 	redeliverHandoff,
 	settleRun,
 	type AdvanceRun,
@@ -82,6 +83,8 @@ import {
 	type CancelRunResult,
 	type ClearHold,
 	type ClearHoldResult,
+	type RecoverNodeHold,
+	type RecoverNodeHoldResult,
 	type RedeliverHandoff,
 	type SettleRun,
 	type SettleRunResult,
@@ -239,6 +242,7 @@ type AnyFactoryRequest =
 	| Launch
 	| RetryLaunch
 	| AdvanceRun
+	| RecoverNodeHold
 	| CancelRun
 	| SettleRun
 	| ClearHold
@@ -280,6 +284,7 @@ const FACTORY_ACTION_KINDS: Record<AnyFactoryRequest["action"], FactoryActionKin
 	launch: "async_mutate",
 	retry_launch: "async_mutate",
 	advance_run: "async_mutate",
+	recover_node_hold: "async_mutate",
 	cancel_run: "async_mutate",
 	settle_run: "async_mutate",
 	clear_hold: "async_mutate",
@@ -360,6 +365,7 @@ export function factoryOperations(
 		| ReturnType<typeof settleRun>
 		| ReturnType<typeof clearHold>
 		| ReturnType<typeof advanceRun>
+		| ReturnType<typeof recoverNodeHold>
 		| ReturnType<typeof cancelRun>;
 	type FactoryOperationValue = Awaited<FactoryOperationDispatchResult>;
 	type FactoryOperationResult = FactoryOperationDispatchResult | Promise<FactoryOperationValue>;
@@ -383,6 +389,7 @@ export function factoryOperations(
 	function operate(request: Launch): Promise<LaunchResult>;
 	function operate(request: RetryLaunch): Promise<LaunchResult>;
 	function operate(request: AdvanceRun): Promise<AdvanceRunResult>;
+	function operate(request: RecoverNodeHold): Promise<RecoverNodeHoldResult>;
 	function operate(request: CancelRun): Promise<CancelRunResult>;
 	function operate(request: SettleRun): Promise<SettleRunResult>;
 	function operate(request: ClearHold): Promise<ClearHoldResult>;
@@ -438,6 +445,7 @@ export function factoryOperations(
 		if (request.action === "settle_run") return settleRun(settlementContext(), request);
 		if (request.action === "clear_hold") return clearHold(settlementContext(), request);
 		if (request.action === "advance_run") return advanceRun(settlementContext(), request);
+		if (request.action === "recover_node_hold") return recoverNodeHold(settlementContext(), request);
 		if (request.action === "cancel_run") return cancelRun(settlementContext(), request);
 
 		if (request.action === "requests") return listFactoryRequests(requestsContext(), request);

@@ -115,6 +115,27 @@ export type AdvanceRun = {
 	signal?: AbortSignal;
 };
 
+export type RecoverNodeHold = {
+	action: "recover_node_hold";
+	factory_id: string;
+	input_id: string;
+	attempt_id: string;
+	task_id: string;
+	node_id: string;
+	authority: ManagerAuthority;
+	assertAuthority?: () => void;
+	signal?: AbortSignal;
+};
+
+export type RecoverNodeHoldResult = {
+	recovered: boolean;
+	node_id: string;
+	instance_id: string;
+	settled_successions: number;
+	kept_holds: Array<{ node_id: string; instance_id: string; pid?: number; process_group_id?: number; reason: "writer_alive" | "process_group_alive" | "unverified_writer" }>;
+	reason: string;
+};
+
 export type AdvanceRunResult = {
 	advanced: boolean;
 	committed: number;
@@ -1454,6 +1475,15 @@ export async function settleRun(ctx: SettlementContext, request: SettleRun): Pro
 		db.exec("COMMIT");
 		inTx = false;
 		atLaunchCommit?.("settle_after_commit");
+		if (bootstrap.releaseFactoryCheckoutHolds) {
+			try {
+				const retired = await bootstrap.releaseFactoryCheckoutHolds(attempt.task_id, attempt.canonical_checkout);
+				for (const err of retired.errors) keptDiagnostics.push({ attempt_id: attempt.attempt_id, task_id: attempt.task_id, reason: `checkout hold retirement failed: ${err}` });
+				for (const hold of retired.kept) keptDiagnostics.push({ attempt_id: attempt.attempt_id, task_id: attempt.task_id, reason: `checkout hold kept for ${hold.node_id} (${hold.instance_id}): ${hold.reason}` });
+			} catch (error) {
+				keptDiagnostics.push({ attempt_id: attempt.attempt_id, task_id: attempt.task_id, reason: `checkout hold retirement failed: ${errorMessage(error)}` });
+			}
+		}
 		return {
 			settled: true,
 			reason: observed.execution_settlement.reason,
@@ -1571,6 +1601,15 @@ export async function clearHold(ctx: SettlementContext, request: ClearHold): Pro
 		db.exec("COMMIT");
 		inTx = false;
 		atLaunchCommit?.("clear_after_commit");
+		if (bootstrap.releaseFactoryCheckoutHolds) {
+			try {
+				const retired = await bootstrap.releaseFactoryCheckoutHolds(taskId, attempt.canonical_checkout);
+				for (const err of retired.errors) keptDiagnostics.push({ attempt_id: attemptId, task_id: taskId, reason: `checkout hold retirement failed: ${err}` });
+				for (const hold of retired.kept) keptDiagnostics.push({ attempt_id: attemptId, task_id: taskId, reason: `checkout hold kept for ${hold.node_id} (${hold.instance_id}): ${hold.reason}` });
+			} catch (error) {
+				keptDiagnostics.push({ attempt_id: attemptId, task_id: taskId, reason: `checkout hold retirement failed: ${errorMessage(error)}` });
+			}
+		}
 		return {
 			cleared: true,
 			target,
@@ -1675,6 +1714,99 @@ export async function advanceRun(ctx: SettlementContext, request: AdvanceRun): P
 		request.signal,
 	);
 	return { ...result, task_id: attempt.task_id };
+}
+
+export async function recoverNodeHold(ctx: SettlementContext, request: RecoverNodeHold): Promise<RecoverNodeHoldResult> {
+	const { path, coordPath, bootstrap } = ctx;
+	if (!bootstrap.recoverFactoryNodeHold) throw new Error("Factory node hold recovery runtime is unavailable");
+	const factoryId = validateToken(request.factory_id, "factory_id");
+	const inputId = validateToken(request.input_id, "input_id");
+	const attemptId = validateToken(request.attempt_id, "attempt_id");
+	const taskId = validateToken(request.task_id, "task_id");
+	const nodeId = typeof request.node_id === "string" ? request.node_id.trim() : "";
+	if (!nodeId) throw new Error("recover_node_hold requires a non-empty node_id");
+	const verifyTarget = (expected?: { input_id: string; attempt_id: string; task_id: string; bound_version: string }, manifest?: { factory_managed?: FactoryManagedInfo; task_id: string; token: string }): StoredAttempt => {
+		request.assertAuthority?.();
+		const authority = requireAuthority(request.authority);
+		const db = openWritableWithCoord(path, coordPath);
+		try {
+			db.exec("BEGIN");
+			assertLaunchStorageSchema(db, "factory node hold recovery");
+			verifyCoordSchemaForRelease(db, coordPath);
+			const { manager } = requireVerifiedManager(db, factoryId, authority, {
+				assertAuthority: request.assertAuthority,
+				errorMessage: "Factory node hold recovery requires the current managing session authority",
+			});
+			const hold = selectFactoryHold(db, factoryId);
+			if (!hold || hold.state !== "released" || hold.attempt_id !== attemptId) {
+				throw new Error("Node hold recovery target no longer holds released capacity");
+			}
+			const raw = db.prepare("SELECT * FROM factory_attempts WHERE attempt_id = ?").get(attemptId) as StoredAttempt | undefined;
+			if (!raw) throw new Error("Node hold recovery target attempt is missing");
+			const attempt = validateAttemptRow(raw);
+			if (attempt.factory_id !== factoryId || attempt.input_id !== inputId || attempt.task_id !== taskId || attempt.state !== "released" || attempt.release_authorized !== 1) {
+				throw new Error("Node hold recovery target identity or release eligibility changed");
+			}
+			if (expected && (
+				attempt.input_id !== expected.input_id
+				|| attempt.attempt_id !== expected.attempt_id
+				|| attempt.task_id !== expected.task_id
+				|| attempt.bound_version !== expected.bound_version
+			)) {
+				throw new Error("Node hold recovery target changed before step execution");
+			}
+			assertOwnsBothHolds(db, factoryId, attempt, path, "Node hold recovery target", { strictReleased: true });
+			const checkoutIdentity = resolveCheckoutIdentity(attempt.canonical_checkout);
+			if (checkoutIdentity.checkout_key !== attempt.checkout_key) {
+				throw new Error("Node hold recovery target physical checkout identity changed");
+			}
+			if (manifest) {
+				const meta = manifest.factory_managed;
+				if (
+					!meta
+					|| meta.factory_id !== factoryId
+					|| meta.input_id !== attempt.input_id
+					|| meta.attempt_id !== attempt.attempt_id
+					|| meta.bound_version !== attempt.bound_version
+					|| manifest.task_id !== attempt.task_id
+					|| meta.request_id !== attempt.request_id
+					|| meta.state_db_path !== realpathSync(path)
+					|| meta.coord_db_path !== realpathSync(coordPath)
+					|| !attempt.release_token_digest
+					|| digest(manifest.token) !== attempt.release_token_digest
+					|| (meta.canonical_checkout !== undefined && meta.canonical_checkout !== attempt.canonical_checkout)
+					|| (meta.checkout_key !== undefined && meta.checkout_key !== attempt.checkout_key)
+				) {
+					throw new Error("Node hold recovery target run/session binding changed before step execution");
+				}
+			}
+			request.assertAuthority?.();
+			if (!authorityMatches(manager, requireAuthority(request.authority))) {
+				throw new Error("Factory node hold recovery authority changed before step execution");
+			}
+			db.exec("COMMIT");
+			return attempt;
+		} catch (error) {
+			try { db.exec("ROLLBACK"); } catch { /* already finished */ }
+			throw error;
+		} finally {
+			db.close();
+		}
+	};
+	const attempt = verifyTarget();
+	const expected = {
+		input_id: attempt.input_id,
+		attempt_id: attempt.attempt_id,
+		task_id: attempt.task_id,
+		bound_version: attempt.bound_version,
+	};
+	return bootstrap.recoverFactoryNodeHold(
+		attempt.task_id,
+		nodeId,
+		manifest => { verifyTarget(expected, manifest); },
+		attempt.canonical_checkout,
+		request.signal,
+	);
 }
 
 export async function cancelRun(ctx: SettlementContext, request: CancelRun): Promise<CancelRunResult> {
