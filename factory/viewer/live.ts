@@ -79,14 +79,33 @@ function projectGraph(
     const isCommand = node.kind === "command" || ("kind" in entry && entry.kind === "command");
     const isDelegate = node.kind === "delegate" || ("kind" in entry && entry.kind === "delegate");
     const agentEntry = (isCommand || isDelegate) ? undefined : (entry as Exclude<typeof entry, { kind: "command" | "delegate" }>);
-    const nodeModel = agentEntry && typeof agentEntry.model === "string" && agentEntry.model.trim()
-      ? sanitizeOperatorText(agentEntry.model.trim(), 256, blockedPaths)
-      : undefined;
+    const ladderInfo = obs.ladder ? {
+      model: sanitizeOperatorText(obs.ladder.model, 256, blockedPaths),
+      ...(obs.ladder.thinking ? { thinking: sanitizeOperatorText(obs.ladder.thinking, 64, blockedPaths) } : {}),
+      rung: obs.ladder.rung,
+      total_rungs: obs.ladder.total_rungs,
+      try_in_rung: obs.ladder.try_in_rung,
+      rung_tries: obs.ladder.rung_tries,
+      ...(obs.ladder.skipped_rungs?.length ? {
+        skipped_rungs: obs.ladder.skipped_rungs.map(s => ({
+          rung: s.rung,
+          model: sanitizeOperatorText(s.model, 256, blockedPaths),
+          ...(s.cause ? { cause: sanitizeOperatorText(s.cause, 128, blockedPaths) } : {}),
+        })),
+      } : {}),
+      ...(obs.ladder.fallback_persona ? { fallback_persona: sanitizeOperatorText(obs.ladder.fallback_persona, 128, blockedPaths) } : {}),
+    } : undefined;
+    const nodeModel = ladderInfo
+      ? ladderInfo.model
+      : agentEntry && typeof agentEntry.model === "string" && agentEntry.model.trim()
+        ? sanitizeOperatorText(agentEntry.model.trim(), 256, blockedPaths)
+        : undefined;
     const attemptIdForLive = obs.corrupt_or_unverified ? undefined : obs.attempt_id;
     return {
       id: node.node_id,
       kind: node.kind ?? "agent",
       ...(nodeModel ? { model: nodeModel } : {}),
+      ...(ladderInfo ? { ladder: ladderInfo } : {}),
       ...(attemptIdForLive !== undefined ? { attempt_id: attemptIdForLive } : {}),
       status: obs.status,
       status_text: obs.status_text,

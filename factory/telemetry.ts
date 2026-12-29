@@ -10,8 +10,13 @@
 import { join } from "node:path";
 import { deriveNodeAttemptCountsFromIndex, readValidatedUpstreamIndex, upstreamIndexPath, type NodeAttemptCount, type UpstreamIndex, type UpstreamIndexEntry, type VerificationSummary } from "../bootstrap/contracts.ts";
 import { INPUT_OUTCOME_KINDS, isInputFinal, isInputOutcomeEligible, type InputOutcomeKind, type StoredInputOutcome } from "../bootstrap/factory-records.ts";
-import { attemptNumber, reviewVerdict } from "../bootstrap/review-loop.ts";
-import { errorMessage, isLexicallyContainedPath, parseCompletion, parseManifest, pathEntryExists, readRegularJsonNoSymlink, type BootstrapManifest, type CompletionExpectation, type WorkerCompletion } from "../bootstrap/session-store.ts";
+import { readSafeLadderEvidence } from "../bootstrap/ladder-exhaustion.ts";
+import { resolveLadderAttemptRecord } from "../bootstrap/ladder-speaker.ts";
+import { skippedLadderRungs, type LadderAttemptRecord } from "../bootstrap/model-ladder.ts";
+import type { ResolvedModelRung } from "../bootstrap/model-utils.ts";
+import { attemptKey, attemptNumber, escalationPath, readEscalation, readFinalization, reviewLoopFor, reviewVerdict, type ReviewLoop } from "../bootstrap/review-loop.ts";
+import { dispositionPath, errorMessage, expectationFor, isLexicallyContainedPath, parseCompletion, parseManifest, pathEntryExists, readRegularJsonNoSymlink, readyPath, resultPath, type AgentLaunch, type BootstrapManifest, type CompletionExpectation, type WorkerCompletion } from "../bootstrap/session-store.ts";
+import { successionRecordPath } from "../bootstrap/succession-store.ts";
 import { readSteeringRecords, type SteeringProjection } from "../bootstrap/steering.ts";
 import { readCompletionUsage } from "../bootstrap/usage.ts";
 
@@ -199,6 +204,29 @@ export interface TokenLedgerSummary {
 	readonly models: readonly string[];
 }
 
+export interface ModelLadderModelStats {
+	readonly model: string;
+	readonly nodes_finished: number;
+	readonly nodes_passed_up: number;
+	readonly times_unavailable: number;
+	readonly persona_fallbacks: number;
+}
+
+export interface ModelLadderMetricsSummary {
+	readonly tier: "run_evidence";
+	readonly available: boolean;
+	readonly status: "available" | "evidence_unavailable" | "not_applicable";
+	readonly total_nodes_finished: number;
+	readonly total_nodes_passed_up: number;
+	readonly total_times_unavailable: number;
+	readonly total_persona_fallbacks: number;
+	readonly by_model: readonly ModelLadderModelStats[];
+	readonly unavailable_nodes_count: number;
+	readonly unavailable_nodes_by_reason: Partial<Record<MetricUnavailableReason, number>>;
+	readonly runs_without_evidence_count: number;
+	readonly runs_without_evidence_by_reason: Partial<Record<MetricUnavailableReason, number>>;
+}
+
 export interface RateMetric extends TelemetryMetric<number> {
 	readonly kind: "rate";
 	readonly numerator: number;
@@ -354,6 +382,7 @@ export interface FactoryMetricsProjection {
 	readonly deleted?: boolean;
 	readonly outcomes: OutcomeSummary;
 	readonly token_ledger: TokenLedgerSummary;
+	readonly model_ladder: ModelLadderMetricsSummary;
 	/** One point per input with a usable cycle time (the same samples as `metrics.cycle_time`), oldest settlement first. */
 	readonly cycle_time_series: readonly CycleTimePoint[];
 	readonly metrics: {
@@ -644,7 +673,9 @@ function readResultFileSafe(
 	return result;
 }
 
-function readAttemptRunIndexEvidence(attempt: FactoryMetricsAttemptSource): AttemptRunIndexEvidence {
+function readAttemptManifestEvidence(
+	attempt: FactoryMetricsAttemptSource,
+): { ok: true; sessionDir: string; manifest: BootstrapManifest } | { ok: false; reason: MetricUnavailableReason } {
 	if (attempt.state === "proven_not_released") {
 		return { ok: false, reason: "superseded" };
 	}
@@ -687,9 +718,16 @@ function readAttemptRunIndexEvidence(attempt: FactoryMetricsAttemptSource): Atte
 	if (manifest.version === 1) {
 		return { ok: false, reason: "evidence_unavailable" };
 	}
+	return { ok: true, sessionDir, manifest };
+}
+
+function readAttemptRunIndexEvidence(attempt: FactoryMetricsAttemptSource): AttemptRunIndexEvidence {
+	const manifestEv = readAttemptManifestEvidence(attempt);
+	if (!manifestEv.ok) return manifestEv;
+	const { sessionDir, manifest } = manifestEv;
 	let index: UpstreamIndex | undefined;
 	try {
-		index = readValidatedUpstreamIndex(sessionDir, attempt.task_id, manifest.pane_manifest);
+		index = readValidatedUpstreamIndex(sessionDir, attempt.task_id!, manifest.pane_manifest);
 	} catch {
 		return { ok: false, reason: "corrupt_upstream_index" };
 	}
@@ -700,6 +738,229 @@ function readAttemptRunIndexEvidence(attempt: FactoryMetricsAttemptSource): Atte
 		return { ok: false, reason: "corrupt_upstream_index" };
 	}
 	return { ok: true, sessionDir, manifest, index };
+}
+
+interface MutableModelLadderStats {
+	nodes_finished: number;
+	nodes_passed_up: number;
+	times_unavailable: number;
+	persona_fallbacks: number;
+}
+
+function getOrCreateModelLadderStats(
+	byModel: Map<string, MutableModelLadderStats>,
+	model: string,
+): MutableModelLadderStats {
+	let stats = byModel.get(model);
+	if (!stats) {
+		stats = { nodes_finished: 0, nodes_passed_up: 0, times_unavailable: 0, persona_fallbacks: 0 };
+		byModel.set(model, stats);
+	}
+	return stats;
+}
+
+function tallySingleLadderRun(
+	ladder: readonly ResolvedModelRung[],
+	attempts: readonly LadderAttemptRecord[],
+	finalOutcome: string,
+	lastModel: string,
+	byModel: Map<string, MutableModelLadderStats>,
+	countFinish: boolean,
+): void {
+	const skipped = new Set(skippedLadderRungs(attempts).map(item => item.rung - 1));
+	for (const s of skipped) {
+		const model = ladder[s]?.model;
+		if (model) getOrCreateModelLadderStats(byModel, model).times_unavailable += 1;
+	}
+	const highestRungRun = attempts.reduce((max, att) => Math.max(max, att.rung_index), -1);
+	for (let i = 0; i < ladder.length; i++) {
+		if (skipped.has(i)) continue;
+		const ranOnRung = attempts.some(att => att.rung_index === i);
+		if (ranOnRung && highestRungRun > i) {
+			getOrCreateModelLadderStats(byModel, ladder[i]!.model).nodes_passed_up += 1;
+		}
+	}
+	if (countFinish && finalOutcome === "success" && lastModel) {
+		getOrCreateModelLadderStats(byModel, lastModel).nodes_finished += 1;
+	}
+}
+
+function ladderNodeHasAnyArtifact(manifest: BootstrapManifest, entry: AgentLaunch): boolean {
+	if (entry.status !== "planned") return true;
+	const dir = manifest.session_dir;
+	const hasReviewPlan = Boolean(manifest.review_plan);
+	const key1 = hasReviewPlan ? `${entry.instance_id}.1` : entry.instance_id;
+	return pathEntryExists(join(dir, `${entry.instance_id}.ladder-final.json`))
+		|| pathEntryExists(successionRecordPath(dir, entry.instance_id, 1))
+		|| pathEntryExists(readyPath(dir, entry.instance_id))
+		|| pathEntryExists(join(dir, `${entry.instance_id}.progress.json`))
+		|| pathEntryExists(resultPath(dir, key1))
+		|| pathEntryExists(dispositionPath(dir, key1))
+		|| pathEntryExists(join(dir, `${key1}.error.json`));
+}
+
+function collectRunModelLadderStats(
+	manifest: BootstrapManifest,
+	byModel: Map<string, MutableModelLadderStats>,
+	unavailableNodesByReason: Partial<Record<MetricUnavailableReason, number>>,
+): { sawAnyLadderOrFallback: boolean } {
+	let sawAny = false;
+	const dir = manifest.session_dir;
+	const escalatedTargets = new Map<string, { loop: ReviewLoop; esc: NonNullable<ReturnType<typeof readEscalation>> }>();
+
+	if (manifest.review_plan) {
+		for (const loop of manifest.review_plan.loops) {
+			if (!loop.fallback?.instance_id) continue;
+			const escP = escalationPath(dir, loop.reviewer);
+			if (!pathEntryExists(escP)) continue;
+			sawAny = true;
+			try {
+				const esc = readEscalation(dir, manifest.task_id, loop);
+				if (esc) {
+					escalatedTargets.set(loop.target, { loop, esc });
+				} else {
+					addUnavailable(unavailableNodesByReason, "corrupt_result_file");
+				}
+			} catch {
+				addUnavailable(unavailableNodesByReason, "corrupt_result_file");
+			}
+		}
+	}
+
+	for (const entry of manifest.pane_manifest) {
+		if (!entry.model_ladder?.length) continue;
+		const loop = manifest.review_plan ? reviewLoopFor(manifest.review_plan, entry.instance_id) : undefined;
+		const escalated = escalatedTargets.get(entry.instance_id);
+		try {
+			const ev = readSafeLadderEvidence({ manifest, rootEntry: entry, ladder: entry.model_ladder, loop });
+			if (!ev) {
+				if (ladderNodeHasAnyArtifact(manifest, entry)) {
+					sawAny = true;
+					addUnavailable(unavailableNodesByReason, "missing_result_file");
+				}
+				continue;
+			}
+			sawAny = true;
+			tallySingleLadderRun(
+				entry.model_ladder,
+				ev.attempts,
+				ev.final.final_outcome,
+				ev.final.last_model,
+				byModel,
+				!escalated,
+			);
+			if (escalated) {
+				const fromModel = ev.final.last_model || entry.expected_model;
+				if (fromModel) {
+					getOrCreateModelLadderStats(byModel, fromModel).persona_fallbacks += 1;
+				}
+			}
+		} catch {
+			sawAny = true;
+			addUnavailable(unavailableNodesByReason, "corrupt_result_file");
+		}
+	}
+
+	// Handle escalated review loops: single-model builder fallback trigger + fallback's own run/ladder.
+	for (const [targetId, { loop, esc }] of escalatedTargets) {
+		const builderEntry = manifest.pane_manifest.find(item => item.instance_id === targetId);
+		if (!builderEntry?.model_ladder?.length) {
+			const triggerModel = builderEntry?.expected_model;
+			if (triggerModel) {
+				getOrCreateModelLadderStats(byModel, triggerModel).persona_fallbacks += 1;
+			}
+		}
+		if (loop.fallback?.model_ladder?.length && builderEntry) {
+			const fbEntry: AgentLaunch = {
+				...builderEntry,
+				instance_id: esc.fallback_instance_id,
+				persona_name: esc.fallback_persona,
+				attempt_id: `${esc.fallback_instance_id}.${esc.fallback_attempt}`,
+				model_ladder: loop.fallback.model_ladder,
+			};
+			try {
+				const fbEv = readSafeLadderEvidence({
+					manifest,
+					rootEntry: fbEntry,
+					ladder: loop.fallback.model_ladder,
+					loop,
+					startAttempt: esc.fallback_attempt,
+				});
+				if (!fbEv) {
+					if (esc.phase === "launching" || esc.phase === "admitted" || esc.phase === "completed" || esc.phase === "failed" || esc.phase === "uncertain") {
+						addUnavailable(unavailableNodesByReason, "missing_result_file");
+					}
+					continue;
+				}
+				tallySingleLadderRun(
+					loop.fallback.model_ladder,
+					fbEv.attempts,
+					fbEv.final.final_outcome,
+					fbEv.final.last_model,
+					byModel,
+					true,
+				);
+			} catch {
+				addUnavailable(unavailableNodesByReason, "corrupt_result_file");
+			}
+		} else if (loop.fallback?.instance_id && builderEntry) {
+			const fbKey = attemptKey(manifest.review_plan, esc.fallback_instance_id, esc.fallback_attempt);
+			const fbResP = resultPath(dir, fbKey);
+			const fbDispP = dispositionPath(dir, fbKey);
+			if (pathEntryExists(fbResP)) {
+				try {
+					const fbEntry: AgentLaunch = {
+						...builderEntry,
+						instance_id: esc.fallback_instance_id,
+						persona_name: esc.fallback_persona,
+						attempt_id: fbKey,
+					};
+					const fbComp = parseCompletion(
+						readRegularJsonNoSymlink<unknown>(fbResP, `fallback result (${fbKey})`),
+						{ ...expectationFor(manifest, fbEntry), attempt_id: fbKey },
+					);
+					if (fbComp.result.status === "success") {
+						const fin = readFinalization(dir, manifest.task_id, loop, loop.reviewer, manifest.topology, manifest.version);
+						let approved = false;
+						if (fin) {
+							const revEntry = manifest.pane_manifest.find(item => item.instance_id === loop.reviewer);
+							const revActor = resolveLadderAttemptRecord(dir, manifest.task_id, loop.reviewer, attemptNumber(fin.attempt_id), true);
+							const revResP = resultPath(dir, revActor.key);
+							const revDispP = dispositionPath(dir, revActor.key);
+							if (revEntry && pathEntryExists(revResP)) {
+								const revComp = parseCompletion(
+									readRegularJsonNoSymlink<unknown>(revResP, `fallback review result (${revActor.key})`),
+									{
+										...expectationFor(manifest, {
+											...revEntry,
+											instance_id: revActor.instance_id,
+											attempt_id: revActor.attempt_id,
+										}),
+										attempt_id: revActor.attempt_id,
+									},
+								);
+								approved = reviewVerdict(loop, revComp.result) === "approve";
+							} else if (!revEntry || !pathEntryExists(revDispP)) {
+								addUnavailable(unavailableNodesByReason, "missing_result_file");
+							}
+						}
+						if (approved) {
+							const fbModel = esc.fallback_model ?? fbComp.usage?.model;
+							if (fbModel) {
+								getOrCreateModelLadderStats(byModel, fbModel).nodes_finished += 1;
+							}
+						}
+					}
+				} catch {
+					addUnavailable(unavailableNodesByReason, "corrupt_result_file");
+				}
+			} else if (!pathEntryExists(fbDispP) && (esc.phase === "completed" || esc.phase === "admitted")) {
+				addUnavailable(unavailableNodesByReason, "missing_result_file");
+			}
+		}
+	}
+
+	return { sawAnyLadderOrFallback: sawAny };
 }
 
 function parseAttemptNumberSafe(attemptId: string): number | undefined {
@@ -1250,9 +1511,26 @@ export function projectFactoryMetrics(
 		tokenRunsWithoutEvidenceCount += 1;
 		tokenRunsWithoutEvidenceByReason[reason] = (tokenRunsWithoutEvidenceByReason[reason] ?? 0) + 1;
 	};
+	const ladderByModel = new Map<string, MutableModelLadderStats>();
+	const ladderUnavailableNodesByReason: Partial<Record<MetricUnavailableReason, number>> = {};
+	const ladderRunsWithoutEvidenceByReason: Partial<Record<MetricUnavailableReason, number>> = {};
+	let ladderSawAny = false;
+	let ladderReadableRunsChecked = 0;
+	const addLadderRunWithoutEvidence = (reason: MetricUnavailableReason) => {
+		if (reason === "not_released" || reason === "superseded") return;
+		ladderRunsWithoutEvidenceByReason[reason] = (ladderRunsWithoutEvidenceByReason[reason] ?? 0) + 1;
+	};
 
 	for (const attempt of source.attempts) {
 		const versionKey = attempt.bound_version;
+		const manifestEv = readAttemptManifestEvidence(attempt);
+		if (!manifestEv.ok) {
+			addLadderRunWithoutEvidence(manifestEv.reason);
+		} else {
+			ladderReadableRunsChecked += 1;
+			const res = collectRunModelLadderStats(manifestEv.manifest, ladderByModel, ladderUnavailableNodesByReason);
+			if (res.sawAnyLadderOrFallback) ladderSawAny = true;
+		}
 		const indexEv = readAttemptRunIndexEvidence(attempt);
 		const resultCache = new Map<string, ResultRead>();
 
@@ -1568,6 +1846,49 @@ export function projectFactoryMetrics(
 		models: [...tokenModels].sort(),
 	};
 
+	const modelLadderRows: ModelLadderModelStats[] = [...ladderByModel.entries()]
+		.sort(([a], [b]) => a.localeCompare(b))
+		.map(([model, stats]) => ({
+			model,
+			nodes_finished: stats.nodes_finished,
+			nodes_passed_up: stats.nodes_passed_up,
+			times_unavailable: stats.times_unavailable,
+			persona_fallbacks: stats.persona_fallbacks,
+		}));
+	const ladderTotalFinished = modelLadderRows.reduce((sum, r) => sum + r.nodes_finished, 0);
+	const ladderTotalPassedUp = modelLadderRows.reduce((sum, r) => sum + r.nodes_passed_up, 0);
+	const ladderTotalUnavailable = modelLadderRows.reduce((sum, r) => sum + r.times_unavailable, 0);
+	const ladderTotalFallbacks = modelLadderRows.reduce((sum, r) => sum + r.persona_fallbacks, 0);
+	const ladderUnavailableNodesCount = sumUnavailable(ladderUnavailableNodesByReason);
+	const ladderRunsWithoutEvidenceCount = sumUnavailable(ladderRunsWithoutEvidenceByReason);
+	const modelLadderAvailable = ladderSawAny && (
+		modelLadderRows.length > 0
+		|| ladderTotalFinished > 0
+		|| ladderTotalPassedUp > 0
+		|| ladderTotalUnavailable > 0
+		|| ladderTotalFallbacks > 0
+	);
+	const noLaddersUsed = !ladderSawAny && ladderUnavailableNodesCount === 0 && ladderReadableRunsChecked > 0;
+	const modelLadderStatus: ModelLadderMetricsSummary["status"] = modelLadderAvailable
+		? "available"
+		: noLaddersUsed
+			? "not_applicable"
+			: "evidence_unavailable";
+	const modelLadder: ModelLadderMetricsSummary = {
+		tier: "run_evidence",
+		available: modelLadderAvailable,
+		status: modelLadderStatus,
+		total_nodes_finished: ladderTotalFinished,
+		total_nodes_passed_up: ladderTotalPassedUp,
+		total_times_unavailable: ladderTotalUnavailable,
+		total_persona_fallbacks: ladderTotalFallbacks,
+		by_model: modelLadderRows,
+		unavailable_nodes_count: ladderUnavailableNodesCount,
+		unavailable_nodes_by_reason: ladderUnavailableNodesByReason,
+		runs_without_evidence_count: ladderRunsWithoutEvidenceCount,
+		runs_without_evidence_by_reason: ladderRunsWithoutEvidenceByReason,
+	};
+
 	return {
 		report_only: true,
 		schema_version: 1,
@@ -1577,6 +1898,7 @@ export function projectFactoryMetrics(
 		...(source.deleted ? { deleted: true } : {}),
 		outcomes: outcomesSummary,
 		token_ledger: tokenLedger,
+		model_ladder: modelLadder,
 		cycle_time_series: cycleTimeSeries,
 		metrics: {
 			queue_wait: queueWait,
@@ -1730,6 +2052,35 @@ function formatTokenLedgerLine(ledger: TokenLedgerSummary): string {
 	return `Token ledger: ${parts.join(", ")} (${meta.join(", ")})`;
 }
 
+function formatModelLadderSection(summary: ModelLadderMetricsSummary): string[] {
+	const nodesUnavail = formatTokenLedgerReasons("unavailable_nodes", summary.unavailable_nodes_count, summary.unavailable_nodes_by_reason);
+	const runsUnavail = formatTokenLedgerReasons("runs_without_evidence", summary.runs_without_evidence_count, summary.runs_without_evidence_by_reason);
+	if (!summary.available) {
+		if (summary.status === "not_applicable") {
+			return [runsUnavail
+				? `Model ladder metrics: no model ladders used in readable runs (${runsUnavail})`
+				: "Model ladder metrics: no model ladders used"];
+		}
+		const details = [nodesUnavail, runsUnavail].filter(Boolean);
+		return details.length > 0
+			? [`Model ladder metrics: evidence unavailable (${details.join(", ")})`]
+			: ["Model ladder metrics: evidence unavailable"];
+	}
+	const meta = [
+		`finished=${summary.total_nodes_finished}`,
+		`passed_up=${summary.total_nodes_passed_up}`,
+		`unavailable=${summary.total_times_unavailable}`,
+		`persona_fallbacks=${summary.total_persona_fallbacks}`,
+		...(nodesUnavail ? [nodesUnavail] : []),
+		...(runsUnavail ? [runsUnavail] : []),
+	];
+	const lines = [`Model ladder metrics: ${meta.join(", ")}`];
+	for (const row of summary.by_model) {
+		lines.push(`  ${row.model}: finished=${row.nodes_finished}, passed_up=${row.nodes_passed_up}, unavailable=${row.times_unavailable}, persona_fallbacks=${row.persona_fallbacks}`);
+	}
+	return lines;
+}
+
 function formatOutcomesSection(outcomes: OutcomeSummary): string[] {
 	if (!outcomes.available) {
 		return [`Outcome records: evidence unavailable${outcomes.error ? ` (${outcomes.error})` : ""}`];
@@ -1789,6 +2140,7 @@ export function formatFactoryMetricsJson(projection: FactoryMetricsProjection): 
 		generated_at: projection.generated_at,
 		...(projection.deleted ? { deleted: projection.deleted } : {}),
 		outcomes: projection.outcomes,
+		model_ladder: projection.model_ladder,
 		speed_and_cost_withheld: true,
 		speed_and_cost_withheld_reason: "No quality metric available alongside speed and cost",
 		metrics: qualityMetrics,
@@ -1835,6 +2187,7 @@ export function formatFactoryMetricsReport(projection: FactoryMetricsProjection)
 	}
 	lines.push(formatRateLine(metrics.check_and_command_failure_rate, showCoverageWhenEmpty));
 	lines.push(formatHumanInterventionLine(metrics.human_intervention_rate, showCoverageWhenEmpty));
+	lines.push(...formatModelLadderSection(projection.model_ladder));
 	lines.push(...formatOutcomesSection(projection.outcomes));
 	return lines.join("\n");
 }

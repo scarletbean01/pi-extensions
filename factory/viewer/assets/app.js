@@ -1362,11 +1362,49 @@ function upsertSubDisclosure(existingSub, subKey, focusKey, headingText, isOpen,
   return entry;
 }
 
+function formatLadderMeta(ladder, truncateModel = true, maxModelChars = 22) {
+  if (!ladder || typeof ladder !== "object" || typeof ladder.model !== "string" || !ladder.model) return "";
+  const modelText = truncateModel && ladder.model.length > maxModelChars ? `${ladder.model.slice(0, maxModelChars - 1)}…` : ladder.model;
+  return T.node_ladder_meta(modelText, ladder.try_in_rung ?? 1, ladder.rung_tries ?? 1, ladder.rung ?? 1, ladder.total_rungs ?? 1);
+}
+
+function formatSkippedRungsText(skipped) {
+  if (!Array.isArray(skipped) || skipped.length === 0) return "";
+  return skipped.map((s) => T.skipped_rung_item(s.rung, s.model, s.cause)).join(", ");
+}
+
+function buildAttemptLadderNode(lad, attStatus) {
+  if (!lad || typeof lad !== "object" || typeof lad.model !== "string") return null;
+  const sec = el("div", undefined, { class: "section" });
+  const isInFlight = attStatus === "pending" || attStatus === "waiting" || attStatus === "running";
+  const outcomeText = lad.outcome === "unreachable"
+    ? T.ladder_outcome_unreachable(lad.model_failure_cause)
+    : (lad.outcome || (isInFlight ? T.ladder_outcome_in_progress : T.ladder_outcome_none));
+  const headline = T.ladder_attempt_summary(
+    lad.model,
+    lad.thinking,
+    lad.rung ?? 1,
+    lad.total_rungs ?? 1,
+    lad.try_in_rung ?? 1,
+    lad.rung_tries ?? 1,
+    outcomeText,
+  );
+  const label = lad.fallback_persona ? `${headline} · ${T.node_ladder_fallback(lad.fallback_persona)}` : headline;
+  sec.append(el("h6", T.ladder_attempt_label), el("p", label, { class: "mono" }));
+  if (lad.next_reason) {
+    sec.append(el("p", T.ladder_next_reason(lad.next_reason), { class: "grey-text text-darken-3" }));
+  }
+  return sec;
+}
+
 function buildAttemptBodyNodes(att, attKey, ds, existingEntry, nextTrackedDisclosures, nextFocusTargets) {
   const nodes = [];
   const evidence = [];
   let outputsEntry = null;
   let artifactsEntry = null;
+
+  const ladderSec = buildAttemptLadderNode(att.ladder, att.status);
+  if (ladderSec) nodes.push(ladderSec);
 
   if (att.evidence === "available") {
     const facts = el("dl", undefined, { class: "row" });
@@ -1722,6 +1760,10 @@ function renderAttemptOutputSlot(slot, data, errorInfo, ds) {
   const nextFocusTargets = new Map();
   const nodes = [];
   if (data.steering) nodes.push(renderSteeringNotesSection(data.steering, data.node_id));
+  const skippedText = formatSkippedRungsText(data.skipped_rungs);
+  if (skippedText) {
+    nodes.push(el("p", `${T.skipped_rungs_unavailable}: ${skippedText}`, { class: "grey-text text-darken-3" }));
+  }
 
   attempts.forEach((att, idx) => {
     const attKey = getAttemptDisclosureKey(att, idx, seenKeys);
@@ -1854,6 +1896,13 @@ function buildDetailFactNodes(node, att) {
       items.push(factItem(T.review_loop, T.attempt(att.loop.attempt, att.loop.max_attempts, att.loop.finalized ? T.finalized : T.not_finalized, att.loop.last_verdict ? T.last_verdict(att.loop.last_verdict) : "")));
     }
   }
+  if (node.ladder && typeof node.ladder === "object") {
+    const lad = node.ladder;
+    const ladText = T.node_ladder_meta(lad.model, lad.try_in_rung ?? 1, lad.rung_tries ?? 1, lad.rung ?? 1, lad.total_rungs ?? 1);
+    items.push(factItem(T.ladder_attempt_label, lad.fallback_persona ? `${ladText} · ${T.node_ladder_fallback(lad.fallback_persona)}` : ladText));
+    const skippedText = formatSkippedRungsText(lad.skipped_rungs);
+    if (skippedText) items.push(factItem(T.skipped_rungs_unavailable, skippedText));
+  }
   if (node.join) {
     items.push(factItem(T.join_policy, `${node.join.policy} (${(node.join.sources || []).join(", ")})`));
   }
@@ -1879,6 +1928,9 @@ function leadItem(label) {
 /* Model or harness, preferring delegate evidence from Attempt output and falling back to the bound Pi agent model from /live; a command node runs no model. */
 function panelModelText(node, att, outAtt, ds) {
   if (node.kind === "command" || (att && att.command) || (outAtt && outAtt.command && !outAtt.delegate)) return T.node_model_not_applicable;
+  if (node.ladder && typeof node.ladder === "object" && typeof node.ladder.model === "string" && node.ladder.model.trim()) {
+    return formatLadderMeta(node.ladder, false);
+  }
   const nodeModel = typeof node.model === "string" && node.model.trim() ? node.model.trim() : "";
   if (!outAtt && !ds.outputHasRendered) return nodeModel || T.node_model_not_loaded;
   if (!outAtt && (ds.outputLastError || ds.outputEvidenceUnavailable)) return nodeModel || T.node_model_unreadable;
@@ -1972,6 +2024,7 @@ function patchLiveNodeDetail(detailEl, node, boundVersion, detailState, options)
         wo: att.waiting_on,
         loop: att.loop,
       } : null,
+      ladder: node.ladder || null,
       join: node.join || null,
     }),
     causes: att && Array.isArray(att.causes) && att.causes.length ? JSON.stringify(att.causes) : "",
@@ -2436,9 +2489,11 @@ function createGraphController(initialGraph, detailEl, initialBoundVersion, init
     const durationText = duration ? formatNodeDuration(duration.ms) : null;
     /* A running node's elapsed time changes every poll, so it is not part of the node's accessible name (a focused node would be re-read). */
     const nameDuration = duration && !duration.running ? durationText : null;
+    const ladderText = n.ladder ? formatLadderMeta(n.ladder, true, durationText ? 13 : 22) : "";
     const baseMeta = n.current_attempt?.loop
       ? T.attempt_4(n.kind || T.unknown_3, n.current_attempt.loop.attempt, n.current_attempt.loop.max_attempts)
       : `${n.kind || "unknown"}`;
+    const metaText = durationText ? T.node_meta_duration(baseMeta, durationText) : baseMeta;
     return {
       gClass: `graph-node status-${n.status || "unknown"}${isSelected ? " selected" : ""}`,
       ariaPressed: isSelected ? "true" : "false",
@@ -2457,8 +2512,22 @@ function createGraphController(initialGraph, detailEl, initialBoundVersion, init
       statusText: `${meta.symbol} ${statusLabel}`,
       metaX: pos.x + 12,
       metaY: pos.y + 61,
-      metaText: durationText ? T.node_meta_duration(baseMeta, durationText) : baseMeta,
+      ladderText,
+      durationText: durationText || "",
+      metaText,
+      metaSig: ladderText ? `L:${ladderText}\u0000${durationText || ""}` : `P:${metaText}`,
     };
+  }
+
+  function applyNodeMeta(metaEl, d) {
+    if (d.ladderText) {
+      const ladderPart = d.durationText ? `${d.ladderText} · ` : d.ladderText;
+      const children = [svgEl("tspan", { class: "node-ladder-line" }, ladderPart)];
+      if (d.durationText) children.push(svgEl("tspan", undefined, d.durationText));
+      metaEl.replaceChildren(...children);
+    } else {
+      setTextIfChanged(metaEl, d.metaText);
+    }
   }
 
   function createNodeEntry(n, pos) {
@@ -2481,10 +2550,11 @@ function createGraphController(initialGraph, detailEl, initialBoundVersion, init
     }
     const titleEl = svgEl("text", { class: "node-title", x: d.titleX, y: d.titleY }, d.titleText);
     const statusEl = svgEl("text", { class: "node-status-line", x: d.statusX, y: d.statusY }, d.statusText);
-    const metaEl = svgEl("text", { class: "node-meta-line", x: d.metaX, y: d.metaY }, d.metaText);
+    const metaEl = svgEl("text", { class: "node-meta-line", x: d.metaX, y: d.metaY });
+    applyNodeMeta(metaEl, d);
     g.append(titleEl, statusEl, metaEl);
 
-    const entry = { g, rect, joinPoly, titleEl, statusEl, metaEl, nodeData: n };
+    const entry = { g, rect, joinPoly, titleEl, statusEl, metaEl, metaSig: d.metaSig, nodeData: n };
     g.addEventListener("click", () => selectNodeById(entry.nodeData.id));
     g.addEventListener("keydown", (e) => {
       if (e.key === "Enter" || e.key === " ") {
@@ -2524,7 +2594,10 @@ function createGraphController(initialGraph, detailEl, initialBoundVersion, init
     setTextIfChanged(entry.statusEl, d.statusText);
     setAttrIfChanged(entry.metaEl, "x", d.metaX);
     setAttrIfChanged(entry.metaEl, "y", d.metaY);
-    setTextIfChanged(entry.metaEl, d.metaText);
+    if (entry.metaSig !== d.metaSig) {
+      applyNodeMeta(entry.metaEl, d);
+      entry.metaSig = d.metaSig;
+    }
   }
 
   function reconcileLayerOrder(layer, orderedElements) {
@@ -5047,6 +5120,48 @@ function renderMetricsView(container, data) {
     qualityRows,
   ));
 
+  // Model ladder metrics (per-model finished, passed up, unavailable, and separate persona fallbacks)
+  const ml = data.model_ladder || {};
+  const mlSection = el("div", undefined, { class: "metrics-model-ladder" });
+  mlSection.append(el("h5", T.model_ladder_metrics));
+  const mlNodesUnavail = formatTokenReasonsSummary(T.model_ladder_key_unavailable_nodes, ml.unavailable_nodes_count, ml.unavailable_nodes_by_reason);
+  const mlRunsUnavail = formatTokenReasonsSummary(T.model_ladder_key_runs_without_evidence, ml.runs_without_evidence_count, ml.runs_without_evidence_by_reason);
+  if (!ml.available) {
+    if (ml.status === "not_applicable") {
+      mlSection.append(el("p", mlRunsUnavail ? T.model_ladder_none_used_with_unavail(mlRunsUnavail) : T.model_ladder_none_used));
+    } else {
+      const meta = [mlNodesUnavail, mlRunsUnavail].filter(Boolean).join(", ");
+      mlSection.append(el("p", T.evidence_unavailable(meta)));
+    }
+  } else {
+    const summaryParts = [
+      T.model_ladder_summary_line(
+        ml.total_nodes_finished ?? 0,
+        ml.total_nodes_passed_up ?? 0,
+        ml.total_times_unavailable ?? 0,
+        ml.total_persona_fallbacks ?? 0,
+      ),
+      mlNodesUnavail,
+      mlRunsUnavail,
+    ].filter(Boolean);
+    mlSection.append(el("p", summaryParts.join(", ")));
+    const rows = Array.isArray(ml.by_model) ? ml.by_model : [];
+    if (rows.length > 0) {
+      mlSection.append(buildTable(
+        T.model_ladder_metrics,
+        [T.model_ladder_col_model, T.model_ladder_col_finished, T.model_ladder_col_passed_up, T.model_ladder_col_unavailable, T.model_ladder_col_fallbacks],
+        rows.map((r) => [
+          { asRowHeader: true, content: el("code", r?.model || "—") },
+          String(r?.nodes_finished ?? 0),
+          String(r?.nodes_passed_up ?? 0),
+          String(r?.times_unavailable ?? 0),
+          String(r?.persona_fallbacks ?? 0),
+        ]),
+      ));
+    }
+  }
+  storeContent.append(mlSection);
+
   // Outcome coverage & records (separate from settlement)
   const outcomes = data.outcomes || {};
   const outcomeSection = el("div", undefined, { class: "metrics-outcomes" });
@@ -5087,6 +5202,8 @@ function renderMetricsView(container, data) {
   const metricList = Object.values(m).filter((metric) => metric && typeof metric === "object");
   const metricsNeedOpen = data.outcomes?.available === false
     || (!withheld && statsLedgerUnconfirmed(data.token_ledger))
+    || (ml.unavailable_nodes_count ?? 0) > 0
+    || (ml.status === "evidence_unavailable" && (ml.runs_without_evidence_count ?? 0) > 0)
     || metricList.some((metric) => metric.available === false && (metric.unavailable_count ?? 0) > 0);
   container.append(detailsDisclosure(T.metrics_evidence, [metricsNote, storeCard, ...statsChartDataTables(data, withheld)], metricsNeedOpen, undefined, "h3", T.metrics_evidence));
 }

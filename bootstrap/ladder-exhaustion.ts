@@ -17,6 +17,7 @@ import {
 } from "./model-ladder.ts";
 import type { ResolvedModelRung } from "./model-utils.ts";
 import {
+	attemptKey,
 	attemptNumber,
 	readEscalation,
 	readFinalization,
@@ -132,12 +133,13 @@ export function readSafeLadderAttempts(params: {
 	manifest: BootstrapManifest;
 	rootEntry: AgentLaunch;
 	ladder: readonly ResolvedModelRung[];
-	final: LadderFinalRecord;
+	final?: LadderFinalRecord;
 	chain: readonly SuccessionRecord[];
 	loop?: ReviewLoop;
 	startAttempt?: number;
+	activeAttemptNum?: number;
 }): LadderAttemptRecord[] {
-	const { manifest, rootEntry, ladder, final, chain, loop, startAttempt = 1 } = params;
+	const { manifest, rootEntry, ladder, final, chain, loop, startAttempt = 1, activeAttemptNum } = params;
 	const dir = manifest.session_dir;
 	const runId = manifest.task_id;
 	const hasReviewPlan = Boolean(manifest.review_plan);
@@ -166,7 +168,7 @@ export function readSafeLadderAttempts(params: {
 		// because non-builder replacements (reviewers, middle nodes) retry the same iteration number.
 		const rootEnd = chain.length > 0 ? attemptNumber(chain[0]!.predecessor_attempt_id) : undefined;
 		const lastSegmentStart = chain.length > 0 ? attemptNumber(chain[chain.length - 1]!.successor_attempt_id) : startAttempt;
-		const upper = Math.max(final.last_attempt, lastSegmentStart);
+		const upper = Math.max(final?.last_attempt ?? activeAttemptNum ?? startAttempt, lastSegmentStart);
 		segments.push({
 			instance_id: rootEntry.instance_id,
 			persona_name: rootEntry.persona_name,
@@ -190,7 +192,7 @@ export function readSafeLadderAttempts(params: {
 	const maxReviewScan = loop
 		? Math.max(
 			(loop.max_revisions ?? 0) + 1 + (loop.fallback?.model_ladder?.length ? loop.fallback.model_ladder.reduce((s, r) => s + r.tries, 0) : loop.fallback ? 1 : 0),
-			final.last_attempt,
+			final?.last_attempt ?? activeAttemptNum ?? 1,
 			1,
 		)
 		: 0;
@@ -217,7 +219,7 @@ export function readSafeLadderAttempts(params: {
 				// A succession record proves the predecessor attempt was used (e.g. crashed or closed without leaving a record).
 				// Likewise, a finalized attempt at `final.last_attempt_id` counts even if it exited without writing a record.
 				const provenUsed = (!isLastSeg && att === seg.end_attempt)
-					|| (isLastSeg && seg.instance_id === final.last_instance_id && att === final.last_attempt && final.final_outcome !== "cancelled");
+					|| Boolean(final && isLastSeg && seg.instance_id === final.last_instance_id && att === final.last_attempt && final.final_outcome !== "cancelled");
 				if (!provenUsed) continue;
 				attempts.push({
 					attempt: att,
@@ -329,7 +331,7 @@ export function readSafeLadderAttempts(params: {
 		}
 	}
 	// Guard against rung-slot drift between reconstructed attempts and the durable final record.
-	if (final.final_outcome !== "cancelled" && attempts.length > 0) {
+	if (final && final.final_outcome !== "cancelled" && attempts.length > 0) {
 		const matchedFinal = attempts.find(att => att.attempt_id === final.last_attempt_id);
 		if (matchedFinal && matchedFinal.rung_index !== final.last_rung_index) {
 			throw new Error(`Ladder attempt history for ${rootEntry.instance_id} disagrees with final record (computed rung ${matchedFinal.rung_index + 1}, recorded rung ${final.last_rung_index + 1})`);
@@ -473,6 +475,7 @@ export function buildLadderExhaustionView(params: {
 	createdAt?: string;
 	verdict?: DirectionRequestView["verdict"];
 	riskLane?: DirectionRequestView["risk_lane"];
+	fallbackNote?: string;
 }): DirectionRequestView {
 	const {
 		ids,
@@ -488,6 +491,7 @@ export function buildLadderExhaustionView(params: {
 		createdAt,
 		verdict,
 		riskLane,
+		fallbackNote,
 	} = params;
 	const { final, attempts } = evidence;
 	const copy = buildLadderExhaustionCopy({
@@ -499,6 +503,7 @@ export function buildLadderExhaustionView(params: {
 		final,
 		reviewKey,
 		onExhausted,
+		...(fallbackNote ? { fallbackNote } : {}),
 	});
 	const keyForId = requestKey ?? final.root_instance_id;
 	return {
@@ -595,4 +600,65 @@ export function readLoopBuilderLadderEvidence(params: {
 		evidence: ev,
 		isFallback: false,
 	};
+}
+
+/**
+ * Describe why a single-model persona fallback failed to start or reported failure after a ladder builder.
+ * Strictly read-only (no symlinks). Returns `undefined` when no fallback failure note applies.
+ */
+export function readFallbackFailureNote(params: {
+	manifest: BootstrapManifest;
+	loop: ReviewLoop;
+	fallbackStartupFailed?: boolean;
+	finalizationExhaustedReason?: string;
+}): string | undefined {
+	const { manifest, loop, fallbackStartupFailed, finalizationExhaustedReason } = params;
+	if (!loop.fallback?.instance_id || loop.fallback.model_ladder?.length) return undefined;
+	const dir = manifest.session_dir;
+	const esc = readEscalation(dir, manifest.task_id, loop);
+	if (!esc) return undefined;
+	if (fallbackStartupFailed) {
+		return `fallback ${esc.fallback_persona} failed to start (${finalizationExhaustedReason ?? esc.error ?? "startup failed"})`;
+	}
+	if (esc.phase === "failed") {
+		return `fallback ${esc.fallback_persona} failed (${esc.error ?? finalizationExhaustedReason ?? "failed"})`;
+	}
+	if (esc.phase === "completed" || esc.phase === "admitted" || esc.phase === "uncertain") {
+		const fbKey = attemptKey(manifest.review_plan, esc.fallback_instance_id, esc.fallback_attempt);
+		const builderEntry = manifest.pane_manifest.find(item => item.instance_id === loop.target);
+		const fbEntry: AgentLaunch | undefined = builderEntry
+			? {
+				...builderEntry,
+				instance_id: esc.fallback_instance_id,
+				persona_name: esc.fallback_persona,
+				attempt_id: fbKey,
+			}
+			: undefined;
+		const resFile = resultPath(dir, fbKey);
+		const dispFile = dispositionPath(dir, fbKey);
+		if (fbEntry && pathEntryExists(resFile)) {
+			try {
+				const expected = { ...expectationFor(manifest, fbEntry), attempt_id: fbKey };
+				const comp = parseCompletion(readRegularJsonNoSymlink(resFile, `fallback result (${fbKey})`), expected);
+				if (comp.result.status === "failure") {
+					return `fallback ${esc.fallback_persona} reported failure (${comp.result.summary})`;
+				}
+			} catch {
+				return `fallback ${esc.fallback_persona} result unreadable`;
+			}
+		} else if (fbEntry && pathEntryExists(dispFile)) {
+			try {
+				const expected = { ...expectationFor(manifest, fbEntry), attempt_id: fbKey };
+				const disp = parseDisposition(readRegularJsonNoSymlink(dispFile, `fallback disposition (${fbKey})`), expected);
+				if (disp.state !== "cancelled") {
+					return `fallback ${esc.fallback_persona} ended ${disp.state}${disp.reason ? ` (${disp.reason})` : ""}`;
+				}
+			} catch {
+				return `fallback ${esc.fallback_persona} disposition unreadable`;
+			}
+		} else if (esc.phase === "uncertain") {
+			return `fallback ${esc.fallback_persona} ended uncertain${esc.error ? ` (${esc.error})` : ""}`;
+		}
+	}
+	return undefined;
 }

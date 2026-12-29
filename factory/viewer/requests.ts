@@ -16,7 +16,7 @@ import {
 import { describeHandoff, handoffClaimPath, handoffId, handoffOfferPath, handoffRecoveryPath, handoffRejectionsPath, inputDigest } from "../../bootstrap/handoff.ts";
 import {
 	buildLadderExhaustionView, definitionHasAnyLadder,
-	hasLadderCandidateInDir, readLoopBuilderLadderEvidence, readSafeLadderEvidence,
+	hasLadderCandidateInDir, readFallbackFailureNote, readLoopBuilderLadderEvidence, readSafeLadderEvidence,
 } from "../../bootstrap/ladder-exhaustion.ts";
 import { resolveLadderAttemptRecord } from "../../bootstrap/ladder-speaker.ts";
 import { isLadderExhaustionReason } from "../../bootstrap/model-ladder.ts";
@@ -561,9 +561,13 @@ export function createViewerDirectionReader(indexRoot: string) {
 			const finalization = readFinalization(dir, manifest.task_id, loop, loop.reviewer, manifest.topology, manifest.version);
 			if (!finalization) {
 				if (builderLadder?.evidence.exhausted) {
+					const fallbackNote = !builderLadder.isFallback
+						? readFallbackFailureNote({ manifest, loop })
+						: undefined;
 					const view = buildLadderExhaustionView({
 						ids, manifest, nodeId: builderLadder.nodeId, rootInstanceId: builderLadder.rootInstanceId,
 						ladder: builderLadder.ladder, evidence: builderLadder.evidence, onExhausted: loop.on_exhausted,
+						...(fallbackNote ? { fallbackNote } : {}),
 					});
 					if (!emittedRequestIds.has(view.request_id)) {
 						emittedRequestIds.add(view.request_id);
@@ -746,6 +750,14 @@ export function createViewerDirectionReader(indexRoot: string) {
 				: undefined;
 			const createdAt = outcome.claim?.claimed_at ?? disposition!.recorded_at;
 			if (builderLadder?.evidence.exhausted) {
+				const fallbackNote = !builderLadder.isFallback
+					? readFallbackFailureNote({
+						manifest,
+						loop,
+						fallbackStartupFailed,
+						finalizationExhaustedReason: finalization.exhausted?.reason,
+					})
+					: undefined;
 				const view = buildLadderExhaustionView({
 					ids, manifest,
 					nodeId: builderLadder.nodeId,
@@ -759,6 +771,7 @@ export function createViewerDirectionReader(indexRoot: string) {
 					createdAt,
 					verdict: route ? { state: "recorded", value: loop[route] } : { state: "not_applicable" },
 					riskLane: risk_lane,
+					...(fallbackNote ? { fallbackNote } : {}),
 				});
 				if (!emittedRequestIds.has(view.request_id)) {
 					emittedRequestIds.add(view.request_id);

@@ -486,6 +486,11 @@ function dropOverflowFieldsFromAttempt(
 	};
 	dropField(att, "outputs_text");
 	if (measureBody() <= maxBytes) return;
+	const ladderObj = att.ladder as Record<string, unknown> | undefined;
+	if (ladderObj && typeof ladderObj === "object") {
+		dropField(ladderObj, "next_reason");
+		if (measureBody() <= maxBytes) return;
+	}
 	const cmd = att.command as Record<string, unknown> | undefined;
 	if (cmd && typeof cmd === "object") {
 		for (const cmdKey of ["stderr_excerpt", "stdout_excerpt", "termination_error", "spawn_error"] as const) {
@@ -516,6 +521,12 @@ function trimAttemptOptionalSections(
 			trimBoundedListForBudget(list, targetBytes, measure);
 			if (measure() <= targetBytes) return;
 		}
+	}
+
+	const ladderObj = att.ladder as Record<string, unknown> | undefined;
+	if (ladderObj && typeof ladderObj === "object") {
+		trimStringFieldForBudget(ladderObj, "next_reason", targetBytes, measure);
+		if (measure() <= targetBytes) return;
 	}
 
 	const cmd = att.command as Record<string, unknown> | undefined;
@@ -798,6 +809,26 @@ function projectAttemptFromObservation(
 	upstreamArtifactMatcher?: ArtifactRedactionMatcher,
 ) {
 	const causeArtifactMatcher = mergeArtifactMatchers(sharedArtifactMatcher, upstreamArtifactMatcher);
+	const ladderInfo = obs.ladder_attempt
+		? {
+			model: sanitizeOutputText(obs.ladder_attempt.model, 256, blockedPaths, causeArtifactMatcher),
+			...(obs.ladder_attempt.thinking ? { thinking: sanitizeOutputText(obs.ladder_attempt.thinking, 64, blockedPaths, causeArtifactMatcher) } : {}),
+			rung: obs.ladder_attempt.rung,
+			total_rungs: obs.ladder_attempt.total_rungs,
+			try_in_rung: obs.ladder_attempt.try_in_rung,
+			rung_tries: obs.ladder_attempt.rung_tries,
+			...(obs.ladder_attempt.outcome !== undefined ? { outcome: obs.ladder_attempt.outcome } : {}),
+			...(obs.ladder_attempt.model_failure_cause
+				? { model_failure_cause: sanitizeOutputText(obs.ladder_attempt.model_failure_cause, 128, blockedPaths, causeArtifactMatcher) }
+				: {}),
+			...(obs.ladder_attempt.next_reason
+				? { next_reason: sanitizeOutputText(obs.ladder_attempt.next_reason, 512, blockedPaths, causeArtifactMatcher) }
+				: {}),
+			...(obs.ladder_attempt.fallback_persona
+				? { fallback_persona: sanitizeOutputText(obs.ladder_attempt.fallback_persona, 128, blockedPaths, causeArtifactMatcher) }
+				: {}),
+		}
+		: undefined;
 	const attemptIdVal = obs.corrupt_or_unverified || !obs.attempt_id
 		? {
 			absence: "evidence unavailable" as TypedAbsence,
@@ -825,6 +856,7 @@ function projectAttemptFromObservation(
 		evidence: "unavailable" as const,
 		absence: "evidence unavailable" as TypedAbsence,
 		explanation,
+		...(ladderInfo ? { ladder: ladderInfo } : {}),
 		...extras,
 	});
 
@@ -842,6 +874,7 @@ function projectAttemptFromObservation(
 		evidence: "not applicable" as const,
 		absence: "not applicable" as TypedAbsence,
 		explanation,
+		...(ladderInfo ? { ladder: ladderInfo } : {}),
 		...extras,
 	});
 
@@ -950,6 +983,7 @@ function projectAttemptFromObservation(
 			...(outputsText !== undefined ? { outputs_text: outputsText } : {}),
 			...(artifacts ? { artifacts } : {}),
 			...(completedAt ? { completed_at: completedAt } : {}),
+			...(ladderInfo ? { ladder: ladderInfo } : {}),
 		};
 	}
 
@@ -1268,6 +1302,13 @@ export function nodeOutputSnapshot(
 			absence: "evidence unavailable" as TypedAbsence,
 			explanation: "Total attempt count could not be verified because node-level context failed.",
 		};
+	const skippedRungs = obs.ladder_skipped_rungs?.length
+		? obs.ladder_skipped_rungs.map(s => ({
+			rung: s.rung,
+			model: sanitizeOutputText(s.model, 256, resolved.runBlockedPaths, upstreamArtifactMatcher),
+			...(s.cause ? { cause: sanitizeOutputText(s.cause, 128, resolved.runBlockedPaths, upstreamArtifactMatcher) } : {}),
+		}))
+		: undefined;
 	const body: Record<string, unknown> = {
 		factory_id: factoryId,
 		node_id: nodeId,
@@ -1281,6 +1322,7 @@ export function nodeOutputSnapshot(
 		...(resolvedAttempts.omittedAttempts > 0
 			? { omitted_marker: attemptsOmittedMarker(resolvedAttempts.omittedAttempts) }
 			: {}),
+		...(skippedRungs ? { skipped_rungs: skippedRungs } : {}),
 	};
 	return {
 		kind: "ok",

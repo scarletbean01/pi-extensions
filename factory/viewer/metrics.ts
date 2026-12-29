@@ -8,10 +8,11 @@
  * only, never modifying or re-deriving any metric number.
  */
 import type { Inspection } from "../operations.ts";
-import { formatFactoryMetricsJson, projectFactoryMetrics, type FactoryMetricsOutcomeEntry, type OutcomeSummary } from "../telemetry.ts";
+import { formatFactoryMetricsJson, projectFactoryMetrics, type FactoryMetricsOutcomeEntry, type ModelLadderMetricsSummary, type OutcomeSummary } from "../telemetry.ts";
 import { sanitizeOperatorText } from "./sanitize.ts";
 
 const MAX_FACTORY_NAME_CHARS = 128;
+const MAX_MODEL_NAME_CHARS = 256;
 const MAX_OUTCOME_ERROR_CHARS = 256;
 const MAX_OUTCOME_NOTE_CHARS = 512;
 
@@ -52,6 +53,16 @@ function projectViewerOutcomes(outcomes: OutcomeSummary, blockedPaths: readonly 
 	};
 }
 
+function projectViewerModelLadder(summary: ModelLadderMetricsSummary, blockedPaths: readonly string[]): ModelLadderMetricsSummary {
+	return {
+		...summary,
+		by_model: summary.by_model.map(row => ({
+			...row,
+			model: sanitizeOperatorText(row.model, MAX_MODEL_NAME_CHARS, blockedPaths),
+		})),
+	};
+}
+
 export function metricsSnapshot(
 	inspection: Inspection,
 	blockedPaths: readonly string[] = [],
@@ -63,9 +74,13 @@ export function metricsSnapshot(
 	const outcomes = rendered.outcomes && typeof rendered.outcomes === "object"
 		? projectViewerOutcomes(rendered.outcomes as OutcomeSummary, blockedPaths)
 		: rendered.outcomes;
+	const modelLadder = rendered.model_ladder && typeof rendered.model_ladder === "object"
+		? projectViewerModelLadder(rendered.model_ladder as ModelLadderMetricsSummary, blockedPaths)
+		: rendered.model_ladder;
 	return {
 		...rendered,
 		factory_name: factoryName,
 		outcomes,
+		...(modelLadder !== undefined ? { model_ladder: modelLadder } : {}),
 	};
 }

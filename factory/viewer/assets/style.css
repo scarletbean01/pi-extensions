@@ -122,6 +122,12 @@ svg.graph-svg {
   fill: #424242;
 }
 
+@media (max-width: 600px) {
+  .node-ladder-line {
+    display: none;
+  }
+}
+
 /* 2. Focus outlines */
 a:focus-visible,
 button:focus-visible,

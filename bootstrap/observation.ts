@@ -61,7 +61,7 @@ import {
 } from "./review-loop.ts";
 import {
 	buildLadderExhaustionView, definitionHasAnyLadder, hasBoundModelLadder,
-	hasLadderCandidateInDir, readLoopBuilderLadderEvidence, readSafeLadderEvidence,
+	hasLadderCandidateInDir, readFallbackFailureNote, readLoopBuilderLadderEvidence, readSafeLadderEvidence,
 } from "./ladder-exhaustion.ts";
 import { isLadderExhaustionReason } from "./model-ladder.ts";
 import { requireReviewedBuilderAttempt, reviewedBuilderAttempt, reviewAttemptForBuilder, reviewMemberAttempt, reviewMemberInputAttempt } from "./review-pairing.ts";
@@ -4000,9 +4000,13 @@ export function directionExhaustions(
 		const finalization = readFinalization(dir, manifest.task_id, loop, loop.reviewer, manifest.topology, manifest.version);
 		if (!finalization) {
 			if (builderLadder?.evidence.exhausted) {
+				const fallbackNote = !builderLadder.isFallback
+					? readFallbackFailureNote({ manifest, loop })
+					: undefined;
 				const view = buildLadderExhaustionView({
 					ids, manifest, nodeId: builderLadder.nodeId, rootInstanceId: builderLadder.rootInstanceId,
 					ladder: builderLadder.ladder, evidence: builderLadder.evidence, onExhausted: loop.on_exhausted,
+					...(fallbackNote ? { fallbackNote } : {}),
 				});
 				if (!emittedRequestIds.has(view.request_id)) {
 					emittedRequestIds.add(view.request_id);
@@ -4157,6 +4161,14 @@ export function directionExhaustions(
 		const risk_lane = decisionAttemptRiskLane(manifest, entry, attempt, !pathEntryExists(resultFile));
 		const createdAt = outcome.claim?.claimed_at ?? disposition!.recorded_at;
 		if (builderLadder?.evidence.exhausted) {
+			const fallbackNote = !builderLadder.isFallback
+				? readFallbackFailureNote({
+					manifest,
+					loop,
+					fallbackStartupFailed,
+					finalizationExhaustedReason: finalization.exhausted?.reason,
+				})
+				: undefined;
 			const view = buildLadderExhaustionView({
 				ids, manifest,
 				nodeId: builderLadder.nodeId,
@@ -4170,6 +4182,7 @@ export function directionExhaustions(
 				createdAt,
 				verdict: route ? { state: "recorded", value: loop[route] } : { state: "not_applicable" },
 				riskLane: risk_lane,
+				...(fallbackNote ? { fallbackNote } : {}),
 			});
 			if (!emittedRequestIds.has(view.request_id)) {
 				emittedRequestIds.add(view.request_id);

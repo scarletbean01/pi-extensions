@@ -768,13 +768,14 @@ export function buildLadderExhaustionCopy(params: {
 	};
 	reviewKey?: string;
 	onExhausted: "needs_attention" | "failed";
+	fallbackNote?: string;
 }): {
 	question: string;
 	reason: string;
 	evidence: string[];
 	exhaustion: { blocked_by: "loop_limit" | "run_budget"; on_exhausted: "needs_attention" | "failed" };
 } {
-	const { runId, nodeId, rootInstanceId, ladder, attempts, final, reviewKey, onExhausted } = params;
+	const { runId, nodeId, rootInstanceId, ladder, attempts, final, reviewKey, onExhausted, fallbackNote } = params;
 	const rungSummary = formatLadderRungSummary(ladder, attempts);
 	const question = truncateText(
 		`Node ${nodeId} used up its model ladder. What should happen next?`,
@@ -784,6 +785,7 @@ export function buildLadderExhaustionCopy(params: {
 		rungSummary ? `Node ${nodeId}: ${rungSummary}` : `Node ${nodeId} used up its model ladder`,
 		final.capped_by ? `cut short by ${final.capped_by}` : undefined,
 		final.reason ? truncateText(final.reason, 400) : undefined,
+		fallbackNote ? truncateText(fallbackNote, 400) : undefined,
 		`plan on_exhausted: ${onExhausted}.`,
 	].filter((p): p is string => Boolean(p));
 	const reason = truncateText(reasonParts.join("; "), 1900);
@@ -798,6 +800,7 @@ export function buildLadderExhaustionCopy(params: {
 	if (final.unreachable_models?.length) {
 		evidence.push(truncateText(`Skipped unreachable model(s): ${final.unreachable_models.join(", ")}`, 490));
 	}
+	if (fallbackNote) evidence.push(truncateText(fallbackNote, 490));
 	return {
 		question,
 		reason,

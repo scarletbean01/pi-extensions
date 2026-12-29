@@ -226,6 +226,7 @@ const PERMANENT_CLASS_ALLOWLIST = new Set([
 	"node-title",
 	"node-status-line",
 	"node-meta-line",
+	"node-ladder-line",
 	"selected",
 	"status-pending",
 	"status-waiting",
@@ -256,6 +257,7 @@ const PERMANENT_CLASS_ALLOWLIST = new Set([
 	"steering-note-text",
 	"metrics-summary-card",
 	"metrics-token-ledger",
+	"metrics-model-ladder",
 	"metrics-outcomes",
 ]);
 
@@ -287,6 +289,7 @@ const PERMANENT_STYLE_SELECTORS_BY_CATEGORY = {
 		".node-title",
 		".node-status-line",
 		".node-meta-line",
+		".node-ladder-line",
 	],
 	// 2. Focus outlines
 	category2FocusOutlines: [
@@ -365,6 +368,7 @@ const TEMPORARY_LEGACY_STYLE_SELECTORS = new Set<string>();
 // Classes toggled dynamically at runtime that must remain allowed in style.css selectors.
 const EXPLICIT_RUNTIME_CSS_CLASSES = new Set<string>([
 	"open",
+	"node-ladder-line",
 ]);
 
 function validateClassesAgainstAllowlist(usedClasses: Iterable<string>, materializeClasses: Set<string>): void {
