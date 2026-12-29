@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { realpathSync, readdirSync } from "node:fs";
+import { existsSync, realpathSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { cancelPath, runCancelPath } from "../bootstrap/cancellation.ts";
@@ -1083,6 +1083,18 @@ export function insertPendingNonReleaseRestart(
 	);
 }
 
+import { readNodeSuccessions } from "../bootstrap/succession-store.ts";
+
+function attemptHasUncertainSuccession(attempt: StoredAttempt): boolean {
+	try {
+		const sessionDir = join(attempt.canonical_checkout, ".pi", "agent-sessions", attempt.task_id);
+		if (!existsSync(sessionDir)) return false;
+		return readNodeSuccessions(sessionDir, attempt.task_id).some(rec => rec.phase === "uncertain");
+	} catch {
+		return true;
+	}
+}
+
 export async function settleRun(ctx: SettlementContext, request: SettleRun): Promise<SettleRunResult> {
 	const { path, coordPath, bootstrap, atLaunchCommit, inspectFactory } = ctx;
 	if (!bootstrap.settlementObservations) throw new Error("Factory settlement runtime is unavailable");
@@ -1124,10 +1136,23 @@ export async function settleRun(ctx: SettlementContext, request: SettleRun): Pro
 					throw error;
 				} finally { db.close(); }
 			}
+			// Repeatable retry of checkout-hold retirement for already cleared/settled attempts (e.g. after a transient close failure).
+			if (bootstrap.releaseFactoryCheckoutHolds) {
+				const lastReleased = [...view.attempts].reverse().find(item => item.release_authorized && (item.state === "cleared" || item.state === "settled"));
+				if (lastReleased) {
+					try {
+						const retired = await bootstrap.releaseFactoryCheckoutHolds(lastReleased.task_id, lastReleased.canonical_checkout);
+						for (const err of retired.errors) keptDiagnostics.push({ attempt_id: lastReleased.attempt_id, task_id: lastReleased.task_id, reason: `checkout hold retirement failed: ${err}` });
+						for (const hold of retired.kept) keptDiagnostics.push({ attempt_id: lastReleased.attempt_id, task_id: lastReleased.task_id, reason: `checkout hold kept for ${hold.node_id} (${hold.instance_id}): ${hold.reason}` });
+					} catch (error) {
+						keptDiagnostics.push({ attempt_id: lastReleased.attempt_id, task_id: lastReleased.task_id, reason: `checkout hold retirement failed: ${errorMessage(error)}` });
+					}
+				}
+			}
 			return {
 				settled: false,
 				reason: keptDiagnostics.length > 0
-					? `No released attempt holds capacity (leftover managed_runs kept: ${keptDiagnostics.map(k => `${k.task_id}: ${k.reason}`).join("; ")})`
+					? `No released attempt holds capacity (${keptDiagnostics.map(k => `${k.task_id}: ${k.reason}`).join("; ")})`
 					: "No released attempt holds capacity",
 				...(keptDiagnostics.length > 0 ? { retirement_diagnostics: keptDiagnostics } : {}),
 			};
@@ -1298,6 +1323,8 @@ export async function settleRun(ctx: SettlementContext, request: SettleRun): Pro
 						512,
 						blockedPaths,
 					);
+				} else if (attemptHasUncertainSuccession(attempt)) {
+					restartUnavailableReason = "node hold recovery involved unknown effects; automatic restart is suppressed";
 				} else {
 					const exhaustionCheck = attemptHasExhaustionRequest(db, path, bootstrap, attempt, boundDefinition);
 					if (exhaustionCheck.status === "unreadable") {

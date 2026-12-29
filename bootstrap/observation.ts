@@ -2625,8 +2625,13 @@ export function observeRunStatus(
 			const succDispFile = dispositionPath(manifest.session_dir, succKey);
 			const succErrFile = join(manifest.session_dir, `${succKey}.error.json`);
 			const succExited = successorExitedWithoutOutcome(manifest.session_dir, latest.successor_instance_id, succKey);
+			let recoveredFinal: ReturnType<typeof readLadderFinal>;
+			try { recoveredFinal = readLadderFinal(manifest.session_dir, manifest.task_id, rootId); } catch { /* fall through */ }
 			let uncertainReason: string | undefined;
 			for (const rec of chain) {
+				if (rec.phase === "uncertain" && rec.checkout_hold_settled === true && recoveredFinal?.final_outcome === "failure") {
+					continue;
+				}
 				const r = rec.phase === "uncertain"
 					? (rec.error ?? `Succession ${rec.successor_instance_id} is uncertain`)
 					: uncertainNodeSuccessionReason(manifest.session_dir, hasReviewPlan, rec, runLockIsHeld);
@@ -2645,6 +2650,11 @@ export function observeRunStatus(
 				if (!workerErrors.some(err => err.includes(uncertainReason!))) {
 					workerErrors.push(`${nodeLabel(rootEntry)}: ${uncertainReason}`);
 				}
+			} else if (latest.phase === "uncertain" && latest.checkout_hold_settled === true && recoveredFinal?.final_outcome === "failure") {
+				rootState.execution = "failed";
+				rootState.execution_reason = recoveredFinal.reason;
+				rootState.error = recoveredFinal.reason;
+				settledPending.add(rootState.node_id);
 			} else if (existsSync(succResFile) && (latest.phase === "completed" || latest.phase === "failed" || latest.phase === "admitted")) {
 				try {
 					const succComp = parseCompletion(readJson<unknown>(succResFile), {
@@ -4598,7 +4608,9 @@ function observeLadderSettlementAgents(
 		for (const { succ, succId, succProc, succWorking, succDetached, succHasOutcome } of succStates) {
 			const succLabel = `${labelPrefix} (${succId})`;
 			if (succ.phase === "uncertain") {
-				if (succProc === "alive") {
+				if (succ.checkout_hold_settled === true && hasFinal && succProc !== "alive" && !succDetached) {
+					extras.push({ node_id: succLabel, resource: "closed", execution: "failed", state: "done", process_state: "exited" });
+				} else if (succProc === "alive") {
 					extras.push({ node_id: succLabel, resource: "planned", execution: "needs_attention", state: "error", process_state: "alive" });
 				} else if (succProc !== "exited" && succWorking) {
 					extras.push({ node_id: succLabel, resource: "planned", execution: "needs_attention", state: "error", process_state: "unknown", recent_working_heartbeat: true });

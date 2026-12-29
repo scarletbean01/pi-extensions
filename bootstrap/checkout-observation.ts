@@ -155,8 +155,46 @@ function noProcessIdHoldSettled(record: CheckoutLeaseRecord, sessionDir: string,
 	return false;
 }
 
+export const FACTORY_TERMINALS_CLOSED_FILE = "factory-terminals-closed.json";
+
+interface FactoryTerminalsClosedRecord {
+	version: 1;
+	run_id: string;
+	token: string;
+	verified_at: string;
+	instance_ids: string[];
+}
+
+export function recordFactoryTerminalsClosed(params: {
+	sessionDir: string;
+	runId: string;
+	token: string;
+	instanceIds: ReadonlyArray<string>;
+	verifiedAt?: string;
+}): void {
+	const record: FactoryTerminalsClosedRecord = {
+		version: 1,
+		run_id: params.runId,
+		token: params.token,
+		verified_at: params.verifiedAt ?? new Date().toISOString(),
+		instance_ids: [...new Set(params.instanceIds)],
+	};
+	atomicJson(join(params.sessionDir, FACTORY_TERMINALS_CLOSED_FILE), record, true);
+}
+
 function factoryAllTerminalsVerifiedClosed(record: CheckoutLeaseRecord, cfg: WorkerConfig): boolean {
 	try {
+		const markerPath = join(cfg.session_dir, FACTORY_TERMINALS_CLOSED_FILE);
+		if (!pathEntryExists(markerPath)) return false;
+		const marker = readRegularJsonNoSymlink<unknown>(markerPath, "factory terminals closed marker");
+		if (!marker || typeof marker !== "object" || Array.isArray(marker)) return false;
+		const m = marker as Record<string, unknown>;
+		if (m.version !== 1 || m.run_id !== cfg.task_id || m.token !== cfg.token ||
+			typeof m.verified_at !== "string" || !Array.isArray(m.instance_ids) ||
+			!m.instance_ids.every(id => typeof id === "string")) {
+			return false;
+		}
+		const closedSet = new Set(m.instance_ids as string[]);
 		const manifestPath = join(cfg.session_dir, "manifest.json");
 		if (!pathEntryExists(manifestPath)) return false;
 		const manifest = readRegularJsonNoSymlink<{
@@ -164,6 +202,7 @@ function factoryAllTerminalsVerifiedClosed(record: CheckoutLeaseRecord, cfg: Wor
 			token?: unknown;
 			session_dir_removed?: unknown;
 			pane_manifest?: Array<{ instance_id?: unknown; status?: unknown }>;
+			review_plan?: { loops?: Array<{ fallback?: { instance_id?: unknown } }> };
 		}>(manifestPath, "checkout observation run manifest");
 		if (manifest.task_id !== cfg.task_id || manifest.token !== cfg.token || manifest.session_dir_removed === true) return false;
 		if (!Array.isArray(manifest.pane_manifest) || manifest.pane_manifest.length === 0) return false;
@@ -172,11 +211,15 @@ function factoryAllTerminalsVerifiedClosed(record: CheckoutLeaseRecord, cfg: Wor
 		for (const entry of manifest.pane_manifest) {
 			if (typeof entry.instance_id === "string") instanceIds.add(entry.instance_id);
 		}
+		for (const loop of manifest.review_plan?.loops ?? []) {
+			if (typeof loop.fallback?.instance_id === "string") instanceIds.add(loop.fallback.instance_id);
+		}
 		for (const succ of readNodeSuccessions(cfg.session_dir, cfg.task_id)) {
 			instanceIds.add(succ.predecessor_instance_id);
 			instanceIds.add(succ.successor_instance_id);
 		}
 		for (const instanceId of instanceIds) {
+			if (!closedSet.has(instanceId)) return false;
 			const rdyFile = join(cfg.session_dir, `${instanceId}.ready.json`);
 			if (!pathEntryExists(rdyFile)) continue;
 			const ready = readRegularJsonNoSymlink<{ pid?: unknown; start_time?: unknown }>(rdyFile, "checkout observation worker ready");

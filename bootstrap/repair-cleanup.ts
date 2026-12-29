@@ -56,13 +56,13 @@ import {
 import { advanceAllSuccessions, needsAnySuccessionAdvance } from "./succession.ts";
 import { clearLaunchOwner, isLaunchOwnerAlive, readNodeSuccessions, successionOutcomeKey, updateNodeSuccession } from "./succession-store.ts";
 import { advanceModelLadders, finalizeCancelledLadderEntry } from "./ladder-runner.ts";
-import { activeClaimedRevisionAttempt, collectLadderAttempts, needsAnyLadderAdvance, readLadderFinal, readNodeCancelCause, resolveLadderNodeSpeaker } from "./ladder-state.ts";
+import { activeClaimedRevisionAttempt, collectLadderAttempts, needsAnyLadderAdvance, readLadderFinal, readNodeCancelCause, resolveLadderNodeSpeaker, writeLadderFinal } from "./ladder-state.ts";
 import { resolveLadderAttemptRecord, resolveLadderRootInstance } from "./ladder-speaker.ts";
 import { contradictoryAdmissionReason, currentAttempt, handoffClaimPath, handoffOfferPath, markHandoffQueued, parseHandoffOffer, sendViaUnixComs } from "./handoff.ts";
 import { inspectFactoryReleaseState } from "./factory-evidence.ts";
 import { verifyManagedBoundReviewPlan } from "./factory-requests.ts";
 import { effectiveDependencyPolicy, decideAdmission, executionFromResult } from "./outcomes.ts";
-import { hasNoProcessIdUncertainHold, releaseCheckoutObservationRun, type KeptCheckoutHold } from "./checkout-observation.ts";
+import { hasNoProcessIdUncertainHold, recordFactoryTerminalsClosed, releaseCheckoutObservationRun, type KeptCheckoutHold } from "./checkout-observation.ts";
 import { resolveRunnerCapabilities } from "./node-runner-capabilities.ts";
 
 import { executionState, stopExecution } from "./node-runner-scope.ts";
@@ -2523,6 +2523,12 @@ export async function releaseFactoryCheckoutHolds(
 		}
 		if (errors.length > 0) return { kept: [], errors };
 		if (manifestChanged) deps.store.save(manifest);
+		recordFactoryTerminalsClosed({
+			sessionDir: manifest.session_dir,
+			runId: manifest.task_id,
+			token: manifest.token,
+			instanceIds: [...instanceIds],
+		});
 		const kept = releaseCheckoutObservationRun({
 			projectCwd: manifest.project_cwd,
 			runId: manifest.task_id,
@@ -2534,9 +2540,44 @@ export async function releaseFactoryCheckoutHolds(
 	});
 }
 
+function releaseRecoveredOwnership(
+	sessionDir: string,
+	runId: string,
+	nodeId: string,
+	personaName: string,
+	instanceId: string,
+	attemptId: string | undefined,
+	nowIso: string,
+): void {
+	const ownFile = ownershipPath(sessionDir, instanceId);
+	if (!existsSync(ownFile)) return;
+	try {
+		const existing = parseOwnershipRecord(readJson<unknown>(ownFile), {
+			run_id: runId,
+			instance_id: instanceId,
+			node_id: nodeId,
+			persona_name: personaName,
+			...(attemptId !== undefined ? { attempt_id: attemptId } : {}),
+		});
+		if (existing.state === "released") return;
+		atomicJson(ownFile, ownershipRecord({
+			identity: existing.identity,
+			state: "released",
+			write_paths: existing.write_paths,
+			read_paths: existing.read_paths,
+			waiting_for: existing.waiting_for,
+			startup_seen: false,
+			admitted_at: existing.admitted_at,
+			released_at: nowIso,
+		}));
+	} catch { /* leave unreadable ownership untouched so settlement fails closed */ }
+}
+
 /**
  * Factory operation boundary only: verify and settle one stopped Node's uncertain checkout hold
- * without touching siblings, so an independent branch can finish without cancelling the Run.
+ * (including any review-loop fallback Persona and its successions) without touching siblings,
+ * recording a terminal non-success outcome so the independent sibling finishes and the Run settles
+ * as failed/blocked without triggering automatic Restart.
  */
 export async function recoverFactoryNodeHold(
 	deps: RepairCleanupDeps,
@@ -2569,20 +2610,43 @@ export async function recoverFactoryNodeHold(
 			throw new Error(`Expected exactly one node matching "${nodeId}", found ${matches.length}`);
 		}
 		const entry = matches[0]!;
-		const succRecords = readNodeSuccessions(manifest.session_dir, manifest.task_id, entry.instance_id);
+		const loop = manifest.review_plan ? reviewLoopFor(manifest.review_plan, entry.instance_id) : undefined;
+		const fallbackLoop = loop?.target === entry.instance_id && loop.fallback?.instance_id ? loop : undefined;
+		let esc: EscalationRecord | undefined;
+		if (fallbackLoop) {
+			try {
+				esc = readEscalation(manifest.session_dir, manifest.task_id, fallbackLoop);
+			} catch (error) {
+				return {
+					recovered: false,
+					node_id: entry.node_id,
+					instance_id: entry.instance_id,
+					settled_successions: 0,
+					kept_holds: [{ node_id: entry.node_id, instance_id: fallbackLoop.fallback!.instance_id!, reason: "unverified_writer" }],
+					reason: `Cannot read fallback escalation for ${entry.node_id}: ${errorMessage(error)}`,
+				};
+			}
+		}
+		const succRecords = [
+			...readNodeSuccessions(manifest.session_dir, manifest.task_id, entry.instance_id),
+			...(esc ? readNodeSuccessions(manifest.session_dir, manifest.task_id, esc.fallback_instance_id) : []),
+		];
+		const launchOwnerIds = [entry.instance_id, ...(esc ? [esc.fallback_instance_id] : [])];
 		const subsetInstanceIds = [...new Set([
-			entry.instance_id,
+			...launchOwnerIds,
 			...succRecords.flatMap(succ => [succ.predecessor_instance_id, succ.successor_instance_id]),
 		])];
-		if (isLaunchOwnerAlive(manifest.session_dir, entry.instance_id)) {
-			return {
-				recovered: false,
-				node_id: entry.node_id,
-				instance_id: entry.instance_id,
-				settled_successions: 0,
-				kept_holds: [{ node_id: entry.node_id, instance_id: entry.instance_id, reason: "writer_alive" }],
-				reason: `${entry.node_id} has an active launch owner`,
-			};
+		for (const ownerId of launchOwnerIds) {
+			if (isLaunchOwnerAlive(manifest.session_dir, ownerId)) {
+				return {
+					recovered: false,
+					node_id: entry.node_id,
+					instance_id: entry.instance_id,
+					settled_successions: 0,
+					kept_holds: [{ node_id: entry.node_id, instance_id: ownerId, reason: "writer_alive" }],
+					reason: `${entry.node_id} (${ownerId}) has an active launch owner`,
+				};
+			}
 		}
 		for (const instanceId of subsetInstanceIds) {
 			if (!readyStoppedIn(manifest.session_dir, instanceId)) {
@@ -2628,6 +2692,24 @@ export async function recoverFactoryNodeHold(
 				}, signal, discoveryContext);
 			} catch (error) {
 				closeErrors.push(`${nodeLabel(entry)}: ${errorMessage(error)}`);
+			}
+		}
+		if (esc && (esc.host_ref || esc.tab_id || esc.pane_id || esc.terminal_id)) {
+			try {
+				await host.closeNode({
+					run_id: manifest.task_id,
+					node_id: entry.node_id,
+					persona_name: esc.fallback_persona,
+					kind: "agent",
+					instance_id: esc.fallback_instance_id,
+					label: `${manifest.task_id}:${esc.fallback_instance_id}`,
+					tab_id: esc.tab_id,
+					pane_id: esc.pane_id,
+					terminal_id: esc.terminal_id,
+					host_ref: esc.host_ref,
+				}, signal, discoveryContext);
+			} catch (error) {
+				closeErrors.push(`${entry.node_id} (${esc.fallback_persona}): ${errorMessage(error)}`);
 			}
 		}
 		for (const succ of succRecords) {
@@ -2688,6 +2770,98 @@ export async function recoverFactoryNodeHold(
 				checkout_hold_settled: true,
 			}));
 			settledSuccessions++;
+		}
+		const nowIso = new Date(deps.now()).toISOString();
+		const recoveryReason = `Uncertain hold recovered for stopped node ${entry.node_id} (unknown effects)`;
+		const rootSuccs = succRecords.filter(s => s.root_instance_id === entry.instance_id);
+		const latestRootSucc = rootSuccs.at(-1);
+		if (entry.model_ladder?.length && !readLadderFinal(manifest.session_dir, manifest.task_id, entry.instance_id)) {
+			const lastAttempt = latestRootSucc ? attemptNumber(latestRootSucc.successor_attempt_id) : 1;
+			const lastInstanceId = latestRootSucc?.successor_instance_id ?? entry.instance_id;
+			const lastAttemptId = latestRootSucc?.successor_attempt_id ?? (manifest.review_plan ? `${entry.instance_id}.1` : (entry.attempt_id ?? `${entry.instance_id}.1`));
+			const lastKey = manifest.review_plan ? lastAttemptId : lastInstanceId;
+			writeLadderFinal(manifest.session_dir, {
+				version: 1,
+				run_id: manifest.task_id,
+				node_id: entry.node_id,
+				root_instance_id: entry.instance_id,
+				final_outcome: "failure",
+				last_attempt: lastAttempt,
+				last_instance_id: lastInstanceId,
+				last_attempt_id: lastAttemptId,
+				last_key: lastKey,
+				last_model: latestRootSucc?.successor_model ?? entry.expected_model ?? entry.persona_name,
+				last_rung_index: 0,
+				last_try_in_rung: 1,
+				reason: recoveryReason,
+				finalized_at: nowIso,
+			}, true);
+		}
+		if (esc && fallbackLoop?.fallback?.model_ladder?.length && !readLadderFinal(manifest.session_dir, manifest.task_id, esc.fallback_instance_id)) {
+			const fbSuccs = succRecords.filter(s => s.root_instance_id === esc.fallback_instance_id);
+			const latestFbSucc = fbSuccs.at(-1);
+			const fbAtt = latestFbSucc ? attemptNumber(latestFbSucc.successor_attempt_id) : esc.fallback_attempt;
+			const fbInst = latestFbSucc?.successor_instance_id ?? esc.fallback_instance_id;
+			const fbAttId = latestFbSucc?.successor_attempt_id ?? `${esc.fallback_instance_id}.${fbAtt}`;
+			writeLadderFinal(manifest.session_dir, {
+				version: 1,
+				run_id: manifest.task_id,
+				node_id: entry.node_id,
+				root_instance_id: esc.fallback_instance_id,
+				final_outcome: "failure",
+				last_attempt: fbAtt,
+				last_instance_id: fbInst,
+				last_attempt_id: fbAttId,
+				last_key: manifest.review_plan ? fbAttId : fbInst,
+				last_model: latestFbSucc?.successor_model ?? esc.fallback_model ?? esc.fallback_persona,
+				last_rung_index: 0,
+				last_try_in_rung: 1,
+				reason: recoveryReason,
+				finalized_at: nowIso,
+			}, true);
+		}
+		// Release ownership for the recovered node, all its successions, and any fallback instance.
+		releaseRecoveredOwnership(
+			manifest.session_dir,
+			manifest.task_id,
+			entry.node_id,
+			entry.persona_name,
+			entry.instance_id,
+			manifest.review_plan ? `${entry.instance_id}.1` : undefined,
+			nowIso,
+		);
+		for (const succ of succRecords) {
+			const isFb = esc && succ.root_instance_id === esc.fallback_instance_id;
+			releaseRecoveredOwnership(
+				manifest.session_dir,
+				manifest.task_id,
+				entry.node_id,
+				succ.successor_persona,
+				succ.successor_instance_id,
+				manifest.review_plan ? attemptKey(manifest.review_plan, succ.successor_instance_id, isFb ? esc!.fallback_attempt : 1) : succ.successor_attempt_id,
+				nowIso,
+			);
+		}
+		if (esc) {
+			releaseRecoveredOwnership(
+				manifest.session_dir,
+				manifest.task_id,
+				entry.node_id,
+				esc.fallback_persona,
+				esc.fallback_instance_id,
+				manifest.review_plan ? attemptKey(manifest.review_plan, esc.fallback_instance_id, esc.fallback_attempt) : undefined,
+				nowIso,
+			);
+		}
+		// Settle the review loop as a builder failure so reviewers/middle nodes block and the loop finalizes (no parked state left).
+		if (loop && !readFinalization(manifest.session_dir, manifest.task_id, loop, loop.reviewer, manifest.topology, manifest.version)) {
+			const rootCfgPath = join(manifest.session_dir, `${entry.instance_id}.config.json`);
+			if (pathEntryExists(rootCfgPath)) {
+				const rootCfg = parseWorkerConfig(readRegularJsonNoSymlink<unknown>(rootCfgPath, "recovered node worker config"));
+				const failureExec = { state: "failed" as const, reason: recoveryReason, causes: [{ node_id: entry.node_id, state: "failed" as const, reason: recoveryReason }] };
+				const settleCfg = esc ? { ...rootCfg, instance_id: esc.fallback_instance_id, attempt_id: `${esc.fallback_instance_id}.${esc.fallback_attempt}` } : rootCfg;
+				settleReviewFailure(settleCfg, failureExec, undefined, { suppressCapacityEscalation: true });
+			}
 		}
 		return {
 			recovered: true,

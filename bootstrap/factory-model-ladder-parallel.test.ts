@@ -13,6 +13,7 @@ import { listTemplates, materializeTemplate } from "../factory/templates.ts";
 import {
 	acquireCheckoutObservation,
 	checkoutObservationModeFor,
+	FACTORY_TERMINALS_CLOSED_FILE,
 	holdCheckoutObservationForSuccession,
 	holdCheckoutObservationForUnusableProcessGroup,
 	nodeCooperationGroupForRoot,
@@ -31,7 +32,7 @@ import {
 	readyPath,
 	type WorkerConfig,
 } from "./session-store.ts";
-import { readNodeSuccessions } from "./succession-store.ts";
+import { readNodeSuccessions, updateNodeSuccession } from "./succession-store.ts";
 import { serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
 
 const SESSION_MODEL = { provider: "test-provider", id: "strong-model", thinkingLevel: "high" as const };
@@ -875,13 +876,13 @@ test("clear_hold retires never_ready and unusable_pgid holds only with verified 
 	}
 });
 
-test("manager-authorised recover_node_hold settles one stopped node's uncertain hold so an independent real reviewer worker finishes", async t => {
+test("manager-authorised recover_node_hold settles one stopped node's uncertain hold so an independent real reviewer worker finishes and the run settles normally without restart", async t => {
 	const f = makeFactoryParallelFixture(t);
 	const pub = f.factory({
 		action: "publish",
 		name: "recover-node-parallel",
 		sessionModel: SESSION_MODEL,
-		draft: parallelLoopDraft(f.cwd, f.coms, "warning_only"),
+		draft: { ...parallelLoopDraft(f.cwd, f.coms, "warning_only"), restart: true },
 	});
 	const auth = createManagerAuthority();
 	f.factory({ action: "resume", factory_id: pub.factory_id, authority: auth });
@@ -975,17 +976,87 @@ test("manager-authorised recover_node_hold settles one stopped node's uncertain 
 	await f.factory({ action: "advance_run", factory_id: pub.factory_id, authority: auth });
 	assert.equal(registryLeases(f.cwd).some(l => l.instance_id === by.get("build_a")!.instance_id && l.writer_may_survive === true), false);
 
-	// build_a remains truthfully uncertain/needs_attention so settle_run does not silently auto-settle it.
-	const afterAdvance = await f.factory({ action: "settle_run", factory_id: pub.factory_id, authority: auth });
-	assert.equal(afterAdvance.settled, false);
+	// Real joiner observes review_a blocked / loop A finalized and settles as blocked without starting.
+	const joiner = workerFromConfig(t, join(launch.manifest.session_dir, `${by.get("join")!.instance_id}.config.json`), makeModelOverrides("test-provider/helper"));
+	await joiner.start();
+	assert.equal(await joiner.beforeStart(wakeFrom(rb, by.get("join")!.instance_id)), undefined, "join must not run when loop A failed/blocked");
 
-	// After the remaining run processes stop, clear_hold releases capacity cleanly with no stuck checkout lease.
+	// Remaining run processes exit; settle_run now settles normally as failed/blocked WITHOUT triggering automatic Restart!
 	for (const nodeId of ["build_b", "review_a", "review_b", "join"] as const) {
 		const entry = by.get(nodeId)!;
 		markExitedReady(parseWorkerConfig(readJson(join(launch.manifest.session_dir, `${entry.instance_id}.config.json`))));
 		rmSync(join(launch.manifest.session_dir, `${entry.instance_id}.progress.json`), { force: true });
 	}
 	rmSync(join(launch.manifest.session_dir, `${by.get("build_a")!.instance_id}.progress.json`), { force: true });
+
+	const settled = await f.factory({ action: "settle_run", factory_id: pub.factory_id, authority: auth });
+	assert.equal(settled.settled, true, settled.reason);
+	assert.ok(settled.settlement?.outcome === "failed" || settled.settlement?.outcome === "blocked", `expected failed/blocked outcome, got ${settled.settlement?.outcome}`);
+	assert.equal(settled.restart_pending, undefined, "recovered unknown-effects run must never queue an automatic Restart");
+	assert.match(settled.restart_unavailable_reason ?? "", /unknown effects/i);
+	const inspected = f.factory({ action: "inspect", factory_id: pub.factory_id });
+	assert.equal(inspected.capacity.factory_slot, "free");
+	assert.equal(inspected.queue.find(i => i.input_id === inp.input_id)?.pending_restart, undefined);
+	assert.equal(registryLeases(f.cwd).some(l => l.run_id === launch.task_id), false);
+});
+
+test("clear_hold keeps never_ready hold when replacement terminal close fails, and repeatable settle_run retries retirement after host recovers", async t => {
+	const f = makeFactoryParallelFixture(t);
+	const pub = f.factory({
+		action: "publish",
+		name: "never-ready-replacement-retry",
+		sessionModel: SESSION_MODEL,
+		draft: {
+			topology: "chain",
+			task: "Replacement close failure retry",
+			project_cwd: f.cwd,
+			coms_extension: f.coms,
+			write_scope_mode: "warning_only",
+			agents: [{ node_id: "build", persona: "builder", write_paths: ["src/a/**"], sub_task: "Build" }],
+		},
+	});
+	const auth = createManagerAuthority();
+	f.factory({ action: "resume", factory_id: pub.factory_id, authority: auth });
+	const inp = f.factory({ action: "submit", factory_id: pub.factory_id, authority: auth, reference: "nr-rep-1", brief: "Replacement close retry" });
+	const launch = await f.factory({ action: "launch", factory_id: pub.factory_id, input_id: inp.input_id, authority: auth });
+	const root = launch.manifest.pane_manifest[0]!;
+	const rootCfg = parseWorkerConfig(readJson(join(launch.manifest.session_dir, `${root.instance_id}.config.json`)));
+
+	const w1 = workerFromConfig(t, join(launch.manifest.session_dir, `${root.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+	await w1.start();
+	await w1.beforeStart();
+	await w1.complete({ status: "failure", summary: "attempt 1 failed" });
+	markExitedReady(rootCfg);
+
+	// Advance launches rung 2 replacement (which receives a tab_id from fake Host).
+	await f.factory({ action: "advance_run", factory_id: pub.factory_id, authority: auth });
+	const succ = readNodeSuccessions(launch.manifest.session_dir, launch.task_id, root.instance_id)[0]!;
+	assert.ok(succ.tab_id, "expected replacement succession to record tab_id");
+
+	// Simulate rung 2 never acknowledging readiness while root is already marked closed, and Host refusing to close rung 2.
+	rmSync(readyPath(launch.manifest.session_dir, succ.successor_instance_id), { force: true });
+	const liveManifest = f.service.store.load(launch.task_id, f.cwd);
+	liveManifest.pane_manifest[0]!.status = "closed";
+	f.service.store.save(liveManifest);
+	updateNodeSuccession(launch.manifest.session_dir, launch.task_id, root.instance_id, succ.sequence, () => ({ phase: "uncertain", error: "never became ready" }));
+	holdCheckoutObservationForSuccession({
+		projectCwd: f.cwd,
+		sessionDir: launch.manifest.session_dir,
+		runId: launch.task_id,
+		nodeId: root.node_id,
+		instanceId: succ.successor_instance_id,
+		attemptId: succ.successor_attempt_id,
+		cooperationGroup: nodeCooperationGroupForRoot(launch.task_id, root.instance_id, launch.manifest),
+		writerMaySurvive: true,
+		neverReady: true,
+	});
+	rmSync(join(launch.manifest.session_dir, `${root.instance_id}.progress.json`), { force: true });
+
+	let failReplacementClose = true;
+	f.onTabClose.set(succ.tab_id!, async () => {
+		if (failReplacementClose) throw new Error("replacement terminal busy");
+	});
+
 	const cleared = await f.factory({
 		action: "clear_hold",
 		factory_id: pub.factory_id,
@@ -994,12 +1065,161 @@ test("manager-authorised recover_node_hold settles one stopped node's uncertain 
 		task_id: launch.task_id,
 		authority: auth,
 		confirm: async () => ({
-			reason: "Loop B completed; build_a stopped and recovered",
-			evidence: "Verified all run processes exited",
+			reason: "Cleared after host outage",
+			evidence: "Operator will retry terminal close",
 			acknowledged_unknown_effects: true,
 		}),
 	});
 	assert.equal(cleared.cleared, true);
-	assert.equal(f.factory({ action: "inspect", factory_id: pub.factory_id }).capacity.factory_slot, "free");
+	assert.ok(cleared.retirement_diagnostics?.some(d => /replacement terminal busy/i.test(d.reason)), "clear_hold must report replacement close failure");
+	assert.equal(existsSync(join(launch.manifest.session_dir, FACTORY_TERMINALS_CLOSED_FILE)), false, "closure marker must not be written on failed close");
+
+	// Even though root is marked closed in pane_manifest, the replacement's failed close MUST keep the checkout blocked.
+	await assert.rejects(
+		() => acquireCheckoutObservation({ projectCwd: f.cwd, runId: "probe-rep", nodeId: "probe", instanceId: "probe", attemptId: "probe.1", mode: "shared", waitMs: 120 }),
+		new RegExp(`holder:.*run_id=${launch.task_id}`),
+	);
+
+	// Restore Host and retry retirement via repeatable settle_run!
+	failReplacementClose = false;
+	const retried = await f.factory({ action: "settle_run", factory_id: pub.factory_id, authority: auth });
+	assert.equal(retried.settled, false);
+	assert.equal(retried.retirement_diagnostics, undefined, `unexpected diagnostics after retry: ${JSON.stringify(retried.retirement_diagnostics)}`);
+	assert.equal(existsSync(join(launch.manifest.session_dir, FACTORY_TERMINALS_CLOSED_FILE)), true);
 	assert.equal(registryLeases(f.cwd).some(l => l.run_id === launch.task_id), false);
+
+	const admitted = await acquireCheckoutObservation({ projectCwd: f.cwd, runId: "probe-rep-ok", nodeId: "probe", instanceId: "probe", attemptId: "probe.1", mode: "shared", waitMs: 500 });
+	assert.equal(admitted.valid(), true);
+	admitted.release();
+});
+
+test("recover_node_hold checks and closes review-loop fallback persona before releasing hold", async t => {
+	const f = makeFactoryParallelFixture(t);
+	writeFileSync(join(f.agentsDir, "specialist.md"), [
+		"---",
+		"name: specialist",
+		"description: Fallback specialist",
+		"tools: read, bash, edit, write",
+		"model: m2",
+		"---",
+		"Fix escalated work.",
+		"",
+	].join("\n"));
+	const pub = f.factory({
+		action: "publish",
+		name: "recover-fallback-guard",
+		sessionModel: SESSION_MODEL,
+		draft: {
+			topology: "graph",
+			task: "Fallback recovery guard",
+			project_cwd: f.cwd,
+			coms_extension: f.coms,
+			write_scope_mode: "warning_only",
+			agents: [
+				{ node_id: "build_a", persona: "builder", write_paths: ["src/a/**"], sub_task: "Build A" },
+				{
+					node_id: "review_a",
+					persona: "reviewer",
+					depends_on: ["build_a"],
+					sub_task: "Review A",
+					decision: {
+						on_reject: "build_a",
+						field: "verdict",
+						approve: "approve",
+						reject: "reject",
+						structured_review: true,
+						fallback: { persona: "specialist" },
+					},
+				},
+			],
+		},
+	});
+	const auth = createManagerAuthority();
+	f.factory({ action: "resume", factory_id: pub.factory_id, authority: auth });
+	const inp = f.factory({ action: "submit", factory_id: pub.factory_id, authority: auth, reference: "fb-rec-1", brief: "Fallback guard" });
+	const launch = await f.factory({ action: "launch", factory_id: pub.factory_id, input_id: inp.input_id, authority: auth });
+	const by = new Map(launch.manifest.pane_manifest.map(e => [e.node_id, e]));
+	const loopA = launch.manifest.review_plan!.loops.find(l => l.target === by.get("build_a")!.instance_id)!;
+	const fbId = loopA.fallback!.instance_id!;
+
+	const ba1 = workerFromConfig(t, join(launch.manifest.session_dir, `${by.get("build_a")!.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+	await ba1.start();
+	await ba1.beforeStart();
+	await ba1.complete({ status: "failure", summary: "attempt 1 failed" });
+	markExitedReady(ba1.config);
+	// Rung 2 fails -> triggers fallback launch!
+	await f.factory({ action: "advance_run", factory_id: pub.factory_id, authority: auth });
+	const succ2 = readNodeSuccessions(launch.manifest.session_dir, launch.task_id, by.get("build_a")!.instance_id)[0]!;
+	const ba2 = workerFromConfig(t, join(launch.manifest.session_dir, `${succ2.successor_instance_id}.config.json`), makeModelOverrides("test-provider/strong"));
+	await ba2.start();
+	await ba2.beforeStart(successionWake(launch.manifest.session_dir, launch.manifest.token, by.get("build_a")!.instance_id, succ2.successor_attempt_id, succ2));
+	await ba2.complete({ status: "failure", summary: "attempt 2 failed" });
+	markExitedReady(ba2.config);
+	await f.factory({ action: "advance_run", factory_id: pub.factory_id, authority: auth });
+
+	// Read fallback escalation tab and place uncertain hold on old dead builder PID while fallback stays open.
+	const esc = readJson<{ tab_id?: string; fallback_instance_id: string }>(join(launch.manifest.session_dir, `${loopA.reviewer}.escalation.json`));
+	assert.equal(esc.fallback_instance_id, fbId);
+	assert.ok(esc.tab_id, "expected fallback escalation to record tab_id");
+	holdCheckoutObservationForSuccession({
+		projectCwd: f.cwd,
+		sessionDir: launch.manifest.session_dir,
+		runId: launch.task_id,
+		nodeId: "build_a",
+		instanceId: by.get("build_a")!.instance_id,
+		attemptId: `${by.get("build_a")!.instance_id}.1`,
+		cooperationGroup: nodeCooperationGroupForRoot(launch.task_id, by.get("build_a")!.instance_id, launch.manifest),
+		writerMaySurvive: true,
+		pid: DEAD_PID,
+	});
+
+	// Case A: fallback is live -> recover_node_hold refuses.
+	markAliveReady(ba1.config, fbId, "test-provider/strong");
+	const liveFallback = await f.factory({
+		action: "recover_node_hold",
+		factory_id: pub.factory_id,
+		input_id: inp.input_id,
+		attempt_id: launch.attempt_id,
+		task_id: launch.task_id,
+		node_id: "build_a",
+		authority: auth,
+	});
+	assert.equal(liveFallback.recovered, false);
+	assert.ok(liveFallback.kept_holds.some(h => h.instance_id === fbId));
+
+	// Case B: fallback exits, but its terminal cannot be closed -> recover_node_hold refuses and keeps hold.
+	markExitedReady(ba1.config, fbId, "test-provider/strong");
+	let failFbClose = true;
+	f.onTabClose.set(esc.tab_id!, async () => {
+		if (failFbClose) throw new Error("fallback terminal still open");
+	});
+	const unclosedFallback = await f.factory({
+		action: "recover_node_hold",
+		factory_id: pub.factory_id,
+		input_id: inp.input_id,
+		attempt_id: launch.attempt_id,
+		task_id: launch.task_id,
+		node_id: "build_a",
+		authority: auth,
+	});
+	assert.equal(unclosedFallback.recovered, false);
+	assert.match(unclosedFallback.reason, /fallback terminal still open/i);
+	await assert.rejects(
+		() => acquireCheckoutObservation({ projectCwd: f.cwd, runId: "probe-fb", nodeId: "probe", instanceId: "probe", attemptId: "probe.1", mode: "shared", waitMs: 120 }),
+		new RegExp(`holder:.*run_id=${launch.task_id}`),
+	);
+
+	// Case C: fallback terminal closes cleanly -> recover_node_hold succeeds and releases hold.
+	failFbClose = false;
+	const closedFallback = await f.factory({
+		action: "recover_node_hold",
+		factory_id: pub.factory_id,
+		input_id: inp.input_id,
+		attempt_id: launch.attempt_id,
+		task_id: launch.task_id,
+		node_id: "build_a",
+		authority: auth,
+	});
+	assert.equal(closedFallback.recovered, true, closedFallback.reason);
+	assert.equal(registryLeases(f.cwd).some(l => l.run_id === launch.task_id && l.writer_may_survive === true), false);
 });

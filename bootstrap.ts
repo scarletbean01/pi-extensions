@@ -315,7 +315,7 @@ export default function (pi: ExtensionAPI) {
 	const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 	const FACTORY_SUBCOMMANDS = [
 		"list", "inspect", "queue", "metrics", "outcome", "receipt", "viewer", "publish", "update", "restore", "resume", "takeover",
-		"stop", "discard", "delete", "submit", "launch", "retry", "cancel", "settle", "clear", "redeliver",
+		"stop", "discard", "delete", "submit", "launch", "retry", "cancel", "settle", "clear", "recover-node", "redeliver",
 		"requests", "respond", "wake", "proposals", "review-proposal", "retire-constraint", "resolve-conflict",
 	] as const;
 	const FACTORY_TARGET_SUBCOMMANDS = new Set<string>(FACTORY_SUBCOMMANDS.filter(action => action !== "list" && action !== "publish" && action !== "viewer"));
@@ -1241,7 +1241,39 @@ export default function (pi: ExtensionAPI) {
 							return acknowledged ? { reason, evidence, acknowledged_unknown_effects: true } : undefined;
 						},
 					});
-					ctx.ui.notify(result.cleared ? `Hold cleared for ${result.target.task_id}: both holds released, the input is retired and nothing was launched. Its recorded outcome is unchanged; submit a new brief to repeat it.` : "Clearance declined; nothing changed", "info");
+					const diagSuffix = result.retirement_diagnostics?.length
+						? ` Diagnostics: ${result.retirement_diagnostics.map(d => d.reason).join("; ")}. Fix the underlying issue and re-run /factory settle ${factoryId} to retry checkout-hold retirement.`
+						: "";
+					ctx.ui.notify(
+						result.cleared
+							? `Hold cleared for ${result.target.task_id}: both holds released, the input is retired and nothing was launched. Its recorded outcome is unchanged; submit a new brief to repeat it.${diagSuffix}`
+							: "Clearance declined; nothing changed",
+						result.cleared && result.retirement_diagnostics?.length ? "warning" : "info",
+					);
+					return;
+				}
+				if (action === "recover-node") {
+					const { factoryId, capturedBinding, authority } = beginManagerCommand(ctx, rest, { usage: "/factory recover-node <factory> <node-id>", args: [2, 2], subject: "node hold recovery", needsUi: false });
+					const nodeId = rest[1]!;
+					const view = factory({ action: "inspect", factory_id: factoryId });
+					const held = heldReleasedAttempt(view);
+					if (!held) throw new Error("No released run holds this factory's capacity");
+					const result = await factory({
+						action: "recover_node_hold",
+						factory_id: factoryId,
+						input_id: held.input_id,
+						attempt_id: held.attempt_id,
+						task_id: held.task_id,
+						node_id: nodeId,
+						authority,
+						assertAuthority: () => assertLiveAuthority(ctx, authority, capturedBinding),
+					});
+					ctx.ui.notify(
+						result.recovered
+							? `Recovered stopped node ${result.node_id} (${result.instance_id}): ${result.reason}. Settled ${result.settled_successions} uncertain succession(s); independent siblings may proceed and the run can settle as failed/blocked without automatic Restart.`
+							: `Node hold recovery refused for ${result.node_id}: ${result.reason}`,
+						result.recovered ? "info" : "warning",
+					);
 					return;
 				}
 				if (action === "redeliver") {
@@ -1569,6 +1601,9 @@ export default function (pi: ExtensionAPI) {
 				if (action === "settle") {
 					const { factoryId, capturedBinding, authority } = beginManagerCommand(ctx, rest, { usage: "/factory settle <factory>", args: 1, subject: "settlement", needsUi: false });
 					const result = await factory({ action: "settle_run", factory_id: factoryId, authority, assertAuthority: () => assertLiveAuthority(ctx, authority, capturedBinding) });
+					if (result.retirement_diagnostics?.length) {
+						ctx.ui.notify(`Checkout-hold / retirement diagnostics: ${result.retirement_diagnostics.map(d => `${d.task_id}: ${d.reason}`).join("; ")}. Fix the underlying issue and re-run /factory settle ${factoryId} to retry.`, "warning");
+					}
 					if (result.restart_exhausted) {
 						const ex = result.restart_exhausted;
 						const triggerPhrase = ex.trigger === "launch_not_released" ? "launch not released" : `${ex.trigger === "run_blocked" ? "blocked" : "failed"} run`;

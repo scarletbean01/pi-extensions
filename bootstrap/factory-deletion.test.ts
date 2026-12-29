@@ -1734,6 +1734,7 @@ test("every mutating /factory command and factory_propose_constraint refuses a d
 		cancel: target => `cancel ${target}`,
 		settle: target => `settle ${target}`,
 		clear: target => `clear ${target}`,
+		"recover-node": target => `recover-node ${target} build`,
 		redeliver: target => `redeliver ${target} build`,
 		respond: target => `respond ${target} req-none`,
 		wake: target => `wake ${target} req-none`,
