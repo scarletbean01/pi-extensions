@@ -2294,3 +2294,55 @@ test("formatReportDigest and buildMarkdownReport print rejected and stopped_for_
 		assert.match(text, /Attempt 3 \(test-provider\/b, thinking high, rung 2\/2, try 1\/1\): success — fixed on try 2/);
 	}
 });
+
+test("story 20: completion refused for output contract consumes one try only after agent ends without an accepted result", async t => {
+	const f = serviceFixture(t, ["helper"]);
+	writePersona(f.cwd, "climber", ["models: test-provider/cheap x2, test-provider/strong x1"]);
+	const manifest = await f.service.generate({
+		topology: "team",
+		task: "Output contract refusal consumes a try",
+		project_cwd: f.cwd,
+		agents: [{
+			node_id: "build",
+			persona: "climber",
+			sub_task: "Provide outputs.answer",
+			output_contract: { required_fields: ["answer"], properties: { answer: { type: "string" } } },
+		}],
+	}, model);
+	const rootEntry = manifest.pane_manifest[0]!;
+	const w1 = workerFromConfig(t, join(manifest.session_dir, `${rootEntry.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+	await w1.start();
+	await w1.beforeStart();
+
+	// Refused completion leaves the attempt active with no result and does not advance the ladder yet.
+	const refused = await w1.complete({ status: "success", summary: "missing required output" });
+	assert.equal(refused.isError, true, "completion violating output_contract must be refused");
+	assert.equal(existsSync(resultPath(manifest.session_dir, rootEntry.instance_id)), false);
+	assert.equal(readNodeSuccessions(manifest.session_dir, manifest.task_id, rootEntry.instance_id).length, 0);
+
+	// Ending the agent without an accepted result consumes try 1/2 and starts attempt 2 on the same rung.
+	await w1.shutdown("quit");
+	markReadyExited(manifest.session_dir, rootEntry.instance_id);
+	await f.service.statusWithCleanup(manifest.task_id);
+	const chain = readNodeSuccessions(manifest.session_dir, manifest.task_id, rootEntry.instance_id);
+	assert.equal(chain.length, 1, "expected a second attempt after refused completion and exit");
+	const rec = chain[0]!;
+	assert.equal(rec.successor_model, "test-provider/cheap", "must stay on the same rung while tries remain");
+
+	const w2 = workerFromConfig(t, join(manifest.session_dir, `${rec.successor_instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+	await w2.start();
+	await w2.beforeStart(successionWake(manifest.session_dir, manifest.token, rootEntry.instance_id, rec.successor_instance_id, rec.successor_attempt_id, rec));
+	const accepted = await w2.complete({ status: "success", summary: "valid output", outputs: { answer: "42" } });
+	assert.notEqual(accepted.isError, true, "valid completion on retry must be accepted");
+	await w2.shutdown("quit");
+	markReadyExited(manifest.session_dir, rec.successor_instance_id);
+
+	const finalStatus = await f.service.statusWithCleanup(manifest.task_id);
+	const buildNode = finalStatus.agents.find(a => a.node_id === "build")!;
+	assert.equal(buildNode.execution, "succeeded");
+	const finalRec = readLadderFinal(manifest.session_dir, manifest.task_id, rootEntry.instance_id);
+	assert.ok(finalRec);
+	assert.equal(finalRec.final_outcome, "success");
+	assert.equal(finalRec.last_attempt, 2);
+	assert.equal(finalRec.last_model, "test-provider/cheap");
+});

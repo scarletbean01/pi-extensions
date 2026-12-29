@@ -577,10 +577,16 @@ async function delegateFactoryFixture(
 						const key = file.slice(0, -".pgid.json".length);
 						const entry = manifest.pane_manifest.find(item => key === item.instance_id || key.startsWith(`${item.instance_id}.`));
 						if (!entry) continue;
+						const expected = key === entry.instance_id
+							? expectationFor(manifest, entry)
+							: { ...expectationFor(manifest, entry), attempt_id: key };
+						let handle: ReturnType<typeof parseCommandProcessGroupRecord> | undefined;
 						try {
-							const handle = parseCommandProcessGroupRecord(readJson(join(manifest.session_dir, file)), { ...expectationFor(manifest, entry), attempt_id: key });
-							await stopExecution(handle, 0);
-						} catch { /* best effort teardown */ }
+							handle = parseCommandProcessGroupRecord(readJson(join(manifest.session_dir, file)), expected);
+						} catch { continue; }
+						const stopped = await stopExecution(handle, 0);
+						assert.equal(stopped, true, `failed to stop delegate execution handle ${file}`);
+						assert.equal(executionState(handle), "empty", `delegate execution handle ${file} still live after teardown`);
 					}
 				}
 				for (const entry of manifest.pane_manifest) {

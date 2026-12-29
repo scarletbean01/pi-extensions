@@ -67,7 +67,7 @@ Loop-body membership alone decides parking; there is no per-node `keep_alive`.
 
 Command nodes run under Node 26+ without a Pi session. In chains or teams containing commands, agent assignments must use `persona` and `node_id`; mixed legacy `name` assignments are rejected. A pure-command direct run needs neither the `coms.ts` extension nor a dispatcher model. Factory publication and retained definitions still require `coms.ts` for pure-command plans; see the [command-node prerequisites](bootstrap/README.md#prerequisites).
 
-Run-level: `max_total_attempts` bounds the attempts of all nodes together, so a runaway loop is bounded even with many loops. When omitted it is resolved as described in "Limits and configuration" below. Attempt limits are a property of the plan, not of a persona: personas do not carry them.
+Run-level: `max_total_attempts` bounds the attempts of all nodes together, so a runaway loop is bounded even with many loops. When omitted it is resolved as described in "Limits and configuration" below. Loop revision limits (`max_revisions`) and run-wide caps belong to the plan, while a **Persona** may declare a **Model ladder** (`models:`) carrying its own per-rung try counts (still capped by `graph.ceilings.maxRevisions` and `max_total_attempts`); see [Model ladders](bootstrap/README.md#model-ladders-models).
 
 Run-level `cleanup`: `on_success` (default for `graph`) or `manual`. See "Finalization and cleanup" in section 6.
 
@@ -78,7 +78,7 @@ Validation (all at plan time, so a dry run reports them):
 3. `on_reject` names a strict ancestor of the decision node. A decision node may have no successors (it is then a sink): see the two-node loop below.
 4. The decision node's resolved `output_contract` declares `outputs.<field>` as an enum containing the `approve` and `reject` values (either explicit and compatible or auto-merged). `reject_exit_codes` requires verdict support and the `exit_code` completion channel; only the command runner currently qualifies.
 5. Loop bodies are disjoint. A node that is in a body cannot be the target of another loop.
-6. `max_revisions` is between 1 and 10. `on_exhausted` is `needs_attention` (default) or `failed`.
+6. `max_revisions` is between 1 and 10; when the loop's builder (`on_reject`) has a **Model ladder**, the ladder's total tries (`N`) replace `max_revisions` (`N − 1`), and setting both fails planning (see [Model ladders](bootstrap/README.md#model-ladders-models)). `on_exhausted` is `needs_attention` (default) or `failed`.
 7. The resolved `max_revisions` and `max_total_attempts` do not exceed the configured ceilings (see "Limits and configuration").
 8. Dry run warns when two nodes that can run in parallel have overlapping `write_paths` (ownership would serialize them). When either node is in a loop body, the warning says that the whole loop serializes with the other node, because a loop body holds its ownership until finalization (section 6).
 
@@ -172,9 +172,9 @@ Join admission: a join agent is admitted once, when every inbound edge is `fired
 3. `approve`: forward edges fire; the body nodes finalize. A decision node with no forward edges is a sink: its approval completes the run, and with `cleanup: on_success` the run is then cleaned up.
 4. `reject` with revisions left: the feedback edge fires. Every node of the loop body is re-run in dependency order as attempt n+1 (builder first, then anything between builder and reviewer, then the reviewer), so no stale result or evidence ever feeds the next decision. Nodes outside the body are untouched, including the other parallel chain.
 5. The re-activated builder receives a bounded handoff: the decision's findings plus references to the durable previous results (`bootstrap_read_input` retrieves the full text). Its original assignment and brief are unchanged. The decision node's attempt n+1 input also references its own previous verdicts and findings, so it can check whether they were addressed even after its context has been compacted.
-6. `reject` with no revisions left: the decision node ends in `on_exhausted` (`needs_attention` by default, `failed` on request). Its forward edges become `dead`, so joins that depend on it are blocked with a cause naming the exhausted loop.
-7. `reject` with loop revisions left but no run attempts left (the next attempts would exceed `max_total_attempts`): the same outcome as step 6, with a cause naming the run's attempt budget rather than the loop's.
-8. A loop-body node that fails during a revision (for example the builder's attempt 2 returns `failure`): the loop settles at once. The decision node's attempt n+1 ends `blocked`, with the failed attempt as its cause, as a chain successor of a failed node does. Its forward edges are `dead`, it writes the finalize records for the body, and no further revision is spent.
+6. `reject` with no revisions left: if the loop declares `decision.fallback`, the fallback persona runs first (with its own ladder, if any). Once no fallback remains (or none is declared), the decision node ends in `on_exhausted` (`needs_attention` by default, `failed` on request). Its forward edges become `dead`, so joins that depend on it are blocked with a cause naming the exhausted loop.
+7. `reject` with loop revisions left but no run attempts left (the next attempts would exceed `max_total_attempts`): the decision node goes straight to `on_exhausted` without launching `decision.fallback`, with forward edges `dead` and a cause naming the run's attempt budget rather than the loop's.
+8. A loop-body node that fails during a revision (for example the builder's attempt 2 returns `failure`): if that node has a **Model ladder** with tries left, it is retried or moves up a rung (and a ladder builder whose ladder is exhausted triggers `decision.fallback` when declared). Otherwise, the loop settles at once: the decision node's attempt n+1 ends `blocked`, with the failed attempt as its cause, as a chain successor of a failed node does. Its forward edges are `dead`, it writes the finalize records for the body, and no further revision is spent.
 9. Counters (`revision` per loop, attempts per run) are durable, so a restarted agent or dispatcher cannot reset them. `max_total_attempts` is enforced at admission.
 
 Command loop members follow the same admission and revision rules in direct runs and factory runs. Each attempt uses and verifies the immutable attempt-1 `BOOTSTRAP_TASK_INPUT_PATH` (a legacy direct-run record without the file can continue if learned constraints are off). For a graph revision target, `BOOTSTRAP_PREDECESSOR_PATHS` contains the rejecting reviewer's result in addition to declared inbound results. A graph join command downstream of a different, finalized loop receives the finalized attempt's result there even on attempt 1. Waiting command nodes honour dispatcher dispositions and unresolved upstream loop finalization, human waits, and ownership waits. If a dependency cannot admit the command, it can settle `blocked` without spawning.
@@ -210,7 +210,7 @@ Finalization (state)
 Ending the process
 
 - An agent may exit by itself once finalized, but nothing depends on it; for the first version, settled agents idle until their tab is closed.
-- A Pi Agent that settles without a result after a confirmed connection, authentication, or quota error records a [model failure cause](bootstrap/README.md#execution-outcomes-and-dependency-policies). This is diagnostic only; it does not change the node outcome or edge routing.
+- A Pi Agent that settles without a result after a confirmed connection, authentication, or quota error records a [model failure cause](bootstrap/README.md#execution-outcomes-and-dependency-policies). On a single-model node this is diagnostic only; on a **Model ladder** node it skips the rest of that rung immediately without counting as an unsuccessful try (see [Model ladders](bootstrap/README.md#model-ladders-models)).
 - The `session_shutdown` handler in `worker.ts` already returns without recording anything when the agent is `completed`. A parked agent must count as completed there, so that closing its tab writes no failure. An agent that is running when its tab closes ends as `needs_attention` as today (the shutdown hook records the error if it runs; otherwise the missing heartbeat is diagnosed as exited). Nothing is replayed.
 
 Automatic cleanup
@@ -327,7 +327,7 @@ Stage 3: cancel, recover, report, README
 
 ## 12. Decisions
 
-Defaults: `join_policy: all_success`; `on_exhausted: needs_attention`; `max_revisions: 3`; `max_total_attempts` derived from the plan (overridable by request or `bootstrap.json`, bounded by ceilings); only loop-body nodes park; same agent for every revision; `cleanup: on_success` for `graph` only.
+Defaults: `join_policy: all_success`; `on_exhausted: needs_attention`; `max_revisions: 3` (replaced by the builder's ladder total tries minus one when the builder declares `models:`); `max_total_attempts` derived from the plan (overridable by request or `bootstrap.json`, bounded by ceilings); only loop-body nodes park; same agent for ordinary revisions on the same rung (a fresh agent launches after a failure, rung change, or `decision.fallback`); `cleanup: on_success` for `graph` only.
 
 Decided (2026-11-18):
 
@@ -338,7 +338,7 @@ Decided (2026-11-18):
 - Only a `success` decision result routes. A body node failing during a revision settles the loop. An exhausted run budget ends the loop like exhausted revisions, with its own cause.
 - Record naming is fixed at plan time: attempt-scoped throughout plans with a decision, legacy names otherwise.
 - Fan-out delivery is tracked, retried and recovered per edge.
-- Attempt limits live in the plan, with `bootstrap.json` supplying defaults and operator ceilings (not the persona), merged field by field. See "Limits and configuration".
+- Loop revision limits live in the plan, with `bootstrap.json` supplying defaults and operator ceilings, merged field by field. A persona's `models:` ladder supplies its own per-rung try counts (replacing `max_revisions` when used on a loop's builder), still capped by `ceilings.maxRevisions` and `max_total_attempts`. See "Limits and configuration" and [Model ladders](bootstrap/README.md#model-ladders-models).
 - Cleanup is automatic when a graph run succeeds and manual otherwise; `chain` and `team` stay manual by default. On Herdr, closing a tab ends its Pi process (confirmed in Herdr), so finalization is state, not process control. See the [Host contract](bootstrap/HOST.md) for backend cleanup semantics.
 - Out of scope: quorum/any joins, `keep_alive` outside loops, concurrency slots, a runtime owner and lazy launch.
 
