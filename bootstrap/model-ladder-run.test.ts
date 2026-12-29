@@ -126,7 +126,7 @@ test("x3, x2 ladder keeps failing through 3 tries on model 1 and 2 on model 2, t
 	// fail_fast must NOT have reacted yet!
 	assert.equal(readFailFast(manifest.session_dir, manifest.task_id, manifest.token).record, undefined);
 
-	// Ownership and exclusive checkout hold stay held between attempts.
+	// Write-path ownership stays held between attempts, while warning-only shared checkout observation ends.
 	const own1 = parseOwnershipRecord(readJson(ownershipPath(manifest.session_dir, rootEntry.instance_id)), {
 		run_id: manifest.task_id,
 		instance_id: rootEntry.instance_id,
@@ -134,7 +134,7 @@ test("x3, x2 ladder keeps failing through 3 tries on model 1 and 2 on model 2, t
 		persona_name: "climber",
 	});
 	assert.equal(own1.state, "admitted");
-	await assert.rejects(() => acquireCheckoutObservation({
+	const gapLease = await acquireCheckoutObservation({
 		projectCwd: f.cwd,
 		sessionDir: manifest.session_dir,
 		runId: "other-run",
@@ -142,8 +142,9 @@ test("x3, x2 ladder keeps failing through 3 tries on model 1 and 2 on model 2, t
 		instanceId: "other-1",
 		attemptId: "other-1.1",
 		mode: "exclusive",
-		waitMs: 120,
-	}), /Timed out waiting for checkout observation/);
+		waitMs: 500,
+	});
+	gapLease.release();
 
 	// Passive status before advancing shows waiting for next agent on m1.
 	const beforeAdv = f.service.status(manifest.task_id);
@@ -259,7 +260,7 @@ test("partial uses up a try while retaining hold; last-try partial stands", asyn
 		persona_name: "climber",
 	});
 	assert.equal(own1.state, "admitted", "partial with tries left must keep ownership held");
-	await assert.rejects(() => acquireCheckoutObservation({
+	const gapLease = await acquireCheckoutObservation({
 		projectCwd: f.cwd,
 		sessionDir: manifest.session_dir,
 		runId: "other-run",
@@ -267,8 +268,9 @@ test("partial uses up a try while retaining hold; last-try partial stands", asyn
 		instanceId: "other-1",
 		attemptId: "other-1.1",
 		mode: "exclusive",
-		waitMs: 120,
-	}), /Timed out waiting for checkout observation/);
+		waitMs: 500,
+	});
+	gapLease.release();
 
 	// Advance to rung 2 (m2) and finish partial -> last try partial stands and releases hold.
 	await f.service.statusWithCleanup(manifest.task_id);
@@ -403,8 +405,8 @@ test("Finding 1 & 9: task timeout consumes a try, retains hold, does not cancel 
 	assert.equal(rec.successor_model, "test-provider/strong");
 	assert.equal(existsSync(ladderFinalPath(manifest.session_dir, buildEntry.instance_id)), false);
 
-	// Exclusive checkout hold stays held while climbing after timeout.
-	await assert.rejects(() => acquireCheckoutObservation({
+	// In warning_only without Risk lanes, checkout observation ends during the safely idle gap after timeout.
+	const gapLease = await acquireCheckoutObservation({
 		projectCwd: f.cwd,
 		sessionDir: manifest.session_dir,
 		runId: "other-run",
@@ -412,8 +414,9 @@ test("Finding 1 & 9: task timeout consumes a try, retains hold, does not cancel 
 		instanceId: "o-1",
 		attemptId: "o-1.1",
 		mode: "exclusive",
-		waitMs: 120,
-	}), /Timed out waiting for checkout observation/);
+		waitMs: 500,
+	});
+	gapLease.release();
 
 	// Rung 2 launches and is NOT cancelled by attempt 1's timeout record.
 	const w2 = workerFromConfig(t, join(manifest.session_dir, `${rec.successor_instance_id}.config.json`), makeModelOverrides("test-provider/strong"));

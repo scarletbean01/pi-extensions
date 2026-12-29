@@ -1204,7 +1204,7 @@ test("writer_may_survive abnormal settlement and disposition-only attempts stay 
 	assert.ok(p6.record.assessment.concurrent_writers?.includes("X"));
 });
 
-test("command-runner unconfirmed kill marks writer_may_survive and keeps later attempts unknown", async t => {
+test("command-runner unconfirmed kill marks writer_may_survive and blocks later admission until verified settlement", async t => {
 	const f = serviceFixture(t, ["worker"], { independentStateRoots: true });
 	writeProjectFile(f.cwd, "src/ok.ts", "v0\n");
 	writeProjectFile(f.cwd, "b.txt", "b0\n");
@@ -1233,6 +1233,7 @@ test("command-runner unconfirmed kill marks writer_may_survive and keeps later a
 
 	const drv1 = createCommandDriver(cfgPath(run, run.pane_manifest[0].instance_id), {
 		pollMs: 10,
+		killProcessGroup: async () => false,
 		processGroupAlive: () => true,
 	});
 	t.after(async () => { await drv1.shutdown("reload"); });
@@ -1246,21 +1247,31 @@ test("command-runner unconfirmed kill marks writer_may_survive and keeps later a
 	assert.equal(scope1.after_complete, false);
 	assert.equal(scope1.writer_may_survive, true);
 
-	// Simulate a surviving process mutating b.txt while cmd_later runs.
+	const pg = JSON.parse(readFileSync(join(run.session_dir, `${run.pane_manifest[0].instance_id}.pgid.json`), "utf8")) as { pgid: number };
+	t.after(() => { try { process.kill(-pg.pgid, "SIGKILL"); } catch { /* already exited */ } });
+
+	// A later command on the same checkout must WAIT while the surviving process group is alive.
 	const drv2 = createCommandDriver(cfgPath(run, run.pane_manifest[1].instance_id), {
 		pollMs: 10,
-		snapshotOptions: {
-			onBeforeRead(relPosix) {
-				if (relPosix === "src/ok.ts") {
-					writeProjectFile(f.cwd, "b.txt", "mutated by surviving process\n");
-				}
-			},
-		},
 	});
 	t.after(async () => { await drv2.shutdown("reload"); });
 	await drv2.start();
-	await drv2.beforeStart();
+	const start2 = drv2.beforeStart();
+	let waitStatus = f.service.status(run.task_id).agents.find(a => a.node_id === "cmd_later");
+	for (let i = 0; i < 60 && !waitStatus?.checkout_wait_reason; i++) {
+		await new Promise(r => setTimeout(r, 25));
+		waitStatus = f.service.status(run.task_id).agents.find(a => a.node_id === "cmd_later");
+	}
+	assert.ok(waitStatus?.checkout_wait_reason, "cmd_later must expose checkout wait reason");
+	assert.ok(waitStatus!.checkout_wait_reason!.includes(run.task_id), "wait reason must name holding run");
+	assert.ok(waitStatus!.checkout_wait_reason!.includes("cmd_surviving"), "wait reason must name holding node");
+	assert.equal(readFileSync(join(f.cwd, "src/ok.ts"), "utf8"), "v0\n", "cmd_later must not run while writer may survive");
+
+	// Once the surviving process group is verified stopped, cmd_later is admitted and runs.
+	try { process.kill(-pg.pgid, "SIGKILL"); } catch { /* already exited */ }
+	await start2;
 	await drv2.waitUntilSettled();
+	assert.equal(readFileSync(join(f.cwd, "src/ok.ts"), "utf8"), "v1\n");
 
 	const scope2 = JSON.parse(readFileSync(writeScopePath(run.session_dir, run.pane_manifest[1].instance_id), "utf8"));
 	assert.equal(scope2.assessment.status, "unknown");

@@ -17,7 +17,7 @@ import {
 	type UpstreamIndex,
 } from "./contracts.ts";
 import { verifyManagedBoundReviewPlan } from "./factory-requests.ts";
-import { acquireCheckoutObservation, nodeCooperationGroup, riskLaneCheckoutPrerequisites, type CheckoutObservationLease, type CheckoutObservationMode } from "./checkout-observation.ts";
+import { acquireCheckoutObservation, checkoutObservationModeFor, holdCheckoutObservationForSurvivingProcessGroup, nodeCooperationGroup, riskLaneCheckoutPrerequisites, type CheckoutObservationLease } from "./checkout-observation.ts";
 import { requireReviewedBuilderAttempt, reviewMemberAttempt } from "./review-pairing.ts";
 import { assessAttemptRiskLane, evaluateDecisionApprovalRiskLane, captureLaneSnapshot, laneBeforePath, prepareLaneSnapshot, recordLaneObservationError, writePreparedLaneSnapshot } from "./lanes.ts";
 import { blockingWriteScopeFailure, captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, settleWriteScopeOnAbnormalEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
@@ -195,6 +195,10 @@ export function createNodeRunnerDriver(
 	};
 	const settleCheckoutObservation = (cfg: WorkerConfig) => {
 		if (!hasLocalCheckout) return;
+		if (checkoutObservationModeFor(cfg) !== "exclusive") {
+			releaseCheckoutObservation();
+			return;
+		}
 		const group = nodeCooperationGroup(cfg);
 		if (!group) {
 			releaseCheckoutObservation();
@@ -277,6 +281,7 @@ export function createNodeRunnerDriver(
 			...(startedAt !== undefined ? { started_at: startedAt } : {}),
 			...(activityAt !== undefined ? { activity_at: activityAt } : {}),
 			...(checkoutWaitStartedAt !== undefined ? { checkout_wait_since: checkoutWaitStartedAt } : {}),
+			...(checkoutWaitDiagnostic !== undefined ? { checkout_wait_reason: checkoutWaitDiagnostic } : {}),
 			updated_at: now,
 		};
 		try { atomicJson(progressFile(), payload); } catch { /* ignore cleanup race */ }
@@ -434,7 +439,12 @@ export function createNodeRunnerDriver(
 			holdForAttention = true;
 			try { atomicJson(errorFile(cfg), { error: errMsg ?? reason }); } catch { /* ignore */ }
 		}
-		if (!settleOptions?.writerMaySurvive) settleCheckoutObservation(cfg);
+		if (settleOptions?.writerMaySurvive) {
+			try { checkoutObservationLease?.keepForSurvivingWriter(); }
+			catch { /* an unreadable registry already fails closed */ }
+		} else {
+			settleCheckoutObservation(cfg);
+		}
 		heartbeat(cfg);
 		settleNow();
 	};
@@ -622,7 +632,7 @@ export function createNodeRunnerDriver(
 		const initialInvocation = config.kind === "delegate" ? undefined : buildInvocation();
 
 		if (hasLocalCheckout) {
-			const requestedObservationMode: CheckoutObservationMode = config.lanes || writeScopeModeOf(config) === "blocking" ? "exclusive" : "shared";
+			const requestedObservationMode = checkoutObservationModeFor(config);
 			const requestedObservationGroup = nodeCooperationGroup(config);
 			try {
 				if (checkoutObservationLease) releaseCheckoutObservation();
@@ -2219,6 +2229,21 @@ export function createNodeRunnerDriver(
 						hadLiveOrphanOnRestart = executionState(prior) === "live";
 						if (!await stopExecution(prior, config.cancel_grace_ms ?? DEFAULT_CANCEL_GRACE_MS, killPg)) {
 							const reason = `${labelLower} descendants could not be verified stopped after restart`;
+							if (hasLocalCheckout) {
+								try {
+									holdCheckoutObservationForSurvivingProcessGroup({
+										projectCwd: config.project_cwd,
+										sessionDir: config.session_dir,
+										runId: config.task_id,
+										nodeId: config.node_id,
+										instanceId: config.instance_id,
+										attemptId: config.attempt_id ?? config.instance_id,
+										processGroupId: priorPgRecord.pgid,
+										processGroupStartTime: priorPgRecord.start_time,
+										cooperationGroup: nodeCooperationGroup(config),
+									});
+								} catch { /* unreadable registry fails closed */ }
+							}
 							endWithoutExecuting("needs_attention", reason, [{ node_id: config.node_id, state: "needs_attention", reason }], reason, undefined, config, { writerMaySurvive: true });
 							return;
 						}
@@ -2227,6 +2252,21 @@ export function createNodeRunnerDriver(
 						const killed = await killPg(priorPgRecord.pgid, config.cancel_grace_ms ?? DEFAULT_CANCEL_GRACE_MS, priorPgRecord.start_time);
 						if (!killed || pgAlive(priorPgRecord.pgid, priorPgRecord.start_time)) {
 							const reason = `restarted ${labelLower} node found live orphaned process group ${priorPgRecord.pgid} and could not confirm termination`;
+							if (hasLocalCheckout) {
+								try {
+									holdCheckoutObservationForSurvivingProcessGroup({
+										projectCwd: config.project_cwd,
+										sessionDir: config.session_dir,
+										runId: config.task_id,
+										nodeId: config.node_id,
+										instanceId: config.instance_id,
+										attemptId: config.attempt_id ?? config.instance_id,
+										processGroupId: priorPgRecord.pgid,
+										processGroupStartTime: priorPgRecord.start_time,
+										cooperationGroup: nodeCooperationGroup(config),
+									});
+								} catch { /* unreadable registry fails closed */ }
+							}
 							endWithoutExecuting("needs_attention", reason, [{ node_id: config.node_id, state: "needs_attention", reason }], reason, undefined, config, { writerMaySurvive: true });
 							return;
 						}

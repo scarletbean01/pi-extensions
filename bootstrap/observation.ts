@@ -117,6 +117,8 @@ export interface AgentState {
 	ladder_try?: number;
 	ladder_rung_tries?: number;
 	waiting_for_next_agent?: boolean;
+	checkout_wait_since?: number;
+	checkout_wait_reason?: string;
 	ladder_attempts?: LadderAttemptRecord[];
 	ladder_final?: LadderFinalRecord;
 	ladder_final_has_result?: boolean;
@@ -1577,6 +1579,10 @@ export function observeRunStatus(
 					state.liveness = diag.liveness;
 					if (state.process_state === "alive" && diag.liveness === "healthy" && humanWaitStartedAt(progress) !== undefined) humanWaits.add(entry.instance_id);
 					heartbeat = progress.state === "working" ? "working" : "waiting";
+					if (progress.state === "waiting" && Number.isFinite(progress.checkout_wait_since) && typeof progress.checkout_wait_reason === "string" && progress.checkout_wait_reason.trim()) {
+						state.checkout_wait_since = progress.checkout_wait_since;
+						state.checkout_wait_reason = progress.checkout_wait_reason;
+					}
 					state.recent_working_heartbeat = heartbeat === "working" && (diag.liveness === "healthy" || diag.liveness === "stalled");
 					if (state.state === "pending") state.state = heartbeat;
 				}
@@ -3303,7 +3309,27 @@ export function observeRunStatus(
 					summary.next_step.action === "fresh_same_rung" || summary.next_step.action === "next_rung" ||
 					(summary.next_step.action === "continue_in_session" && isLoopBuilder && Boolean(rootLoop && lastCollected && isParkedBuilderUnavailable(manifest, rootLoop, lastCollected)))
 				);
-				if (succWaitingToStart || needsNextAgent) {
+				const succProgress = (() => {
+					if (!latestSucc || collected.final_record) return undefined;
+					try {
+						const p = readJson<ProgressSnapshot>(join(manifest.session_dir, `${latestSucc.successor_instance_id}.progress.json`));
+						if (p.token === manifest.token && (!hasReviewPlan || p.attempt_id === latestSucc.successor_attempt_id)) return p;
+					} catch { /* no heartbeat yet */ }
+					return undefined;
+				})();
+				if (succProgress?.state === "waiting" && Number.isFinite(succProgress.checkout_wait_since) && typeof succProgress.checkout_wait_reason === "string" && succProgress.checkout_wait_reason.trim()) {
+					rootState.checkout_wait_since = succProgress.checkout_wait_since;
+					rootState.checkout_wait_reason = succProgress.checkout_wait_reason;
+					rootState.waiting_for_next_agent = false;
+					rootState.execution = "waiting";
+					rootState.state = "waiting";
+					rootState.execution_reason = succProgress.checkout_wait_reason;
+					delete rootState.error;
+					if (!pending.includes(rootState.node_id)) pending.push(rootState.node_id);
+					for (let idx = workerErrors.length - 1; idx >= 0; idx--) {
+						if (workerErrors[idx]!.startsWith(`${nodeLabel(rootEntry)}:`)) workerErrors.splice(idx, 1);
+					}
+				} else if (succWaitingToStart || needsNextAgent) {
 					const waitingReason = succWaitingToStart ? latestSucc!.trigger_reason : summary.next_step.reason;
 					rootState.waiting_for_next_agent = true;
 					rootState.execution = "waiting";

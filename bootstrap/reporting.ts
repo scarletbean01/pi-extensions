@@ -287,7 +287,13 @@ export function formatAgentStates(agents: AgentState[], topology?: BootstrapMani
 		const ladderBadge = agent.current_model && agent.ladder_total_rungs
 			? ` [model: ${agent.current_model} ${agent.ladder_try ?? 1}/${agent.ladder_rung_tries ?? 1} · rung ${agent.ladder_rung ?? 1}/${agent.ladder_total_rungs}${agent.waiting_for_next_agent ? ", waiting for next agent" : ""}${skippedRungsNote ? `; skipped as unavailable: ${skippedRungsNote}` : ""}]`
 			: "";
-		return `- ${agent.instance_id} (${nodeIdentity(agent)}): ${agent.state}${heartbeat}${liveness}${wait}${duration}${cancelling}${outcome}${delivery}${handoffs}${edgeStates}${joinSummary}${checks}${agent.error ? ` — ${clip(agent.error)}` : ""}${reason} [execution ${agent.execution}${why}]${cmdBadge}${delegateBadge}${ladderBadge}${evidence}${ownership}${attempt}${unreviewed}${agent.last_verdict ? ` [last verdict: ${clip(agent.last_verdict)}]` : ""}${laneBadge}${writeScopeBadge}${steeringBadge}`;
+		const checkoutWaitText = (() => {
+			if (!agent.checkout_wait_reason || agent.state === "done" || agent.state === "closed") return "";
+			const holderIdx = agent.checkout_wait_reason.indexOf("holder: ");
+			const detail = holderIdx >= 0 ? agent.checkout_wait_reason.slice(holderIdx).split("; registry:")[0]! : agent.checkout_wait_reason;
+			return ` [checkout wait: ${clip(detail, 240)}]`;
+		})();
+		return `- ${agent.instance_id} (${nodeIdentity(agent)}): ${agent.state}${heartbeat}${liveness}${wait}${duration}${cancelling}${outcome}${delivery}${handoffs}${edgeStates}${joinSummary}${checks}${agent.error ? ` — ${clip(agent.error)}` : ""}${reason} [execution ${agent.execution}${why}]${cmdBadge}${delegateBadge}${ladderBadge}${evidence}${ownership}${attempt}${unreviewed}${agent.last_verdict ? ` [last verdict: ${clip(agent.last_verdict)}]` : ""}${laneBadge}${writeScopeBadge}${checkoutWaitText}${steeringBadge}`;
 	});
 	const sharedWriteScopeNotes = [...unknownWriteScopeGroups.values()]
 		.filter(entry => entry.nodeIds.length > 1)

@@ -1,7 +1,7 @@
 import { readdirSync, realpathSync, rmSync } from "node:fs";
 import path from "node:path";
 import { globToRegExp } from "./ownership.ts";
-import { atomicJson, pathEntryExists, publishExclusive, readRegularJsonNoSymlink } from "./session-store.ts";
+import { atomicJson, parseWorkerReady, pathEntryExists, processAlive, processGroupAlive, publishExclusive, readRegularJsonNoSymlink } from "./session-store.ts";
 import { captureSnapshot, diffSnapshots, type RepoSnapshot, type SnapshotOptions } from "./snapshot.ts";
 
 export const WRITE_SCOPE_MODES = ["warning_only", "blocking"] as const;
@@ -223,6 +223,110 @@ export function evaluateWriteScopePaths(
 	);
 }
 
+const SUCCESSION_FILE_RE = /^([a-zA-Z0-9][a-zA-Z0-9_.-]*)\.([1-9]\d*)\.succession\.json$/;
+
+function checkPgidFileStopped(filePath: string): "absent" | "stopped" | "alive_or_unreadable" {
+	if (!pathEntryExists(filePath)) return "absent";
+	try {
+		const raw = readRegularJsonNoSymlink<Record<string, unknown>>(filePath, "process group");
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "alive_or_unreadable";
+		if (typeof raw.pgid !== "number" || !Number.isInteger(raw.pgid) || raw.pgid <= 0) return "alive_or_unreadable";
+		const startTime = typeof raw.start_time === "string" ? raw.start_time : undefined;
+		return processGroupAlive(raw.pgid, startTime) ? "alive_or_unreadable" : "stopped";
+	} catch {
+		return "alive_or_unreadable";
+	}
+}
+
+/**
+ * Returns true only when a crashed attempt (with before/observing evidence and no after/result
+ * record) has durable proof that its writer stopped and no surviving-writer or uncertain hold applies.
+ */
+function isProvenStoppedAttempt(sessionDir: string, key: string, entries: readonly string[]): boolean {
+	if (pathEntryExists(writeScopePath(sessionDir, key))) return false;
+	let instanceId: string | undefined;
+	for (const candidatePath of [writeScopeBeforePath(sessionDir, key), writeScopeObservingPath(sessionDir, key)]) {
+		if (!pathEntryExists(candidatePath)) continue;
+		try {
+			const raw = readRegularJsonNoSymlink<Record<string, unknown>>(candidatePath, "write-scope marker");
+			if (raw && typeof raw === "object" && !Array.isArray(raw) && typeof raw.instance_id === "string" && raw.instance_id) {
+				instanceId = raw.instance_id;
+				break;
+			}
+		} catch {
+			return false;
+		}
+	}
+	if (!instanceId) return false;
+
+	const detachedFile = path.join(sessionDir, `${instanceId}.detached.json`);
+	if (pathEntryExists(detachedFile)) {
+		try {
+			const detached = readRegularJsonNoSymlink<Record<string, unknown>>(detachedFile, "detached marker");
+			if (!detached || detached.outcome_recorded === false) return false;
+		} catch {
+			return false;
+		}
+	}
+
+	const keyPg = checkPgidFileStopped(path.join(sessionDir, `${key}.pgid.json`));
+	if (keyPg === "alive_or_unreadable") return false;
+	const instPg = instanceId !== key ? checkPgidFileStopped(path.join(sessionDir, `${instanceId}.pgid.json`)) : "absent";
+	if (instPg === "alive_or_unreadable") return false;
+
+	const readyFile = path.join(sessionDir, `${instanceId}.ready.json`);
+	if (pathEntryExists(readyFile)) {
+		try {
+			const ready = parseWorkerReady(readRegularJsonNoSymlink<unknown>(readyFile, "worker readiness"));
+			if (processAlive(ready)) return false;
+		} catch {
+			return false;
+		}
+	}
+
+	let hasReviewPlan = false;
+	let entryClosed = false;
+	let entryKind: string | undefined;
+	const manifestFile = path.join(sessionDir, "manifest.json");
+	if (pathEntryExists(manifestFile)) {
+		try {
+			const manifest = readRegularJsonNoSymlink<Record<string, unknown>>(manifestFile, "run manifest");
+			if (manifest && typeof manifest === "object" && !Array.isArray(manifest)) {
+				hasReviewPlan = Boolean(manifest.review_plan);
+				const paneManifest = Array.isArray(manifest.pane_manifest) ? manifest.pane_manifest : [];
+				const entry = paneManifest.find(item => item && typeof item === "object" && (item as Record<string, unknown>).instance_id === instanceId) as Record<string, unknown> | undefined;
+				if (entry) {
+					entryClosed = entry.status === "closed";
+					entryKind = typeof entry.kind === "string" ? entry.kind : undefined;
+				}
+			}
+		} catch {
+			return false;
+		}
+	}
+	if ((entryKind === "command" || entryKind === "delegate") && keyPg === "absent" && instPg === "absent") {
+		return false;
+	}
+
+	let provenFenced = false;
+	for (const name of entries) {
+		if (!SUCCESSION_FILE_RE.test(name)) continue;
+		try {
+			const rec = readRegularJsonNoSymlink<Record<string, unknown>>(path.join(sessionDir, name), "succession record");
+			if (!rec || typeof rec !== "object" || Array.isArray(rec)) return false;
+			const matches = rec.predecessor_attempt_id === key || (!hasReviewPlan && rec.predecessor_instance_id === instanceId);
+			if (!matches) continue;
+			const phase = rec.phase;
+			if (phase === "uncertain" || phase === "committed" || phase === "fencing_original") return false;
+			if (phase === "launching" || phase === "admitted" || phase === "completed") provenFenced = true;
+		} catch {
+			return false;
+		}
+	}
+
+	return provenFenced || entryClosed;
+}
+
 function scanSessionWriteScopeKeys(
 	sessionDir: string,
 	selfKey: string,
@@ -259,7 +363,7 @@ function scanSessionWriteScopeKeys(
 	const concurrentAtStart: string[] = [];
 	const completedAtStart: string[] = [];
 	for (const key of beforeKeys) {
-		if (afterKeys.has(key)) completedAtStart.push(key);
+		if (afterKeys.has(key) || isProvenStoppedAttempt(sessionDir, key, entries)) completedAtStart.push(key);
 		else concurrentAtStart.push(key);
 	}
 	return { concurrentAtStart, completedAtStart, allBeforeKeys: beforeKeys };

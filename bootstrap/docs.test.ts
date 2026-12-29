@@ -265,7 +265,7 @@ test("docs/factory-guide.md matches actual registered /factory commands, tool li
 
 test("checkout-exclusive observation docs describe cooperative physical-checkout admission without sandbox claims", () => {
 	assert.match(readme, /checkout-observation guard coordinates only participating runs.*not a filesystem sandbox/i);
-	assert.match(host, /physical-directory identity for checkout admission.*Updated Agent and Command workers.*warning-only mode/i);
+	assert.match(host, /physical-directory identity for checkout admission.*Updated Agent, Command, and Delegate workers.*warning-only mode/i);
 	assert.match(factoryGuide, /cooperate in the per-Attempt checkout observation guard.*Manual shell commands.*do not participate/i);
 	assert.match(graphSpec, /physical-checkout admission guard across participating Direct and factory runs/i);
 	assert.match(graphSpec, /cooperation among participating runs, not a filesystem sandbox/i);

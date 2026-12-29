@@ -188,22 +188,20 @@ test("node-failure succession with no reviewer: committed record is the offer so
 	// Live-edit the persona after commit: bound spec must win.
 	writePersona(x.f.cwd, "stronger", "other/wrong-model", "Live-edited prompt must be ignored.");
 
-	// Overlapping writer AND unrelated checkout observer stay blocked while succession is committed.
+	// Overlapping writer stays blocked while succession is committed; warning_only shared checkout observation ends.
 	await x.docs.beforeStart();
 	assert.equal(x.docsOwnership(), "waiting");
-	await assert.rejects(
-		() => acquireCheckoutObservation({
-			projectCwd: x.f.cwd,
-			sessionDir: x.run.session_dir,
-			runId: "unrelated-run",
-			nodeId: "other",
-			instanceId: "other-1",
-			attemptId: "other-1",
-			mode: "exclusive",
-			waitMs: 80,
-		}),
-		/Timed out waiting for checkout observation window/,
-	);
+	const committedGapLease = await acquireCheckoutObservation({
+		projectCwd: x.f.cwd,
+		sessionDir: x.run.session_dir,
+		runId: "unrelated-run",
+		nodeId: "other",
+		instanceId: "other-1",
+		attemptId: "other-1",
+		mode: "exclusive",
+		waitMs: 500,
+	});
+	committedGapLease.release();
 
 	// Dispatcher advances: fences a1-build, launches a1-build-s2 from bound spec, confirms identity & model, delivers offer.
 	const afterLaunch = await x.f.service.statusWithCleanup(x.run.task_id);
@@ -219,22 +217,21 @@ test("node-failure succession with no reviewer: committed record is the offer so
 	assert.equal(s2Config.persona, "Bound stronger prompt.");
 	assert.equal(s2Config.succession?.handoff_id, record.handoff_id);
 
-	// Still blocked between original close and successor admission.
+	// Overlapping write-path writer still waits between original close and successor admission;
+	// warning_only shared checkout observation ends during the safely idle gap.
 	await x.docs.beforeStart();
 	assert.equal(x.docsOwnership(), "waiting");
-	await assert.rejects(
-		() => acquireCheckoutObservation({
-			projectCwd: x.f.cwd,
-			sessionDir: x.run.session_dir,
-			runId: "unrelated-run",
-			nodeId: "other",
-			instanceId: "other-1",
-			attemptId: "other-1",
-			mode: "exclusive",
-			waitMs: 80,
-		}),
-		/Timed out waiting for checkout observation window/,
-	);
+	const gapLease = await acquireCheckoutObservation({
+		projectCwd: x.f.cwd,
+		sessionDir: x.run.session_dir,
+		runId: "unrelated-run",
+		nodeId: "other",
+		instanceId: "other-1",
+		attemptId: "other-1",
+		mode: "exclusive",
+		waitMs: 500,
+	});
+	gapLease.release();
 
 	const s2 = workerFromConfig(t, s2ConfigPath, strongerOverrides);
 	await s2.start();
@@ -335,20 +332,18 @@ test("supports several successions in a row under one node with distinct instanc
 		},
 	}), /Cannot chain succession after phase admitted/);
 
-	// s2 fails: holds MUST stay active (both ownership AND checkout observation)!
+	// s2 fails: write-path ownership stays held, while warning_only shared checkout observation ends.
 	await s2.complete({ status: "failure", summary: "Attempt 2 failed", detail: "fail 2" });
 	assert.equal(readNodeSuccession(x.run.session_dir, x.run.task_id, x.buildEntry.instance_id, 1)?.phase, "failed");
 	await x.docs.beforeStart();
 	assert.notEqual(x.docsOwnership(), "admitted");
 	assert.notEqual(x.docsOwnership(), "released");
-	await assert.rejects(
-		() => acquireCheckoutObservation({
-			projectCwd: x.f.cwd, sessionDir: x.run.session_dir,
-			runId: "unrelated-run", nodeId: "other", instanceId: "other-1", attemptId: "other-1",
-			mode: "exclusive", waitMs: 80,
-		}),
-		/Timed out waiting for checkout observation window/,
-	);
+	const gapLease = await acquireCheckoutObservation({
+		projectCwd: x.f.cwd, sessionDir: x.run.session_dir,
+		runId: "unrelated-run", nodeId: "other", instanceId: "other-1", attemptId: "other-1",
+		mode: "exclusive", waitMs: 500,
+	});
+	gapLease.release();
 
 	// Register close handler for s2's fake tab, then commit seq 2 -> launch s3.
 	const seq1 = readNodeSuccession(x.run.session_dir, x.run.task_id, x.buildEntry.instance_id, 1)!;
@@ -1114,16 +1109,15 @@ test("Finding 4: refuses commit if conflicting writer admitted, re-asserts hold 
 	});
 	await b.f.service.statusWithCleanup(b.run.task_id);
 	assert.equal(readNodeSuccession(b.run.session_dir, b.run.task_id, b.buildEntry.instance_id, 1)?.phase, "launching");
-	await assert.rejects(
-		() => acquireCheckoutObservation({
-			projectCwd: b.f.cwd, sessionDir: b.run.session_dir,
-			runId: "unrelated-b", nodeId: "o", instanceId: "o", attemptId: "o",
-			mode: "exclusive", waitMs: 80,
-		}),
-		/Timed out waiting for checkout observation window/,
-	);
+	const bGapLease = await acquireCheckoutObservation({
+		projectCwd: b.f.cwd, sessionDir: b.run.session_dir,
+		runId: "unrelated-b", nodeId: "o", instanceId: "o", attemptId: "o",
+		mode: "exclusive", waitMs: 500,
+	});
+	bGapLease.release();
 
-	// (c) Opt-in retain_hold_on_failure keeps ownership and checkout held even BEFORE succession is committed
+	// (c) Opt-in retain_hold_on_failure keeps write-path ownership held even BEFORE succession is committed,
+	// while warning_only shared checkout observation ends during the idle gap.
 	const c = serviceFixture(t, ["implementer", "stronger", "docwriter"]);
 	writePersona(c.cwd, "stronger", strongerModel, "p");
 	const cRun = await c.service.generate({
@@ -1148,14 +1142,12 @@ test("Finding 4: refuses commit if conflicting writer admitted, re-asserts hold 
 	assert.equal(c.service.status(cRun.task_id).agents.find(a => a.node_id === "docs")?.ownership_status, "waiting");
 	await cDocs.beforeStart();
 	assert.equal(c.service.status(cRun.task_id).agents.find(a => a.node_id === "docs")?.ownership_status, "waiting");
-	await assert.rejects(
-		() => acquireCheckoutObservation({
-			projectCwd: c.cwd, sessionDir: cRun.session_dir,
-			runId: "unrelated-c", nodeId: "o", instanceId: "o", attemptId: "o",
-			mode: "exclusive", waitMs: 80,
-		}),
-		/Timed out waiting for checkout observation window/,
-	);
+	const cGapLease = await acquireCheckoutObservation({
+		projectCwd: c.cwd, sessionDir: cRun.session_dir,
+		runId: "unrelated-c", nodeId: "o", instanceId: "o", attemptId: "o",
+		mode: "exclusive", waitMs: 500,
+	});
+	cGapLease.release();
 });
 
 test("Finding 5: node-failure succession does not deadlock against its own hold when Risk lanes are configured", async t => {

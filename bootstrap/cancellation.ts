@@ -74,6 +74,7 @@ export interface ProgressSnapshot {
 	first_admitted_at?: number;
 	waiting_for_human_since?: number;
 	checkout_wait_since?: number;
+	checkout_wait_reason?: string;
 }
 
 export function humanWaitStartedAt(progress: ProgressSnapshot): number | undefined {

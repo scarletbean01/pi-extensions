@@ -4,7 +4,7 @@ import { evaluateEscalationFailureOffer } from "./handoff.ts";
 import { readNodeSuccessions, successionGroupSettled, updateNodeSuccession } from "./succession-store.ts";
 import { collectLadderAttempts, evaluateBuilderRejectionStep, ladderFinalPath, loadLoopReviewHistory, loopAllowsStandingPartial, readNodeCancelCause, readRootWorkerConfigSafe, resolveLadderNodeSpeaker, workerLadderNextStep, writeBuilderLadderFinalFromReview, writeLadderFinal } from "./ladder-state.ts";
 import { resolveBuilderAttemptRecord, resolveLadderRootInstance } from "./ladder-speaker.ts";
-import { formatLadderAttemptHistory } from "./model-ladder.ts";
+import { formatLadderAttemptHistory, SHARED_CHECKOUT_REWRITE_NOTE } from "./model-ladder.ts";
 import { parseStructuredFindings, validateStructuredReviewResult } from "./structured-review.ts";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@mariozechner/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
@@ -30,7 +30,7 @@ import { captureLaneSnapshot, evaluateDecisionApprovalRiskLane, laneBeforePath, 
 import type { SnapshotFileCacheEntry, SnapshotOptions } from "./snapshot.ts";
 import { blockingWriteScopeFailure, captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, settleWriteScopeOnAbnormalEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
 import { requiredChecksOf, upstreamRequiredChecks, verifyEvidence } from "./evidence.ts";
-import { acquireCheckoutObservation, nodeCooperationGroup, releaseCheckoutObservationAttempt, releaseCheckoutObservationGroup, riskLaneCheckoutPrerequisites, type CheckoutObservationLease, type CheckoutObservationMode } from "./checkout-observation.ts";
+import { acquireCheckoutObservation, checkoutObservationModeFor, nodeCooperationGroup, releaseCheckoutObservationAttempt, releaseCheckoutObservationGroup, riskLaneCheckoutPrerequisites, type CheckoutObservationLease } from "./checkout-observation.ts";
 import { inspectFactoryReleaseState, isFactoryTaskId, resolveCheckoutIdentity } from "./factory-evidence.ts";
 import {
 	assertNoSymlinkPath, atomicJson, BOOTSTRAP_LAUNCH_COMMAND, collaborationModeOf, completionRecord, delay, dependencyPolicyOf, dispositionPath, dispositionRecord, errorMessage, expectedResultVersion, factoryRunPath, failurePolicyOf, inboundEdgesOf, isBootstrapLockTimeout, isRecord, nodeIdentity, parseCompletion, parseDisposition, parseWorkerConfig, parseWorkerReady, pathEntryExists, processStartTime, publishExclusive, readJson, readRegularJsonNoSymlink, readyPath, resultPath, unknownAllowedSkills,
@@ -441,6 +441,10 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		checkoutAdmitted = false;
 	};
 	const settleCheckoutObservation = (cfg: WorkerConfig) => {
+		if (checkoutObservationModeFor(cfg) !== "exclusive") {
+			releaseCheckoutObservation();
+			return;
+		}
 		const group = nodeCooperationGroup(cfg);
 		if (!group) {
 			releaseCheckoutObservation();
@@ -652,7 +656,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 			} catch { /* ignore */ }
 		}
 		if (writerMaySurvive) checkoutObservationLease?.keepForSurvivingWriter();
-		else if (timeoutOnLadder) checkoutObservationLease?.park();
+		else if (timeoutOnLadder && checkoutObservationModeFor(cfg) === "exclusive") checkoutObservationLease?.park();
 		else settleCheckoutObservation(cfg);
 		if (ownershipAdmitted && !timeoutOnLadder && !(cfg.model_ladder?.length && writerMaySurvive)) persistOwnership("released");
 		closeOpenRequests(cfg, "cancelled");
@@ -1110,6 +1114,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				...(firstAdmittedAt !== undefined ? { first_admitted_at: firstAdmittedAt } : {}),
 				...(!completed && waitingForHumanSince !== undefined ? { waiting_for_human_since: waitingForHumanSince } : {}),
 				...(!completed && checkoutWaitStartedAt !== undefined ? { checkout_wait_since: checkoutWaitStartedAt } : {}),
+				...(!completed && checkoutWaitDiagnostic !== undefined ? { checkout_wait_reason: checkoutWaitDiagnostic } : {}),
 			});
 		}
 		catch { /* cleanup may have removed session files */ }
@@ -2671,7 +2676,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		handoffRetryAttempts = 0;
 		transientWaitSince = undefined;
 		if (predecessorTimer) { clearInterval(predecessorTimer); predecessorTimer = undefined; }
-		const requestedObservationMode: CheckoutObservationMode = config.lanes || writeScopeModeOf(config) === "blocking" || Boolean(config.succession) || Boolean(config.retain_hold_on_failure) ? "exclusive" : "shared";
+		const requestedObservationMode = checkoutObservationModeFor(config);
 		const requestedObservationGroup = nodeCooperationGroup(config);
 		const observationKey = activeKey(config);
 		if (!completed && checkoutObservationKey !== observationKey) {
@@ -2937,7 +2942,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				});
 				const prior = collected.attempts.filter(att => att.attempt_id !== config!.attempt_id);
 				if (prior.length > 0) {
-					successionHistoryBlock = `\n${formatLadderAttemptHistory(prior)}\n`;
+					successionHistoryBlock = `\n${formatLadderAttemptHistory(prior, { sharedCheckout: checkoutObservationModeFor(config) === "shared" })}\n`;
 				}
 			} catch { /* keep generic checkout note if history cannot be read */ }
 			if (loop) {
@@ -2961,7 +2966,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 					(successionPeerData ? `${successionPeerData}\n` : "") +
 					(successionHistoryBlock
 						? successionHistoryBlock
-						: `Earlier changes remain in the checkout and may be rewritten.\n`) +
+						: `Earlier changes remain in the checkout and may be rewritten.${checkoutObservationModeFor(config) === "shared" ? ` ${SHARED_CHECKOUT_REWRITE_NOTE}` : ""}\n`) +
 					`\nPerform your assigned task and call bootstrap_complete${attemptScope}.`
 				).trim(),
 			}
@@ -2985,7 +2990,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 									reviewPlan: config.review_plan,
 									version: config.version,
 									runLockHeld: true,
-								}).attempts)
+								}).attempts, { sharedCheckout: checkoutObservationModeFor(config) === "shared" })
 								: "";
 							const reviews = loadLoopReviewHistory(config.session_dir, config.task_id, loop, config.version);
 							return (
@@ -2994,7 +2999,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 								handoffLine +
 								wakeNote +
 								`The original builder (${loop.target}) exhausted its model ladder (${config.escalation_trigger === "unreachable" ? "model unreachable" : "attempt failure"}).\n` +
-								`Earlier changes remain in the checkout and may be rewritten. Do not assume rollback.\n` +
+								`Earlier changes remain in the checkout and may be rewritten. Do not assume rollback.${checkoutObservationModeFor(config) === "shared" ? ` ${SHARED_CHECKOUT_REWRITE_NOTE}` : ""}\n` +
 								(origHistory ? `\n${origHistory}\n` : "") +
 								(reviews ? `\n${reviews}\n` : "") +
 								`\nPerform the assignment for node ${config.node_id} and call bootstrap_complete for attempt ${config.attempt_id}.`

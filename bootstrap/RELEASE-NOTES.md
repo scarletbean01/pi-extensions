@@ -12,7 +12,7 @@
 
 ## Known limits and live check
 
-- **Exclusive checkout hold across ladder attempts:** Because ladder nodes set `retain_hold_on_failure: true`, they hold the physical checkout observation exclusively across attempts — even with disjoint `write_paths` or read-only nodes — so ladder nodes do not run in parallel with other nodes.
+- **Review-loop ladder serialization (until ticket 02):** Standalone **Model ladder** Nodes outside review loops can now overlap on one physical checkout in `warning_only` mode without active Risk lanes, keeping Write-path ownership across tries and releasing shared observation between Attempts. Review loops containing a ladder still hold exclusive checkout observation until ticket 02. In blocking Write scope or active Risk lanes, exclusive observation continues to serialize disjoint participating work. When siblings write concurrently, record required checks with a `scope` so unrelated sibling edits do not make whole-project checks stale.
 - **Opt-in live check:** `bootstrap/model-ladder-live.test.ts` (gated by `PI_BOOTSTRAP_LIVE_MODEL_LADDER=1`) runs a two-rung ladder through real Pi + Coms processes with rung 1's local HTTP endpoint stopped and rung 2 finishing the work. It is skipped by default in the deterministic suite.
 
 # Factory automatic restart of failed, blocked, or unreleased runs (`SQLite v17`)

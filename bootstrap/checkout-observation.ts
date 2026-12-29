@@ -11,8 +11,10 @@ import { parseSuccessionCooperationGroup, readNodeSuccessions, successionCoopera
 import { ladderFinalPath } from "./ladder-state.ts";
 import { evaluateOwnershipDependencies } from "./ownership.ts";
 import { inspectFactoryReleaseState } from "./factory-evidence.ts";
+import type { WriteScopeMode } from "./write-scope.ts";
 
 export type CheckoutObservationMode = "shared" | "exclusive";
+const UNCERTAIN_WRITER_OVERLAP_REASON = "An uncertain writer may still be active on this checkout";
 
 export interface CheckoutObservationRequest {
 	projectCwd: string;
@@ -50,6 +52,7 @@ interface CheckoutLeaseRecord {
 	continuity_lost?: boolean;
 	parked?: boolean;
 	interference_detected?: boolean;
+	interference_reason?: string;
 	session_dir?: string;
 	pid?: number;
 	start_time?: string;
@@ -87,6 +90,7 @@ function validRecord(raw: unknown): raw is CheckoutLeaseRecord {
 		(record.continuity_lost === undefined || typeof record.continuity_lost === "boolean") &&
 		(record.parked === undefined || typeof record.parked === "boolean") &&
 		(record.interference_detected === undefined || typeof record.interference_detected === "boolean") &&
+		(record.interference_reason === undefined || typeof record.interference_reason === "string") &&
 		(record.session_dir === undefined || typeof record.session_dir === "string") &&
 		(record.pid === undefined || (typeof record.pid === "number" && Number.isInteger(record.pid))) &&
 		(record.start_time === undefined || typeof record.start_time === "string") &&
@@ -242,7 +246,9 @@ function persist(path: string, records: CheckoutLeaseRecord[]): void {
 }
 
 function conflicts(candidate: CheckoutLeaseRecord, existing: CheckoutLeaseRecord): boolean {
+	if (existing.writer_may_survive && writerMayBeActive(existing)) return true;
 	if (sameGroup(candidate, existing)) return writerMayBeActive(existing);
+	if (existing.parked && existing.mode === "shared" && !existing.writer_may_survive) return false;
 	return candidate.mode === "exclusive" || existing.mode === "exclusive";
 }
 
@@ -322,7 +328,7 @@ export async function acquireCheckoutObservation(request: CheckoutObservationReq
 			}
 			if (request.mode === "shared") {
 				for (const lease of leases) {
-					if (lease.mode !== "shared") continue;
+					if (lease.mode !== "shared" || (lease.parked && !lease.writer_may_survive)) continue;
 					lease.interference_detected = true;
 					candidate.interference_detected = true;
 				}
@@ -363,13 +369,28 @@ export async function acquireCheckoutObservation(request: CheckoutObservationReq
 	const updateWriter = (change: (record: CheckoutLeaseRecord) => CheckoutLeaseRecord) => withSyncRunLock(key, () => {
 		const leases = compact(path);
 		const index = leases.findIndex(lease => lease.id === candidate.id);
+		let becameUncertain = false;
 		if (index < 0) {
 			// Losing observation does not prove that the writer stopped. Re-establish the hold,
 			// without restoring attribution for this Attempt or others admitted in the gap.
 			lost = true;
 			for (const lease of leases) lease.interference_detected = true;
-			leases.push(change({ ...candidate, continuity_lost: Boolean(candidate.cooperation_group) }));
-		} else leases[index] = change(leases[index]!);
+			const updated = change({ ...candidate, continuity_lost: Boolean(candidate.cooperation_group) });
+			becameUncertain = Boolean(updated.writer_may_survive);
+			leases.push(updated);
+		} else {
+			const prev = leases[index]!;
+			const updated = change(prev);
+			becameUncertain = !prev.writer_may_survive && Boolean(updated.writer_may_survive);
+			leases[index] = updated;
+		}
+		if (becameUncertain) {
+			for (let i = 0; i < leases.length; i++) {
+				const lease = leases[i]!;
+				if (lease.id === candidate.id || lease.parked) continue;
+				leases[i] = { ...lease, interference_detected: true, interference_reason: UNCERTAIN_WRITER_OVERLAP_REASON };
+			}
+		}
 		persist(path, leases);
 	});
 	const current = () => readLeases(path).find(lease => lease.id === candidate.id);
@@ -384,7 +405,7 @@ export async function acquireCheckoutObservation(request: CheckoutObservationReq
 					return "Checkout observation lease was lost during the Attempt";
 				}
 				if (record.continuity_lost) return "Risk-lane checkout continuity was lost before this Attempt";
-				if (record.interference_detected) return "Another participating shared observation overlapped this Attempt";
+				if (record.interference_detected) return record.interference_reason ?? "Another participating shared observation overlapped this Attempt";
 			} catch { return "Checkout observation record is unreadable"; }
 		},
 		park: () => {
@@ -397,6 +418,7 @@ export async function acquireCheckoutObservation(request: CheckoutObservationReq
 			...(startTime ? { process_group_start_time: startTime } : {}),
 		})),
 		keepForSurvivingWriter: () => {
+			if (retainedForWriter) return;
 			updateWriter(record => {
 				retainedForWriter = true;
 				return { ...record, writer_may_survive: true, ...(record.process_group_id !== undefined ? { pid: undefined, start_time: undefined } : {}) };
@@ -463,6 +485,7 @@ export function releaseCheckoutObservationRun(request: {
 	return withSyncRunLock(key, () => {
 		const leases = compact(path);
 		const kept: KeptCheckoutHold[] = [];
+		const cleared: CheckoutLeaseRecord[] = [];
 		const remaining = leases.filter(lease => {
 			const selected = !instances || instances.has(lease.instance_id);
 			const match = lease.run_id === request.runId && (lease.session_dir === undefined || lease.session_dir === request.sessionDir) && selected;
@@ -483,9 +506,20 @@ export function releaseCheckoutObservationRun(request: {
 					return true;
 				}
 			}
-			return Boolean(lease.cooperation_group && !request.releaseGroups);
+			if (lease.cooperation_group && !request.releaseGroups) {
+				if (lease.writer_may_survive) {
+					const keepGroup = !lease.cooperation_group.startsWith("succession:") ||
+						shouldHoldCheckoutOnNormalSuccession({ task_id: lease.run_id, session_dir: request.sessionDir }, parseSuccessionCooperationGroup(lease.cooperation_group)?.root_instance_id ?? lease.instance_id);
+					if (keepGroup) {
+						cleared.push({ ...lease, writer_may_survive: false, parked: true });
+					}
+					return false;
+				}
+				return true;
+			}
+			return false;
 		});
-		persist(path, remaining);
+		persist(path, [...remaining, ...cleared]);
 		return kept;
 	});
 }
@@ -571,6 +605,69 @@ export function holdCheckoutObservationForSuccession(params: {
 				...(params.pid === undefined && params.neverReady ? { never_ready: true } : {}),
 			});
 		}
+		if (params.writerMaySurvive) {
+			for (let i = 0; i < leases.length; i++) {
+				if (i === existingIdx || leases[i]!.parked) continue;
+				leases[i] = { ...leases[i]!, interference_detected: true, interference_reason: UNCERTAIN_WRITER_OVERLAP_REASON };
+			}
+		}
+		persist(path, leases);
+	});
+}
+
+/** Record an exclusive surviving-writer checkout hold for an unconfirmed command or delegate process group. */
+export function holdCheckoutObservationForSurvivingProcessGroup(params: {
+	projectCwd: string;
+	sessionDir: string;
+	runId: string;
+	nodeId: string;
+	instanceId: string;
+	attemptId: string;
+	processGroupId: number;
+	processGroupStartTime?: string;
+	cooperationGroup?: string;
+	registryDirectory?: string;
+}): void {
+	let checkout: string;
+	try { checkout = checkoutIdentity(params.projectCwd); }
+	catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+		throw error;
+	}
+	const path = registryPath(checkout, params.registryDirectory);
+	mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
+	const key = path.slice(0, -5);
+	withSyncRunLock(key, () => {
+		const leases = compact(path);
+		const existingIdx = leases.findIndex(
+			lease => lease.run_id === params.runId &&
+				lease.session_dir === params.sessionDir &&
+				lease.instance_id === params.instanceId &&
+				lease.attempt_id === params.attemptId &&
+				lease.process_group_id === params.processGroupId,
+		);
+		const record: CheckoutLeaseRecord = {
+			version: 1,
+			id: existingIdx >= 0 ? leases[existingIdx]!.id : `pg-hold:${randomUUID()}`,
+			checkout,
+			run_id: params.runId,
+			node_id: params.nodeId,
+			instance_id: params.instanceId,
+			attempt_id: params.attemptId,
+			mode: "exclusive",
+			...(params.cooperationGroup ? { cooperation_group: params.cooperationGroup } : {}),
+			parked: true,
+			session_dir: params.sessionDir,
+			process_group_id: params.processGroupId,
+			...(params.processGroupStartTime ? { process_group_start_time: params.processGroupStartTime } : {}),
+			writer_may_survive: true,
+		};
+		for (let i = 0; i < leases.length; i++) {
+			if (i === existingIdx || leases[i]!.parked) continue;
+			leases[i] = { ...leases[i]!, interference_detected: true, interference_reason: UNCERTAIN_WRITER_OVERLAP_REASON };
+		}
+		if (existingIdx >= 0) leases[existingIdx] = { ...leases[existingIdx]!, ...record };
+		else leases.push(record);
 		persist(path, leases);
 	});
 }
@@ -633,6 +730,58 @@ export function riskLaneCooperationGroup(config: {
 	return loop ? `risk-lane:${config.task_id}:${loop.target}:${loop.reviewer}` : undefined;
 }
 
+export function isLadderReviewLoop(config: {
+	task_id: string;
+	instance_id: string;
+	succession?: { root_instance_id: string };
+	review_plan?: { loops: Array<{ target: string; reviewer: string; members: string[]; builder_ladder_tries?: number; member_ladders?: string[]; fallback?: { instance_id?: string; model_ladder?: unknown[] } }> };
+}): boolean {
+	const risk = riskLaneCooperationGroup(config);
+	return Boolean(risk && config.review_plan?.loops.some(l =>
+		(l.builder_ladder_tries !== undefined || l.member_ladders?.length || l.fallback?.model_ladder?.length) &&
+		`risk-lane:${config.task_id}:${l.target}:${l.reviewer}` === risk,
+	));
+}
+
+/** Single checkout-observation mode policy for admission, succession, and replacement prompts. */
+export function checkoutObservationModeFor(config: {
+	task_id: string;
+	instance_id: string;
+	write_scope_mode?: WriteScopeMode;
+	lanes?: unknown;
+	succession?: { root_instance_id: string };
+	review_plan?: { loops: Array<{ target: string; reviewer: string; members: string[]; builder_ladder_tries?: number; member_ladders?: string[]; fallback?: { instance_id?: string; model_ladder?: unknown[] } }> };
+}): CheckoutObservationMode {
+	if (config.lanes || (config.write_scope_mode ?? "warning_only") === "blocking" || isLadderReviewLoop(config)) {
+		return "exclusive";
+	}
+	return "shared";
+}
+
+/** Whether a normal (non-uncertain) succession step keeps an exclusive checkout hold between Attempts. */
+export function shouldHoldCheckoutOnNormalSuccession(
+	manifest: {
+		task_id: string;
+		session_dir: string;
+		lanes?: unknown;
+		review_plan?: { loops: Array<{ target: string; reviewer: string; members: string[]; builder_ladder_tries?: number; member_ladders?: string[]; fallback?: { instance_id?: string; model_ladder?: unknown[] } }> };
+	},
+	rootInstanceId: string,
+): boolean {
+	if (manifest.lanes) return true;
+	if (isLadderReviewLoop({ task_id: manifest.task_id, instance_id: rootInstanceId, review_plan: manifest.review_plan })) {
+		return true;
+	}
+	try {
+		const rootCfgPath = join(manifest.session_dir, `${rootInstanceId}.config.json`);
+		if (!pathEntryExists(rootCfgPath)) return true;
+		const rootCfg = parseWorkerConfig(readRegularJsonNoSymlink<unknown>(rootCfgPath, "root worker config"));
+		return checkoutObservationModeFor({ ...rootCfg, lanes: rootCfg.lanes ?? manifest.lanes }) === "exclusive";
+	} catch {
+		return true;
+	}
+}
+
 /**
  * Unified checkout observation cooperation group for a worker or its ladder successors.
  * A review loop with Risk lanes or any model ladder shares a checkout hold across members
@@ -647,7 +796,7 @@ export function nodeCooperationGroup(config: {
 	review_plan?: { loops: Array<{ target: string; reviewer: string; members: string[]; builder_ladder_tries?: number; member_ladders?: string[]; fallback?: { instance_id?: string; model_ladder?: unknown[] } }> };
 }): string | undefined {
 	const risk = riskLaneCooperationGroup(config);
-	if (risk && (config.lanes || config.review_plan?.loops.some(l => (l.builder_ladder_tries !== undefined || l.member_ladders?.length || l.fallback?.model_ladder?.length) && `risk-lane:${config.task_id}:${l.target}:${l.reviewer}` === risk))) {
+	if (risk && (config.lanes || isLadderReviewLoop(config))) {
 		return risk;
 	}
 	return successionCooperationGroup(config);
@@ -663,7 +812,7 @@ export function nodeCooperationGroupForRoot(
 	},
 ): string {
 	const risk = riskLaneCooperationGroup({ task_id: runId, instance_id: rootInstanceId, review_plan: manifest.review_plan });
-	if (risk && (manifest.lanes || manifest.review_plan?.loops.some(l => (l.builder_ladder_tries !== undefined || l.member_ladders?.length || l.fallback?.model_ladder?.length) && `risk-lane:${runId}:${l.target}:${l.reviewer}` === risk))) {
+	if (risk && (manifest.lanes || isLadderReviewLoop({ task_id: runId, instance_id: rootInstanceId, review_plan: manifest.review_plan }))) {
 		return risk;
 	}
 	return successionCooperationGroupForRoot(runId, rootInstanceId);

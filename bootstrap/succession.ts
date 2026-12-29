@@ -11,7 +11,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { cancelPath, runCancelPath, type ProgressSnapshot } from "./cancellation.ts";
-import { holdCheckoutObservationForSuccession, nodeCooperationGroupForRoot, releaseCheckoutObservationGroup } from "./checkout-observation.ts";
+import { holdCheckoutObservationForSuccession, nodeCooperationGroupForRoot, releaseCheckoutObservationGroup, shouldHoldCheckoutOnNormalSuccession } from "./checkout-observation.ts";
 import {
 	contradictoryAdmissionReason, contradictoryNodeSuccessionReason, escalationFailureNotification, handoffClaimPath, handoffOfferPath,
 	markHandoffQueued, nodeSuccessionNotification, parseHandoffOffer, sendViaUnixComs, writeEscalationFailureOffer, writeNodeSuccessionOffer,
@@ -181,6 +181,7 @@ function readRecordedWriterPid(dir: string, instanceId: string): { found: boolea
 
 function ensureNodeCheckoutHold(manifest: BootstrapManifest, state: SuccessionStateView, writerMaySurvive = false): void {
 	if (!state.holdCheckoutOnUncertain || !state.cooperationGroup) return;
+	if (!writerMaySurvive && !shouldHoldCheckoutOnNormalSuccession(manifest, state.rootInstanceId)) return;
 	let pid: number | undefined;
 	let startTime: string | undefined;
 	let neverReady = false;
@@ -1275,16 +1276,18 @@ export function commitNodeSuccessionWithHold(params: {
 		}
 		const record = commitNodeSuccession(params.commit);
 		const offer = writeNodeSuccessionOffer(params.manifest.session_dir, Boolean(params.manifest.review_plan), record);
-		holdCheckoutObservationForSuccession({
-			projectCwd: params.manifest.project_cwd,
-			sessionDir: params.manifest.session_dir,
-			runId: params.manifest.task_id,
-			nodeId: record.node_id,
-			instanceId: record.predecessor_instance_id,
-			attemptId: record.predecessor_attempt_id,
-			cooperationGroup: nodeCooperationGroupForRoot(params.manifest.task_id, record.root_instance_id, params.manifest),
-			writerMaySurvive: false,
-		});
+		if (shouldHoldCheckoutOnNormalSuccession(params.manifest, record.root_instance_id)) {
+			holdCheckoutObservationForSuccession({
+				projectCwd: params.manifest.project_cwd,
+				sessionDir: params.manifest.session_dir,
+				runId: params.manifest.task_id,
+				nodeId: record.node_id,
+				instanceId: record.predecessor_instance_id,
+				attemptId: record.predecessor_attempt_id,
+				cooperationGroup: nodeCooperationGroupForRoot(params.manifest.task_id, record.root_instance_id, params.manifest),
+				writerMaySurvive: false,
+			});
+		}
 		return { record, offer };
 	});
 }

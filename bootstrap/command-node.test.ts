@@ -2750,6 +2750,11 @@ test("Env PWD/SSL_CERT allowlist and surviving mutant negative guards", async t 
 	assert.equal(kfDisp.command_evidence?.process_group_killed, undefined);
 	assert.match(kfDisp.command_evidence?.termination_error ?? "", /could not be confirmed/);
 	assert.equal(parseOwnershipRecord(readJson(ownershipPath(kfRun.session_dir, kfEntry.instance_id)), { run_id: kfRun.task_id, instance_id: kfEntry.instance_id }).state, "admitted");
+	// Stop the surviving process group before the next independent command runs on the same checkout.
+	const kfPid = Number(readFileSync(kfPidFile, "utf8").trim());
+	try { process.kill(-kfPid, "SIGKILL"); } catch { /* ignore */ }
+	try { process.kill(kfPid, "SIGKILL"); } catch { /* ignore */ }
+	await delay(50);
 
 	// 4. fake-sigkill (:657) & missing-exit-observation (:697).
 	const noSigPidFile = join(f.cwd, "nosig-child.pid");
@@ -3708,6 +3713,14 @@ test("Slice T2: exit 0 (with valid contract) and exit nonzero with unconfirmed k
 	assert.equal(parseOwnershipRecord(readJson(ownershipPath(run0.session_dir, e0.instance_id)), {
 		run_id: run0.task_id, instance_id: e0.instance_id,
 	}).state, "admitted");
+	// Clear the surviving process group before running the next independent case on the same checkout.
+	if (existsSync(bg0File)) {
+		const bg0 = Number(readFileSync(bg0File, "utf8").trim());
+		try { process.kill(-bg0, "SIGKILL"); } catch { /* ignore */ }
+		try { process.kill(bg0, "SIGKILL"); } catch { /* ignore */ }
+	}
+	try { process.kill(-disp0.command_evidence!.process_group_id!, "SIGKILL"); } catch { /* ignore */ }
+	await delay(50);
 
 	// 2. Exit nonzero + surviving process + unconfirmed kill -> needs_attention (NOT failure)
 	const bg2File = join(f.cwd, "t2-bg2.pid");
@@ -3963,13 +3976,14 @@ test("Slice T3: needs_attention from unconfirmed termination does not trigger fa
 	const wCont = workerFromConfig(t, join(run.session_dir, `${contEntry.instance_id}.config.json`), { model });
 
 	await Promise.all([dCmd.start(), wOk.start(), dAfter.start(), dJoin.start(), wCont.start()]);
+	// Admit independent ok_branch BEFORE cmd_src hits unconfirmed kill (already-admitted peers continue; new admissions wait).
+	await wOk.beforeStart();
 	await dCmd.beforeStart();
 	await dCmd.waitUntilSettled();
 	if (existsSync(bgFile)) trackedPids.push(Number(readFileSync(bgFile, "utf8").trim()));
 
-	// No fail-fast.json published; independent ok_branch completes cleanly; contender waits without admission
+	// No fail-fast.json published; already-admitted ok_branch completes cleanly; contender waits without admission
 	assert.equal(existsSync(failFastPath(run.session_dir)), false, "needs_attention must not publish fail-fast.json");
-	await wOk.beforeStart();
 	assert.equal((await wOk.complete({ status: "success", summary: "ok_branch done", detail: "" })).isError, undefined);
 	await wCont.beforeStart();
 	assert.equal(wCont.started, undefined);
@@ -4004,6 +4018,14 @@ test("Slice T3: needs_attention from unconfirmed termination does not trigger fa
 	assert.match(statusText, /contender.*ownership: held by cmd_src \(uncertain/);
 	assert.match(formatRunOutcome(st.outcome, st.agents), /^Run outcome: needs_attention\b/);
 	await assert.rejects(f.service.report(run.task_id, undefined, false, buildMarkdownReport, f.cwd), /Run is not complete/);
+
+	// Stop cmd_src's surviving process group before running subsequent independent sub-cases on the same checkout.
+	if (existsSync(bgFile)) {
+		const bg = Number(readFileSync(bgFile, "utf8").trim());
+		try { process.kill(-bg, "SIGKILL"); } catch { /* ignore */ }
+		try { process.kill(bg, "SIGKILL"); } catch { /* ignore */ }
+	}
+	await delay(50);
 
 	// Restored failClosedCancelError causes under fail_fast MUST publish fail-fast.json (matching prior behaviour):
 	// (a) cancel with unconfirmed kill, (b) damaged cancel record, (c) failed pgid persist, (d) existing pgid record.
@@ -4044,6 +4066,11 @@ test("Slice T3: needs_attention from unconfirmed termination does not trigger fa
 	await dCf.waitUntilSettled();
 	assert.equal(existsSync(failFastPath(cancelFfRun.session_dir)), true, "cancel unconfirmed kill must publish fail-fast.json");
 	assert.equal(parseDisposition(readJson(dispositionPath(cancelFfRun.session_dir, cfEntry.instance_id)), { run_id: cancelFfRun.task_id, instance_id: cfEntry.instance_id }).state, "needs_attention");
+	// Stop cancel_ff_cmd's surviving process group before sub-case (b) runs on the same checkout.
+	const cfPid = Number(readFileSync(cancelFfPidFile, "utf8").trim());
+	try { process.kill(-cfPid, "SIGKILL"); } catch { /* ignore */ }
+	try { process.kill(cfPid, "SIGKILL"); } catch { /* ignore */ }
+	await delay(50);
 
 	// (b) damaged cancel record under fail_fast
 	const dmgCancelRun = await f.service.generate({
@@ -4490,10 +4517,11 @@ test("Slice T4b: factory settlement, inspect, queue, and readOnlyReport show nee
 	} as any), "uncertain", "attempt uncertainty must still override outcome=needs_attention");
 
 	// 2. killProcessGroup returning true while processGroupAlive still returns true MUST still fail closed as needs_attention (!pgKilled || pgAlive guard)
-	const pgStillAliveRun = await f.service.generate({
+	const f2 = serviceFixture(t, ["first"], { independentStateRoots: true });
+	const pgStillAliveRun = await f2.service.generate({
 		topology: "graph",
 		task: "kill true but pgAlive true fails closed",
-		project_cwd: f.cwd,
+		project_cwd: f2.cwd,
 		agents: [{
 			kind: "command",
 			node_id: "still_alive_cmd",

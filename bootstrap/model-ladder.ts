@@ -475,11 +475,16 @@ export function summarizeLadder(ctx: LadderContext): LadderSummary {
 	};
 }
 
+export const SHARED_CHECKOUT_REWRITE_NOTE = "Some checkout changes may belong to other nodes; leave changes outside your own assignment and declared write paths alone.";
+
 /**
  * Format earlier attempt reports for a fresh successor agent prompt,
  * explicitly stating that earlier changes remain in the checkout and may be rewritten.
  */
-export function formatLadderAttemptHistory(attempts: readonly LadderAttemptRecord[]): string {
+export function formatLadderAttemptHistory(
+	attempts: readonly LadderAttemptRecord[],
+	options: { sharedCheckout?: boolean } = {},
+): string {
 	if (attempts.length === 0) return "";
 	const lines = attempts.map(att => {
 		const outcomeLabel = att.outcome === "unreachable"
@@ -492,6 +497,7 @@ export function formatLadderAttemptHistory(attempts: readonly LadderAttemptRecor
 		"Earlier attempts on this node:",
 		...lines,
 		"Earlier changes remain in the checkout and may be rewritten.",
+		...(options.sharedCheckout ? [SHARED_CHECKOUT_REWRITE_NOTE] : []),
 	].join("\n");
 }
 
