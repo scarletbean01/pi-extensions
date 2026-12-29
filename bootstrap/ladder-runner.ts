@@ -30,7 +30,7 @@ import { attemptKey, attemptNumber, commitEscalationLocked, finalizeReview, read
 import { reviewMemberInputAttempt } from "./review-pairing.ts";
 import {
 	atomicJson, dispositionPath, dispositionRecord, errorMessage, failurePolicyOf,
-	inboundEdgesOf, outboundEdgesOf, parseCompletion, parseDisposition, parseWorkerReady, processAlive, publishExclusive, readJson, readyPath, resultPath, withRunLock,
+	inboundEdgesOf, nodeLabel, outboundEdgesOf, parseCompletion, parseDisposition, parseWorkerReady, processAlive, publishExclusive, readJson, readyPath, resultPath, withRunLock,
 	type AgentLaunch, type BootstrapManifest, type WorkerConfig,
 } from "./session-store.ts";
 import { checkSuccessionAuthority, commitNodeSuccessionWithHold, SuccessionAuthorityError } from "./succession.ts";
@@ -353,9 +353,19 @@ function checkUnadmittedDependencies(
 	return { outcome: "admit" };
 }
 
+function hasOpenLadderCloseError(manifest: BootstrapManifest, entry: AgentLaunch): boolean {
+	return Boolean(manifest.cleanup_errors?.some(err =>
+		err.startsWith("Node successions:") ||
+		err.startsWith(`${nodeLabel(entry)}:`) ||
+		err.startsWith(`${nodeLabel(entry)} (`) ||
+		err.startsWith(`${entry.node_id} (`)
+	));
+}
+
 /** Finalize a single operator-cancelled unfinished ladder entry (releasing holds and writing `ladder-final.json`). */
 export function finalizeCancelledLadderEntry(manifest: BootstrapManifest, entry: AgentLaunch): boolean {
 	if (!entry.model_ladder?.length || manifest.session_dir_removed) return false;
+	if (hasOpenLadderCloseError(manifest, entry)) return false;
 	if (readLadderFinal(manifest.session_dir, manifest.task_id, entry.instance_id)) return false;
 	const collected = collectLadderAttempts({
 		sessionDir: manifest.session_dir,
@@ -475,6 +485,9 @@ export async function advanceModelLadders(
 
 			// Finding 10: NEVER release holds or finalize when any attempt is stopped_for_attention (even on cancel!).
 			if (collected.has_stopped_for_attention) continue;
+
+			// Do not advance, finalize, or release holds while this ladder node has an open refused-close error.
+			if (hasOpenLadderCloseError(manifest, entry)) continue;
 
 			const last = collected.attempts[collected.attempts.length - 1]!;
 			const lastKey = hasReviewPlan ? last.attempt_id : last.instance_id;
