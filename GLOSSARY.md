@@ -391,3 +391,11 @@ _Avoid_: File lock, sandbox, ownership (for mechanical path enforcement)
 **Factory blueprint**:
 A reusable starter plan and **Persona** set used to pre-populate a draft before publishing an immutable **Factory definition version** for a **Software factory**. It is either bundled with the extension or supplied by the user in a project or global `factory/templates` folder, and is chosen by name; a more local source shadows a less local one of the same name.
 _Avoid_: Droid, preset, workflow template, user template (a user-supplied blueprint is still a blueprint)
+
+**Factory file**:
+A human-authored file that declares what one **Software factory** should be. Applying it publishes a new **Factory definition version** only when the factory differs from the file. It is the desired definition, not a record of what was published, and it holds no **Factory inputs**.
+_Avoid_: Manifest (a **Run**'s record), **Factory blueprint** (only a starting point for a draft)
+
+**Factory daemon**:
+A long-running process that manages **Software factories** with no interactive Pi session open, and carries out the factory commands a person or script sends it.
+_Avoid_: Server, service, background manager
