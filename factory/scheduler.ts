@@ -1,4 +1,5 @@
 import { heldReleasedAttempt, type factoryOperations, type Inspection, type LaunchResult, type ManagerAuthority } from "./operations.ts";
+import type { RetirementDiagnostic } from "./storage.ts";
 
 /** The managing Pi adapter: observe first, settle proven work, then dispatch only the observed eligible head. */
 export function createFactoryQueueScheduler(options: {
@@ -9,6 +10,7 @@ export function createFactoryQueueScheduler(options: {
 	assertAuthorityAndTrust?: (projectCwd?: string) => void;
 	onInspection?: (view: Inspection) => void;
 	onLaunch?: (result: LaunchResult) => void | Promise<void>;
+	onRetirementDiagnostics?: (diagnostics: RetirementDiagnostic[]) => void;
 }) {
 	const { factory, factoryId, authority, assertAuthorityAndTrust } = options;
 	const inspect = () => {
@@ -31,11 +33,12 @@ export function createFactoryQueueScheduler(options: {
 					}
 				}
 				const heldNow = heldReleasedAttempt(view);
-				const hasPriorReleased = Boolean(heldNow && view.attempts.some(item =>
-					item.release_authorized && (item.state === "cleared" || item.state === "settled") && item.task_id !== heldNow.task_id,
+				const hasPriorKeptHold = Boolean(heldNow && view.attempts.some(item =>
+					item.release_authorized && (item.state === "cleared" || item.state === "settled") && item.task_id !== heldNow.task_id && item.kept_checkout_hold === true,
 				));
-				if (heldNow && heldNow.settlement?.execution_settlement.state !== "settled" && hasPriorReleased && !view.uncertainty.length) {
-					await factory({ action: "settle_run", factory_id: factoryId, authority, assertAuthority: options.assertAuthority });
+				if (heldNow && heldNow.settlement?.execution_settlement.state !== "settled" && hasPriorKeptHold && !view.uncertainty.length) {
+					const retried = await factory({ action: "settle_run", factory_id: factoryId, authority, assertAuthority: options.assertAuthority });
+					options.onRetirementDiagnostics?.(retried.retirement_diagnostics ?? []);
 					view = inspect();
 					if (view.deleted || view.factory.management !== "managed") return;
 				}
@@ -44,6 +47,7 @@ export function createFactoryQueueScheduler(options: {
 				const failedReadyToProve = Boolean(heldFailed && !heldFailed.retry_eligibility?.reason?.startsWith("Cannot prove non-release yet"));
 				if ((heldReleasedAttempt(view)?.settlement?.execution_settlement.state === "settled" || failedReadyToProve) && !view.uncertainty.length) {
 					const settled = await factory({ action: "settle_run", factory_id: factoryId, authority, assertAuthority: options.assertAuthority });
+					options.onRetirementDiagnostics?.(settled.retirement_diagnostics ?? []);
 					if (!settled.settled && !settled.proven_not_released) return; // the evidence changed at the settlement gate
 					view = inspect();
 					if (view.deleted || view.factory.management !== "managed") return;

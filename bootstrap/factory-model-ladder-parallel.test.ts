@@ -15,12 +15,14 @@ import {
 } from "./checkout-observation.ts";
 import { resolveBuilderAttemptRecord } from "./ladder-speaker.ts";
 import { SHARED_CHECKOUT_REWRITE_NOTE } from "./model-ladder.ts";
-import { ownershipPath, parseOwnershipRecord } from "./ownership.ts";
+import { ownershipPath, ownershipRecord, parseOwnershipRecord } from "./ownership.ts";
 import { requireReviewedBuilderAttempt } from "./review-pairing.ts";
 import {
 	atomicJson,
 	commandProcessGroupPath,
 	dispositionPath,
+	dispositionRecord,
+	parseDisposition,
 	parseWorkerConfig,
 	readJson,
 	readyPath,
@@ -1184,4 +1186,205 @@ test("recover_node_hold refuses healthy succeeded or starting nodes without modi
 	assert.equal(onStarting.recovered, false);
 	assert.match(onStarting.reason, /no uncertain/i);
 	assert.equal(f.service.store.load(launch.task_id, f.cwd).pane_manifest.find(e => e.node_id === "build_a")?.status, "released");
+});
+
+test("recover_node_hold records failed outcome for command node, preserves command_evidence, releases ownership, and settles without Restart", async t => {
+	const f = makeFactoryParallelFixture(t);
+	const { pub, auth, inp, launch } = await publishAndLaunch(f, {
+		name: "recover-command-outcome",
+		draft: {
+			topology: "chain",
+			task: "Command recovery outcome",
+			project_cwd: f.cwd,
+			coms_extension: f.coms,
+			write_scope_mode: "warning_only",
+			restart: { max_restarts: 1 },
+			agents: [{ node_id: "check", kind: "command", command: "true", args: [], write_paths: ["src/a/**"], sub_task: "Run check" }],
+		},
+		reference: "cmd-rec-1",
+		brief: "Recover stopped command node",
+	});
+	const cmd = launch.manifest.pane_manifest[0]!;
+	const cmdCfg = parseWorkerConfig(readJson(join(launch.manifest.session_dir, `${cmd.instance_id}.config.json`)));
+	markExitedReady(cmdCfg);
+	const pgFile = commandProcessGroupPath(launch.manifest.session_dir, cmd.instance_id);
+	rmSync(pgFile, { force: true });
+
+	const nowIso = new Date().toISOString();
+	const commandEvidence = {
+		version: 1 as const,
+		command: "true",
+		args: [],
+		working_directory: f.cwd,
+		exit_code: 1,
+		signal: null,
+		termination_error: "unconfirmed process group stop",
+		started_at: nowIso,
+		finished_at: nowIso,
+		duration_ms: 10,
+		stdout_bytes: 0,
+		stderr_bytes: 0,
+	};
+	const identity = {
+		run_id: launch.task_id,
+		node_id: cmd.node_id,
+		persona_name: cmd.persona_name,
+		instance_id: cmd.instance_id,
+		...(cmd.attempt_id !== undefined ? { attempt_id: cmd.attempt_id } : {}),
+	};
+	atomicJson(
+		dispositionPath(launch.manifest.session_dir, cmd.instance_id),
+		dispositionRecord(
+			{ task_id: launch.task_id, node_id: cmd.node_id, persona_name: cmd.persona_name, instance_id: cmd.instance_id, ...(cmd.attempt_id !== undefined ? { attempt_id: cmd.attempt_id } : {}) },
+			"needs_attention",
+			"unconfirmed command termination",
+			[],
+			nowIso,
+			commandEvidence,
+		),
+	);
+	atomicJson(
+		ownershipPath(launch.manifest.session_dir, cmd.instance_id),
+		ownershipRecord({
+			identity,
+			state: "admitted",
+			write_paths: ["src/a/**"],
+			read_paths: [],
+			waiting_for: [],
+			startup_seen: true,
+			admitted_at: nowIso,
+		}),
+	);
+	holdCheckoutObservationForUnusableProcessGroup({
+		projectCwd: f.cwd,
+		sessionDir: launch.manifest.session_dir,
+		runId: launch.task_id,
+		nodeId: cmd.node_id,
+		instanceId: cmd.instance_id,
+		attemptId: cmd.attempt_id ?? `${cmd.instance_id}.1`,
+	});
+
+	const recovered = await f.factory({
+		action: "recover_node_hold",
+		factory_id: pub.factory_id,
+		input_id: inp.input_id,
+		attempt_id: launch.attempt_id,
+		task_id: launch.task_id,
+		node_id: "check",
+		authority: auth,
+	});
+	assert.equal(recovered.recovered, true, recovered.reason);
+
+	const own = parseOwnershipRecord(readJson(ownershipPath(launch.manifest.session_dir, cmd.instance_id)), identity);
+	assert.equal(own.state, "released");
+
+	const disp = parseDisposition(readJson(dispositionPath(launch.manifest.session_dir, cmd.instance_id)), identity);
+	assert.equal(disp.state, "blocked");
+	assert.deepEqual(disp.command_evidence, commandEvidence);
+	assert.equal(existsSync(join(launch.manifest.session_dir, `${cmd.instance_id}.hold-recovered.json`)), true);
+
+	const settled = await f.factory({ action: "settle_run", factory_id: pub.factory_id, authority: auth });
+	assert.equal(settled.settled, true, settled.reason);
+	assert.equal(settled.settlement?.outcome, "blocked");
+	assert.equal(settled.restart_pending, undefined, "recovered command node must not queue automatic Restart");
+	assert.match(settled.restart_unavailable_reason ?? "", /unknown effects/i);
+	assert.equal(f.factory({ action: "inspect", factory_id: pub.factory_id }).capacity.factory_slot, "free");
+});
+
+test("scheduler skips settle_run when no prior attempt has a kept checkout hold and reports diagnostics while one does", async t => {
+	const f = makeFactoryParallelFixture(t);
+	const { pub, auth, inp, launch } = await publishAndLaunch(f, {
+		name: "kept-hold-scheduler-gating",
+		draft: {
+			topology: "chain",
+			task: "Kept hold gating",
+			project_cwd: f.cwd,
+			coms_extension: f.coms,
+			write_scope_mode: "warning_only",
+			agents: [{ node_id: "build", persona: "builder", write_paths: ["src/a/**"], sub_task: "Build" }],
+		},
+		reference: "kh-1",
+		brief: "Run 1 kept hold",
+	});
+	const root = launch.manifest.pane_manifest[0]!;
+	const rootCfg = parseWorkerConfig(readJson(join(launch.manifest.session_dir, `${root.instance_id}.config.json`)));
+	const w1 = workerFromConfig(t, join(launch.manifest.session_dir, `${root.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+	await w1.start();
+	await w1.beforeStart();
+	await w1.complete({ status: "failure", summary: "attempt 1 failed" });
+	markExitedReady(rootCfg);
+
+	await f.factory({ action: "advance_run", factory_id: pub.factory_id, authority: auth });
+	const succ = readNodeSuccessions(launch.manifest.session_dir, launch.task_id, root.instance_id)[0]!;
+	rmSync(readyPath(launch.manifest.session_dir, succ.successor_instance_id), { force: true });
+	const liveManifest = f.service.store.load(launch.task_id, f.cwd);
+	liveManifest.pane_manifest[0]!.status = "closed";
+	f.service.store.save(liveManifest);
+	updateNodeSuccession(launch.manifest.session_dir, launch.task_id, root.instance_id, succ.sequence, () => ({ phase: "uncertain", error: "never ready" }));
+	holdCheckoutObservationForSuccession({
+		projectCwd: f.cwd,
+		sessionDir: launch.manifest.session_dir,
+		runId: launch.task_id,
+		nodeId: root.node_id,
+		instanceId: succ.successor_instance_id,
+		attemptId: succ.successor_attempt_id,
+		cooperationGroup: nodeCooperationGroupForRoot(launch.task_id, root.instance_id, launch.manifest),
+		writerMaySurvive: true,
+		neverReady: true,
+	});
+	ageProgressHeartbeat(launch.manifest.session_dir, root.instance_id, 60_000);
+
+	let failClose = true;
+	f.onTabClose.set(succ.tab_id!, async () => {
+		if (failClose) throw new Error("still busy");
+	});
+	await f.factory({
+		action: "clear_hold",
+		factory_id: pub.factory_id,
+		input_id: inp.input_id,
+		attempt_id: launch.attempt_id,
+		task_id: launch.task_id,
+		authority: auth,
+		confirm: async () => ({ reason: "Cleared", evidence: "Retry later", acknowledged_unknown_effects: true }),
+	});
+
+	const inp2 = f.factory({ action: "submit", factory_id: pub.factory_id, authority: auth, reference: "kh-2", brief: "Run 2 active" });
+	await f.factory({ action: "launch", factory_id: pub.factory_id, input_id: inp2.input_id, authority: auth });
+
+	const inspectedWithHold = f.factory({ action: "inspect", factory_id: pub.factory_id });
+	assert.equal(inspectedWithHold.attempts.find(a => a.task_id === launch.task_id)?.kept_checkout_hold, true);
+
+	const actions: string[] = [];
+	const diagnosticBatches: Array<Array<{ task_id: string; reason: string }>> = [];
+	const spyFactory = ((req: Parameters<typeof f.factory>[0]) => {
+		actions.push(req.action);
+		return f.factory(req);
+	}) as typeof f.factory;
+	const sched = createFactoryQueueScheduler({
+		factory: spyFactory,
+		factoryId: pub.factory_id,
+		authority: auth,
+		onRetirementDiagnostics: diags => diagnosticBatches.push(diags),
+	});
+
+	// While Host still fails, scheduler retries settle_run and forwards diagnostics.
+	await sched.advance();
+	assert.ok(actions.includes("settle_run"), "scheduler must retry settle_run when a prior attempt has kept_checkout_hold");
+	assert.ok(diagnosticBatches.some(batch => batch.some(d => /still busy/i.test(d.reason))));
+
+	// Restore Host: next tick retires the hold and emits empty diagnostics to clear dedup state.
+	failClose = false;
+	actions.length = 0;
+	diagnosticBatches.length = 0;
+	await sched.advance();
+	assert.ok(actions.includes("settle_run"));
+	assert.deepEqual(diagnosticBatches, [[]]);
+	assert.equal(f.factory({ action: "inspect", factory_id: pub.factory_id }).attempts.find(a => a.task_id === launch.task_id)?.kept_checkout_hold, undefined);
+
+	// Once hold is retired, subsequent ticks while Run 2 is active must NOT call settle_run (BUG-219).
+	actions.length = 0;
+	diagnosticBatches.length = 0;
+	await sched.advance();
+	assert.equal(actions.includes("settle_run"), false, "scheduler must skip settle_run when no prior attempt has a kept hold");
+	assert.deepEqual(diagnosticBatches, []);
 });

@@ -1093,6 +1093,7 @@ function attemptHasUncertainRecovery(attempt: StoredAttempt): boolean {
 			return true;
 		}
 		for (const name of readdirSync(sessionDir)) {
+			if (name.endsWith(".hold-recovered.json")) return true;
 			if (!name.endsWith(".escalation.json")) continue;
 			const raw = JSON.parse(readFileSync(join(sessionDir, name), "utf8")) as { phase?: unknown; checkout_hold_settled?: unknown };
 			if (raw.phase === "uncertain" || raw.checkout_hold_settled === true) return true;
@@ -1125,9 +1126,19 @@ async function retryPriorReleasedCheckoutHolds(
 	skipTaskId?: string,
 ): Promise<void> {
 	if (!bootstrap.releaseFactoryCheckoutHolds) return;
+	const heldByCheckout = new Map<string, ReadonlySet<string> | undefined>();
+	const hasHeldLease = (item: { task_id: string; canonical_checkout: string }): boolean => {
+		if (!bootstrap.checkoutObservationNoPidHoldRunIds) return true;
+		if (!heldByCheckout.has(item.canonical_checkout)) {
+			heldByCheckout.set(item.canonical_checkout, bootstrap.checkoutObservationNoPidHoldRunIds(item.canonical_checkout));
+		}
+		const held = heldByCheckout.get(item.canonical_checkout);
+		return held === undefined || held.has(item.task_id);
+	};
 	for (const item of view.attempts) {
 		if (!item.release_authorized || (item.state !== "cleared" && item.state !== "settled")) continue;
 		if (skipTaskId && item.task_id === skipTaskId) continue;
+		if (!hasHeldLease(item)) continue;
 		await retireAttemptCheckoutHolds(bootstrap, item, keptDiagnostics);
 	}
 }

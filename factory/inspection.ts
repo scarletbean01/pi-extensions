@@ -1323,9 +1323,25 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 		if (missing.length === 0) return { eligible: false, reason: "Execution is reliably settled and the evidence is consistent; the hold is not uncertain, so settle it instead", ...base };
 		return { eligible: true, reason: "Evidence is missing, contradictory or incomplete and no positive evidence shows work able to resume; an operator may clear the hold with supporting evidence", ...base };
 	};
+	const keptHoldsByCheckout = new Map<string, ReadonlySet<string> | undefined>();
+	const hasKeptCheckoutHold = (attempt: AttemptSummary): boolean => {
+		if (!bootstrap.checkoutObservationNoPidHoldRunIds) return false;
+		if (!attempt.release_authorized || (attempt.state !== "cleared" && attempt.state !== "settled")) return false;
+		if (!keptHoldsByCheckout.has(attempt.canonical_checkout)) {
+			keptHoldsByCheckout.set(attempt.canonical_checkout, bootstrap.checkoutObservationNoPidHoldRunIds(attempt.canonical_checkout));
+		}
+		const held = keptHoldsByCheckout.get(attempt.canonical_checkout);
+		return held === undefined || held.has(attempt.task_id);
+	};
 	const clearableAttempts = enrichedAttempts.map(attempt => {
 		const clearance_eligibility = clearanceFor(attempt);
-		return clearance_eligibility ? { ...attempt, clearance_eligibility } : attempt;
+		const kept_checkout_hold = hasKeptCheckoutHold(attempt);
+		if (!clearance_eligibility && !kept_checkout_hold) return attempt;
+		return {
+			...attempt,
+			...(clearance_eligibility ? { clearance_eligibility } : {}),
+			...(kept_checkout_hold ? { kept_checkout_hold: true } : {}),
+		};
 	});
 
 	const queue_used = queueOccupancy(inputs, attempts, pendingRestartInputIds);

@@ -611,8 +611,22 @@ export default function (pi: ExtensionAPI) {
 		authority: ManagerAuthority;
 		scheduler: ReturnType<typeof createFactoryQueueScheduler>;
 		alerts: Set<string>;
+		retirementDiagnosticKey?: string;
 		status?: string;
 		error?: string;
+	};
+	const formatRetirementDiagnostics = (diagnostics: ReadonlyArray<{ task_id: string; reason: string }>) =>
+		diagnostics.map(d => `${d.task_id}: ${d.reason}`).join("; ");
+	const reportRetirementDiagnostics = (watch: FactoryWatch, factoryId: string, diagnostics: ReadonlyArray<{ task_id: string; reason: string }> | undefined) => {
+		if (watchedFactories.get(factoryId) !== watch) return;
+		if (!diagnostics?.length) {
+			watch.retirementDiagnosticKey = undefined;
+			return;
+		}
+		const message = formatRetirementDiagnostics(diagnostics);
+		if (watch.retirementDiagnosticKey === message) return;
+		watch.retirementDiagnosticKey = message;
+		watch.ctx.ui.notify(`Factory ${factoryId}: checkout-hold / retirement diagnostics: ${message}.`, "warning");
 	};
 	const watchedFactories = new Map<string, FactoryWatch>();
 	let alertTimer: ReturnType<typeof setInterval> | undefined;
@@ -720,6 +734,7 @@ export default function (pi: ExtensionAPI) {
 					assertProjectTrusted(watch.ctx, piAgentDir(env, home), projectCwd);
 				},
 				onInspection: view => showFactory(watch, factoryId, view),
+				onRetirementDiagnostics: diagnostics => reportRetirementDiagnostics(watch, factoryId, diagnostics),
 				onLaunch: async launched => {
 					if (watchedFactories.get(factoryId) !== watch) return;
 					if (launched.restart) {
@@ -727,6 +742,9 @@ export default function (pi: ExtensionAPI) {
 						watch.ctx.ui.notify(`Factory ${factoryId} launched restart ${r.restart_seq}/${r.max_restarts} (${r.remaining_restarts} remaining) for FIFO input ${launched.input_id} as run ${launched.task_id} (bound ${launched.bound_version}; trigger: ${r.trigger}, from ${r.from_attempt_id}: ${r.reason}).`, "info");
 					} else {
 						watch.ctx.ui.notify(`Factory ${factoryId} launched FIFO input ${launched.input_id} as run ${launched.task_id} (bound ${launched.bound_version}).`, "info");
+					}
+					if (launched.retirement_diagnostics?.length) {
+						reportRetirementDiagnostics(watch, factoryId, launched.retirement_diagnostics);
 					}
 					try { await graphs.attach(launched.task_id, watch.ctx, service.status(launched.task_id, watch.ctx.cwd), { pruneFinished: true }); } catch { /* launch was durably committed */ }
 				},

@@ -593,6 +593,29 @@ export interface KeptCheckoutHold {
 }
 
 /** True when the checkout registry holds any surviving-writer lease for this run lacking both PID and process-group ID. */
+/** Read-only snapshot of run IDs currently holding a no-PID uncertain checkout lease for `projectCwd`. Returns undefined if the registry cannot be read so callers fail closed. */
+export function checkoutObservationNoPidHoldRunIds(projectCwd: string, registryDirectory?: string): ReadonlySet<string> | undefined {
+	let checkout: string;
+	try { checkout = checkoutIdentity(projectCwd); }
+	catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Set();
+		return undefined;
+	}
+	const path = registryPath(checkout, registryDirectory);
+	if (!pathEntryExists(path)) return new Set();
+	try {
+		const ids = new Set<string>();
+		for (const lease of readLeases(path)) {
+			if (lease.writer_may_survive === true && lease.pid === undefined && lease.process_group_id === undefined) {
+				ids.add(lease.run_id);
+			}
+		}
+		return ids;
+	} catch {
+		return undefined;
+	}
+}
+
 export function hasNoProcessIdUncertainHold(params: {
 	projectCwd: string;
 	sessionDir: string;

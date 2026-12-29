@@ -2687,6 +2687,16 @@ export async function recoverFactoryNodeHold(
 		const entry = matches[0]!;
 		const loop = manifest.review_plan ? reviewLoopFor(manifest.review_plan, entry.instance_id) : undefined;
 		const fallbackLoop = loop?.target === entry.instance_id && loop.fallback?.instance_id ? loop : undefined;
+		const attempt = attemptRecord(manifest, entry);
+		const holdRecoveredFile = join(manifest.session_dir, `${entry.instance_id}.hold-recovered.json`);
+		const needsNonLadderOutcome = (): boolean => {
+			if (entry.model_ladder?.length || loop || !attempt) return false;
+			if (existsSync(resultPath(manifest.session_dir, attempt.key))) return false;
+			const dispFile = dispositionPath(manifest.session_dir, attempt.key);
+			if (!existsSync(dispFile)) return true;
+			try { return parseDisposition(readJson<unknown>(dispFile), attempt.expected).state === "needs_attention"; }
+			catch { return false; }
+		};
 		let esc: EscalationRecord | undefined;
 		if (fallbackLoop) {
 			try {
@@ -2723,7 +2733,8 @@ export async function recoverFactoryNodeHold(
 			(succRecords.some(s => s.phase === "uncertain" && s.checkout_hold_settled) &&
 				((entry.model_ladder?.length && !readLadderFinal(manifest.session_dir, manifest.task_id, entry.instance_id)) ||
 					(loop && !readFinalization(manifest.session_dir, manifest.task_id, loop, loop.reviewer, manifest.topology, manifest.version)))) ||
-			(esc?.checkout_hold_settled && loop && !readFinalization(manifest.session_dir, manifest.task_id, loop, loop.reviewer, manifest.topology, manifest.version)),
+			(esc?.checkout_hold_settled && loop && !readFinalization(manifest.session_dir, manifest.task_id, loop, loop.reviewer, manifest.topology, manifest.version)) ||
+			(existsSync(holdRecoveredFile) && needsNonLadderOutcome()),
 		);
 		if (!hasUncertainHold && !hasUncertainSuccession && !hasUncertainEscalation && !hasUnfinishedRecovery) {
 			return {
@@ -2771,7 +2782,6 @@ export async function recoverFactoryNodeHold(
 			}
 		}
 		// Verify command/delegate local execution (process group / systemd scope) is stopped before releasing holds.
-		const attempt = attemptRecord(manifest, entry);
 		if (attempt && ownsLocalExecution(manifest, entry, attempt.key)) {
 			const graceMs = manifest.cancel_grace_ms ?? DEFAULT_CANCEL_GRACE_MS;
 			const stop = await stopLocalExecution(deps, manifest, entry, attempt.key, attempt.expected, graceMs);
@@ -2949,6 +2959,46 @@ export async function recoverFactoryNodeHold(
 				const failureExec = { state: "failed" as const, reason: recoveryReason, causes: [{ node_id: entry.node_id, state: "failed" as const, reason: recoveryReason }] };
 				const settleCfg = esc ? { ...rootCfg, instance_id: esc.fallback_instance_id, attempt_id: `${esc.fallback_instance_id}.${esc.fallback_attempt}` } : rootCfg;
 				settleReviewFailure(settleCfg, failureExec, undefined, { suppressCapacityEscalation: true });
+			}
+		} else if (!entry.model_ladder?.length && !loop) {
+			// Record a durable recovery marker so factory settlement suppresses automatic Restart (unknown effects).
+			atomicJson(holdRecoveredFile, {
+				version: 1,
+				run_id: manifest.task_id,
+				node_id: entry.node_id,
+				instance_id: entry.instance_id,
+				...(attempt?.attempt_id !== undefined ? { attempt_id: attempt.attempt_id } : {}),
+				reason: recoveryReason,
+				recovered_at: nowIso,
+			}, true);
+			if (attempt && !existsSync(resultPath(manifest.session_dir, attempt.key))) {
+				const dispFile = dispositionPath(manifest.session_dir, attempt.key);
+				if (!existsSync(dispFile)) {
+					atomicJson(
+						dispFile,
+						dispositionRecord({ ...entry, attempt_id: attempt.attempt_id, task_id: manifest.task_id }, "blocked", recoveryReason, [], nowIso),
+						true,
+					);
+				} else {
+					try {
+						const existing = parseDisposition(readJson<unknown>(dispFile), attempt.expected);
+						if (existing.state === "needs_attention") {
+							atomicJson(
+								dispFile,
+								dispositionRecord(
+									{ ...entry, attempt_id: attempt.attempt_id, task_id: manifest.task_id },
+									"blocked",
+									recoveryReason,
+									existing.causes,
+									nowIso,
+									existing.command_evidence,
+									existing.delegate_evidence,
+								),
+								true,
+							);
+						}
+					} catch { /* leave unreadable disposition untouched so settlement fails closed */ }
+				}
 			}
 		}
 		return {

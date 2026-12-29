@@ -399,6 +399,8 @@ export interface AttemptSummary {
 	clearance_eligibility?: ClearanceEligibility;
 	/** Set once an operator cleared the hold; separate from `settlement`, which keeps what the evidence said about execution. */
 	clearance?: ClearanceRecord;
+	/** True when a cleared or settled attempt still has a no-PID uncertain checkout hold in the observation registry. */
+	kept_checkout_hold?: boolean;
 	historical?: boolean;
 	/** Cancellation intent, resource closure, execution settlement and capacity release, each observed separately. */
 	settlement?: AttemptSettlement;
@@ -698,7 +700,7 @@ export interface FactoryOperationsOptions {
 
 export type ReleasedFactoryRun = { manifest: BootstrapManifest; definition: Definition; attempt_id: string; bound_version: string };
 export type NonReleaseEvidenceReader = Partial<Pick<BootstrapService, "validateFactoryNonReleaseEvidence" | "validateFactoryPreReleaseAbortAndExit">>;
-export type FactoryBootstrapService = NonReleaseEvidenceReader & Pick<BootstrapService, "prepareDefinition"> & Partial<Pick<BootstrapService, "prepareFromDefinition" | "launchFromDefinition" | "status" | "readPassiveStatus" | "defaultCoordinationPath" | "store" | "cancelFactoryRun" | "advanceFactoryRun" | "releaseFactoryCheckoutHolds" | "recoverFactoryNodeHold" | "settlementObservations" | "retryFactoryDelivery" | "directionObservation" | "directionRouting" | "directionExhaustions">>;
+export type FactoryBootstrapService = NonReleaseEvidenceReader & Pick<BootstrapService, "prepareDefinition"> & Partial<Pick<BootstrapService, "prepareFromDefinition" | "launchFromDefinition" | "status" | "readPassiveStatus" | "defaultCoordinationPath" | "store" | "cancelFactoryRun" | "advanceFactoryRun" | "releaseFactoryCheckoutHolds" | "checkoutObservationNoPidHoldRunIds" | "recoverFactoryNodeHold" | "settlementObservations" | "retryFactoryDelivery" | "directionObservation" | "directionRouting" | "directionExhaustions">>;
 
 export const MANAGER_TABLE_SQL = `
 	CREATE TABLE factory_managers (

@@ -9,6 +9,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { type CancelRecord } from "./cancellation.ts";
+import { checkoutObservationNoPidHoldRunIds as readCheckoutObservationNoPidHoldRunIds } from "./checkout-observation.ts";
 import { type LearnedConstraintsSummary } from "./constraints.ts";
 import { type FactoryKnowledgeSummary } from "./knowledge.ts";
 import { type PreviousRunReport } from "./restart-report.ts";
@@ -508,6 +509,10 @@ export class BootstrapService {
 
 	async releaseFactoryCheckoutHolds(taskId: string, cwd: string): Promise<{ kept: Array<{ node_id: string; instance_id: string; pid?: number; process_group_id?: number; reason: "writer_alive" | "process_group_alive" | "unverified_writer" }>; errors: string[] }> {
 		return releaseManagedCheckoutHolds(this.repairCleanupDeps(), taskId, cwd);
+	}
+
+	checkoutObservationNoPidHoldRunIds(cwd: string): ReadonlySet<string> | undefined {
+		return readCheckoutObservationNoPidHoldRunIds(cwd);
 	}
 
 	async recoverFactoryNodeHold(taskId: string, nodeId: string, gate: (manifest: BootstrapManifest) => void, cwd: string, signal?: AbortSignal): Promise<{ recovered: boolean; node_id: string; instance_id: string; settled_successions: number; kept_holds: Array<{ node_id: string; instance_id: string; pid?: number; process_group_id?: number; reason: "writer_alive" | "process_group_alive" | "unverified_writer" }>; reason: string }> {
