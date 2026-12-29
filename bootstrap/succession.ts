@@ -93,6 +93,8 @@ export interface SuccessionStateView extends SuccessionHostHandles {
 	cooperationGroup?: string;
 	/** Whether to persist a checkout hold record when committing/failing closed. */
 	holdCheckoutOnUncertain: boolean;
+	/** True when verified cleanup released any uncertain checkout hold for this succession. */
+	checkoutHoldSettled?: boolean;
 }
 
 export interface SuccessionAdapter {
@@ -180,7 +182,7 @@ function readRecordedWriterPid(dir: string, instanceId: string): { found: boolea
 }
 
 function ensureNodeCheckoutHold(manifest: BootstrapManifest, state: SuccessionStateView, writerMaySurvive = false): void {
-	if (!state.holdCheckoutOnUncertain || !state.cooperationGroup) return;
+	if (!state.holdCheckoutOnUncertain || !state.cooperationGroup || state.checkoutHoldSettled) return;
 	if (!writerMaySurvive && !shouldHoldCheckoutOnNormalSuccession(manifest, state.rootInstanceId)) return;
 	let pid: number | undefined;
 	let startTime: string | undefined;
@@ -898,7 +900,8 @@ function escalationToState(manifest: BootstrapManifest, loop: ReviewLoop, esc: E
 		pane_id: esc.pane_id,
 		terminal_id: esc.terminal_id,
 		error: esc.error,
-		holdCheckoutOnUncertain: isFailureTrigger,
+		cooperationGroup: nodeCooperationGroupForRoot(manifest.task_id, loop.target, manifest),
+		holdCheckoutOnUncertain: true,
 	};
 }
 
@@ -1082,6 +1085,7 @@ function nodeSuccessionToState(
 		error: record.error,
 		cooperationGroup: nodeCooperationGroupForRoot(manifest.task_id, record.root_instance_id, manifest),
 		holdCheckoutOnUncertain: true,
+		...(record.checkout_hold_settled ? { checkoutHoldSettled: true } : {}),
 	};
 }
 

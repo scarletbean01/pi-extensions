@@ -91,6 +91,8 @@ export interface SuccessionRecord {
 	pane_id?: string;
 	terminal_id?: string;
 	error?: string;
+	/** Set only by verified cleanup after releasing any checkout hold for an uncertain succession. */
+	checkout_hold_settled?: boolean;
 }
 
 /** Bound launch specification captured before launching a node-failure successor (no live substitution). */
@@ -309,6 +311,9 @@ export function parseSuccessionRecord(raw: unknown, expectedRunId?: string, expe
 	}
 	if (!validNonEmpty(raw.handoff_id) || !validNonEmpty(raw.committed_at) || !validNonEmpty(raw.updated_at)) {
 		throw new Error("Succession record missing handoff or timestamp fields");
+	}
+	if (raw.checkout_hold_settled !== undefined && typeof raw.checkout_hold_settled !== "boolean") {
+		throw new Error("Succession record invalid checkout_hold_settled");
 	}
 	const record = raw as unknown as SuccessionRecord;
 	const expectedDigest = successionOfferDigest(record);

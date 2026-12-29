@@ -943,3 +943,207 @@ test("builder same-rung failure, middle-node replacement, and fallback revision 
 		assert.ok(String(fbStart?.message?.content ?? "").includes(SHARED_CHECKOUT_REWRITE_NOTE), "FALLBACK REVISION ASSIGNMENT must carry shared-checkout rewrite note");
 	}
 });
+
+test("failed fencing on loop Persona fallback blocks checkout for all three triggers and reopens after real cleanup", async t => {
+	const { acquireCheckoutObservation } = await import("./checkout-observation.ts");
+	const probe = (cwd: string, id: string) => acquireCheckoutObservation({
+		projectCwd: cwd,
+		runId: `probe-${id}`,
+		nodeId: "probe",
+		instanceId: `probe-${id}`,
+		attemptId: `probe-${id}.1`,
+		mode: "shared",
+		waitMs: 150,
+	});
+
+	const cases = [
+		{ name: "ladder-failure", builderLines: ["models: m1 x1"], maxRevisions: undefined, trigger: "failure" as const },
+		{ name: "ladder-rejection", builderLines: ["models: m1 x1"], maxRevisions: undefined, trigger: "rejection" as const },
+		{ name: "single-model-rejection", builderLines: ["model: test-provider/helper"], maxRevisions: 1, trigger: "rejection" as const },
+	];
+
+	for (const tc of cases) {
+		await t.test(tc.name, async st => {
+			const f = serviceFixture(st, ["helper"]);
+			writeProjectConfig(f.cwd, { modelAliases: { m1: { model: "test-provider/cheap" } } });
+			writePersona(f.cwd, "builder", tc.builderLines);
+			writePersona(f.cwd, "reviewer", ["model: test-provider/helper"]);
+			writePersona(f.cwd, "fallback_p", ["model: test-provider/helper"]);
+
+			const manifest = await f.service.generate({
+				topology: "graph",
+				task: `Fallback fence fail ${tc.name}`,
+				project_cwd: f.cwd,
+				cleanup: "manual",
+				agents: [
+					{ node_id: "build", persona: "builder", write_paths: ["src/b/**"], sub_task: "Build" },
+					{
+						node_id: "review",
+						persona: "reviewer",
+						depends_on: ["build"],
+						sub_task: "Review",
+						decision: {
+							on_reject: "build",
+							...(tc.maxRevisions !== undefined ? { max_revisions: tc.maxRevisions } : {}),
+							field: "verdict",
+							approve: "approve",
+							reject: "reject",
+							structured_review: true,
+							fallback: { persona: "fallback_p" },
+						},
+					},
+				],
+			}, model);
+			const by = new Map(manifest.pane_manifest.map(e => [e.node_id, e]));
+			const loop = manifest.review_plan!.loops[0]!;
+			const bModel = tc.builderLines[0]!.includes("m1") ? "test-provider/cheap" : "test-provider/helper";
+			const b1 = workerFromConfig(st, join(manifest.session_dir, `${by.get("build")!.instance_id}.config.json`), makeModelOverrides(bModel));
+			const r1 = workerFromConfig(st, join(manifest.session_dir, `${by.get("review")!.instance_id}.config.json`), makeModelOverrides("test-provider/helper"));
+			await b1.start();
+			await r1.start();
+
+			let allowBuildClose = false;
+			f.onTabClose.set(by.get("build")!.tab_id!, async () => {
+				if (!allowBuildClose) throw new Error("old builder still alive");
+				markReadyExited(manifest.session_dir, by.get("build")!.instance_id);
+			});
+
+			assert.ok(await b1.beforeStart());
+			if (tc.trigger === "failure") {
+				await b1.complete({ status: "failure", summary: "builder failed last rung" });
+			} else {
+				await b1.complete({ status: "success", summary: "build 1" });
+				assert.ok(await r1.beforeStart(wakeFrom(b1, by.get("review")!.instance_id)));
+				await r1.complete({
+					status: "success",
+					summary: "reject 1",
+					outputs: { verdict: "reject", findings: [{ severity: "blocker", summary: "bad", requirement: "fix", evidence: "src/b/x.ts", resolution: "fix" }] },
+				});
+				if (tc.maxRevisions === 1) {
+					assert.ok(await b1.beforeStart(wakeFrom(r1, by.get("build")!.instance_id)));
+					await b1.complete({ status: "success", summary: "build 2" });
+					assert.ok(await r1.beforeStart(wakeFrom(b1, by.get("review")!.instance_id)));
+					await r1.complete({
+						status: "success",
+						summary: "reject 2 at limit",
+						outputs: { verdict: "reject", findings: [{ severity: "blocker", summary: "still bad", requirement: "fix", evidence: "src/b/x.ts", resolution: "fix" }] },
+					});
+				}
+			}
+
+			const configsBefore = f.configs.length;
+			const statusAfterFence = await f.service.statusWithCleanup(manifest.task_id, f.cwd);
+			assert.equal(statusAfterFence.agents.find(a => a.node_id === "build")?.execution, "needs_attention");
+			assert.equal(readEscalation(manifest.session_dir, manifest.task_id, loop)?.phase, "uncertain");
+			assert.equal(f.configs.length, configsBefore, "no fallback agent started on failed fence");
+
+			await assert.rejects(() => probe(f.cwd, `${tc.name}-blocked`), /Timed out waiting/, `failed fallback fence (${tc.name}) must block new shared admission`);
+
+			allowBuildClose = true;
+			await b1.shutdown("quit");
+			await r1.shutdown("quit");
+			markReadyExited(manifest.session_dir, by.get("build")!.instance_id);
+			markReadyExited(manifest.session_dir, by.get("review")!.instance_id);
+			markLeaseExited(f.cwd, manifest.session_dir, by.get("build")!.instance_id);
+			await f.service.cleanup(manifest.task_id, undefined, false, f.cwd);
+			(await probe(f.cwd, `${tc.name}-after`)).release();
+		});
+	}
+});
+
+test("same-run outside uncertain writer cleared by real cleanup stays settled across later loop advancement, while dead PID alone does not suppress hold", async t => {
+	const f = serviceFixture(t, ["helper"]);
+	writeProjectConfig(f.cwd, { modelAliases: { m1: { model: "test-provider/cheap" }, m2: { model: "test-provider/strong" } } });
+	writePersona(f.cwd, "builder", ["models: m1 x1, m2 x1"]);
+	writePersona(f.cwd, "reviewer", ["model: test-provider/helper"]);
+	writePersona(f.cwd, "outside", ["models: m1 x1, m2 x1"]);
+
+	const run = await f.service.generate({
+		topology: "graph",
+		task: "Same-run outside uncertain writer cleanup",
+		project_cwd: f.cwd,
+		cleanup: "manual",
+		agents: [
+			{ node_id: "build", persona: "builder", write_paths: ["src/b/**"], sub_task: "Build" },
+			{ node_id: "review", persona: "reviewer", depends_on: ["build"], sub_task: "Review", decision: { on_reject: "build", field: "verdict", approve: "approve", reject: "reject" } },
+			{ node_id: "outside", persona: "outside", write_paths: ["src/o/**"], sub_task: "Outside" },
+		],
+	}, model);
+	const by = new Map(run.pane_manifest.map(e => [e.node_id, e]));
+	const loop = run.review_plan!.loops[0]!;
+
+	let allowOutsideClose = false;
+	f.onTabClose.set(by.get("outside")!.tab_id!, async () => {
+		if (!allowOutsideClose) throw new Error("outside still running");
+		markReadyExited(run.session_dir, by.get("outside")!.instance_id);
+	});
+
+	const b1 = workerFromConfig(t, join(run.session_dir, `${by.get("build")!.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+	const r1 = workerFromConfig(t, join(run.session_dir, `${by.get("review")!.instance_id}.config.json`), makeModelOverrides("test-provider/helper"));
+	const out1 = workerFromConfig(t, join(run.session_dir, `${by.get("outside")!.instance_id}.config.json`), makeModelOverrides("test-provider/cheap"));
+	await b1.start();
+	await r1.start();
+	await out1.start();
+
+	assert.ok(await b1.beforeStart());
+	assert.ok(await out1.beforeStart());
+	await b1.complete({ status: "success", summary: "build 1" });
+	await out1.complete({ status: "failure", summary: "outside failed" });
+
+	await f.service.statusWithCleanup(run.task_id, f.cwd);
+	assert.equal(f.service.status(run.task_id).agents.find(a => a.node_id === "outside")?.execution, "needs_attention");
+
+	// Reviewer waits on uncertain outside writer.
+	const revPromise = r1.beforeStart(wakeFrom(b1, by.get("review")!.instance_id));
+	const revWait = await waitFor(() => {
+		const st = f.service.status(run.task_id).agents.find(a => a.node_id === "review");
+		return st?.checkout_wait_reason ? st : undefined;
+	}, "reviewer waiting on outside writer");
+	assert.ok(revWait.checkout_wait_reason!.includes(run.task_id));
+	assert.ok(revWait.checkout_wait_reason!.includes("outside"));
+
+	// Dead PID alone (without verified cleanup) must NOT suppress re-asserting the hold on statusWithCleanup.
+	markReadyExited(run.session_dir, by.get("outside")!.instance_id);
+	markLeaseExited(f.cwd, run.session_dir, by.get("outside")!.instance_id);
+	await f.service.statusWithCleanup(run.task_id, f.cwd);
+	assert.equal(
+		registryLeases(f.cwd).some(l => l.instance_id === by.get("outside")!.instance_id && l.writer_may_survive === true),
+		true,
+		"dead PID alone without verified cleanup must still re-assert the uncertain hold",
+	);
+
+	// Now perform real verified cleanup for the outside Node -> hold clears and reviewer proceeds.
+	allowOutsideClose = true;
+	await out1.shutdown("quit");
+	await f.service.cleanup(run.task_id, undefined, false, f.cwd, undefined, ["outside"]);
+	assert.equal(registryLeases(f.cwd).some(l => l.instance_id === by.get("outside")!.instance_id && l.writer_may_survive === true), false);
+	assert.ok(await revPromise, "reviewer must continue after verified cleanup");
+
+	// Reviewer rejects -> next statusWithCleanup advances builder's replacement AND must NOT bring outside's hold back!
+	await r1.complete({ status: "success", summary: "reject 1", outputs: { verdict: "reject" } });
+	await b1.shutdown("quit");
+	markReadyExited(run.session_dir, by.get("build")!.instance_id);
+	await f.service.statusWithCleanup(run.task_id, f.cwd);
+	assert.equal(
+		registryLeases(f.cwd).some(l => l.instance_id === by.get("outside")!.instance_id && l.writer_may_survive === true),
+		false,
+		"later succession advancement must not re-assert a hold settled by verified cleanup",
+	);
+
+	const bSucc = readNodeSuccessions(run.session_dir, run.task_id, by.get("build")!.instance_id)[0]!;
+	const b2 = workerFromConfig(t, join(run.session_dir, `${bSucc.successor_instance_id}.config.json`), makeModelOverrides("test-provider/strong"));
+	await b2.start();
+	const b2Start = await Promise.race([
+		b2.beforeStart(successionWake(run.session_dir, run.token, by.get("build")!.instance_id, bSucc.successor_attempt_id, bSucc)),
+		sleep(1500).then(() => "STALLED"),
+	]);
+	assert.notEqual(b2Start, "STALLED", "builder replacement must enter without stalling on cleared outside hold");
+	assert.ok(b2Start);
+	await b2.complete({ status: "success", summary: "build 2" });
+	assert.ok(await r1.beforeStart(wakeFrom(b2, by.get("review")!.instance_id)));
+	await r1.complete({ status: "success", summary: "approve 2", outputs: { verdict: "approve" } });
+	assert.deepEqual(requireReviewedBuilderAttempt(run.session_dir, run.task_id, loop, 2), {
+		attempt: 2,
+		instance: by.get("build")!.instance_id,
+	});
+});

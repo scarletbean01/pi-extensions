@@ -911,11 +911,11 @@ test("Finding 2: uncertain fallback with lanes and uncertain node_failure both r
 	// (a) review_fallback with Risk lanes
 	const fb = await setupFallbackRun(t, { lanes: true });
 	updateEscalation(fb.run.session_dir, fb.run.task_id, fb.loop, () => ({ phase: "launching" }));
-	await fb.f.service.statusWithCleanup(fb.run.task_id);
-	assert.equal(readEscalation(fb.run.session_dir, fb.run.task_id, fb.loop)?.phase, "uncertain");
 	await fb.review.shutdown("quit");
 	markAgentExited(fb.run.session_dir, fb.by.get("build")!.instance_id);
 	markAgentExited(fb.run.session_dir, fb.by.get("review")!.instance_id);
+	await fb.f.service.statusWithCleanup(fb.run.task_id);
+	assert.equal(readEscalation(fb.run.session_dir, fb.run.task_id, fb.loop)?.phase, "uncertain");
 	await fb.f.service.cleanup(fb.run.task_id);
 	const fbManifest = fb.f.service.store.load(fb.run.task_id, fb.f.cwd, true);
 	assert.equal(fbManifest.status, "cleaned");

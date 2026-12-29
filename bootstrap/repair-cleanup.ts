@@ -54,7 +54,7 @@ import {
 	type SteeringNoteRecord, type SteeringProjection, type SteeringRunContext,
 } from "./steering.ts";
 import { advanceAllSuccessions, needsAnySuccessionAdvance } from "./succession.ts";
-import { clearLaunchOwner, isLaunchOwnerAlive, readNodeSuccessions, successionOutcomeKey } from "./succession-store.ts";
+import { clearLaunchOwner, isLaunchOwnerAlive, readNodeSuccessions, successionOutcomeKey, updateNodeSuccession } from "./succession-store.ts";
 import { advanceModelLadders, finalizeCancelledLadderEntry } from "./ladder-runner.ts";
 import { activeClaimedRevisionAttempt, collectLadderAttempts, needsAnyLadderAdvance, readLadderFinal, readNodeCancelCause, resolveLadderNodeSpeaker } from "./ladder-state.ts";
 import { resolveLadderAttemptRecord, resolveLadderRootInstance } from "./ladder-speaker.ts";
@@ -574,14 +574,41 @@ export async function closeOwnedEntries(
 	if (!selectedErrors.length) {
 		try {
 			const fullClose = !subset && allClosed;
+			const closedRoots = new Set(selected.filter(entry => entry.status === "closed").map(entry => entry.instance_id));
+			const succRecords = !manifest.session_dir_removed ? readNodeSuccessions(manifest.session_dir, manifest.task_id) : [];
+			const subsetInstanceIds = [...new Set([
+				...closedRoots,
+				...succRecords
+					.filter(succ => closedRoots.has(succ.root_instance_id))
+					.flatMap(succ => [succ.predecessor_instance_id, succ.successor_instance_id]),
+			])];
 			// Closure scopes reconciliation; the registry still checks the original writer's liveness.
 			const kept = releaseCheckoutObservationRun({
 				projectCwd: manifest.project_cwd, runId: manifest.task_id, sessionDir: manifest.session_dir,
-				...(fullClose ? { releaseGroups: true, verifiedAllClosed: true } : { instanceIds: selected.filter(entry => entry.status === "closed").map(entry => entry.instance_id) }),
+				...(fullClose ? { releaseGroups: true, verifiedAllClosed: true } : { instanceIds: subsetInstanceIds }),
 			});
 			for (const hold of kept) {
 				const note = formatKeptHoldNote(hold);
 				if (!manifest.cleanup_notes.includes(note)) manifest.cleanup_notes.push(note);
+			}
+			if (!manifest.session_dir_removed) {
+				const readyStopped = (instanceId: string): boolean => {
+					const rdyFile = readyPath(manifest.session_dir, instanceId);
+					if (!pathEntryExists(rdyFile)) return true;
+					try { return !processAlive(parseWorkerReady(readJson<unknown>(rdyFile))); }
+					catch { return false; }
+				};
+				for (const succ of succRecords) {
+					if (succ.phase !== "uncertain" || succ.checkout_hold_settled) continue;
+					if (!closedRoots.has(succ.root_instance_id)) continue;
+					const stillHeld = kept.some(hold =>
+						hold.instance_id === succ.predecessor_instance_id || hold.instance_id === succ.successor_instance_id);
+					if (stillHeld) continue;
+					if (!readyStopped(succ.predecessor_instance_id) || !readyStopped(succ.successor_instance_id)) continue;
+					updateNodeSuccession(manifest.session_dir, manifest.task_id, succ.root_instance_id, succ.sequence, () => ({
+						checkout_hold_settled: true,
+					}));
+				}
 			}
 		} catch (error) { selectedErrors.push(`Checkout observation cleanup failed: ${errorMessage(error)}`); }
 	}
