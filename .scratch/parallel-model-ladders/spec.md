@@ -1,6 +1,6 @@
 # Run independent Model ladder branches in parallel
 
-Status: ready-for-agent. Decisions and test seams confirmed. See [ADR 0022](../../docs/adr/0022-separate-ladder-ownership-from-checkout-observation.md), [ADR 0020](../../docs/adr/0020-climb-a-persona-model-ladder-before-persona-fallback.md), and the [glossary](../../GLOSSARY.md).
+Status: done. Tickets 01 to 03 are implemented, reviewed and merged to `main`; the live-model tests are opt-in and were not run. See [ADR 0022](../../docs/adr/0022-separate-ladder-ownership-from-checkout-observation.md), [ADR 0020](../../docs/adr/0020-climb-a-persona-model-ladder-before-persona-fallback.md), and the [glossary](../../GLOSSARY.md).
 
 ## Problem Statement
 
