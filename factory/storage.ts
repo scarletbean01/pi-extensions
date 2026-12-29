@@ -676,6 +676,7 @@ export type LaunchResult = {
 		from_attempt_id: string;
 		from_task_id?: string;
 	};
+	retirement_diagnostics?: RetirementDiagnostic[];
 };
 export type ResumeResult = {
 	factory: Factory;

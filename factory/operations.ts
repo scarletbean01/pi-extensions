@@ -428,15 +428,22 @@ export function factoryOperations(
 			// Release capacity held by a run that has reliably settled before judging whether the head may launch; failure to settle never blocks the normal path.
 			return (async () => {
 				let settleNote: string | undefined;
+				let retirementDiagnostics: RetirementDiagnostic[] = [];
 				try {
 					const settled = await operate({ action: "settle_run", factory_id: request.factory_id, authority: request.authority, ...(request.assertAuthorityAndTrust ? { assertAuthority: () => request.assertAuthorityAndTrust!() } : {}) });
+					if (settled.retirement_diagnostics?.length) retirementDiagnostics = settled.retirement_diagnostics;
 					if (!settled.settled && settled.settlement) settleNote = `the held run was not released: ${settled.reason}`;
 				} catch (error) { settleNote = `pre-launch settlement failed: ${errorMessage(error)}`; }
 				try {
-					return await launchOrRetryFactory({ path, coordPath, bootstrap, atLaunchCommit }, request);
+					const launched = await launchOrRetryFactory({ path, coordPath, bootstrap, atLaunchCommit }, request);
+					return retirementDiagnostics.length > 0 ? { ...launched, retirement_diagnostics: retirementDiagnostics } : launched;
 				} catch (error) {
 					// Launch reports the real blocker; why the pre-launch settlement did not free capacity is kept as diagnostic context, never dropped.
-					if (settleNote && error instanceof Error) error.message += ` (${settleNote})`;
+					const diagNote = retirementDiagnostics.length > 0
+						? `checkout hold diagnostics: ${retirementDiagnostics.map(d => `${d.task_id}: ${d.reason}`).join("; ")}`
+						: undefined;
+					const notes = [settleNote, diagNote].filter(Boolean).join("; ");
+					if (notes && error instanceof Error) error.message += ` (${notes})`;
 					throw error;
 				}
 			})();

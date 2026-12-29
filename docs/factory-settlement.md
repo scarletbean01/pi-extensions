@@ -31,4 +31,6 @@ Resends one handoff that nothing has claimed to a verified live destination, und
 
 ### `retirement_diagnostics` on settlement, clearance, and takeover
 
-`settle_run` (including no-op `{ settled: false }` checks), `clear_hold`, and `takeover` include optional `retirement_diagnostics?: Array<{ attempt_id: string; task_id: string; reason: string }>` (omitted when empty) only when a terminally superseded `proven_not_released` attempt still has a `coord.managed_runs` row that failed structural/non-release verification and was kept rather than retired. Normal `proven_not_released` attempts waiting for retry are not reported.
+`settle_run` (including no-op `{ settled: false }` checks and unsettled retries), `clear_hold`, `launch` (from pre-launch settlement), and `takeover` include optional `retirement_diagnostics?: Array<{ attempt_id: string; task_id: string; reason: string }>` (omitted when empty) when either:
+- a terminally superseded `proven_not_released` attempt still has a `coord.managed_runs` row that failed structural/non-release verification and was kept rather than retired (normal `proven_not_released` attempts waiting for retry are not reported), or
+- post-commit checkout-hold retirement for a cleared/settled attempt with a no-PID uncertain hold (`never_ready` or `unusable_pgid`) kept the hold or failed to close a recorded terminal. When retrying no-PID hold retirement, `settle_run` and `clear_hold` close recorded root, succession, and fallback terminals via the Host before recording `factory-terminals-closed.json` and retiring the hold.

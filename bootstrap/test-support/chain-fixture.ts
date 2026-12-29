@@ -54,8 +54,10 @@ export function serviceFixture(t: test.TestContext, personas: Iterable<string> =
 	const closeTab = async (id: string) => {
 		const index = tabs.findIndex(tab => tab.tab_id === id || tab.pane_id === id);
 		if (index === -1) return;
-		const [tab] = tabs.splice(index, 1);
+		const tab = tabs[index]!;
 		await onTabClose.get(tab.tab_id)?.();
+		const currentIndex = tabs.findIndex(item => item.tab_id === tab.tab_id);
+		if (currentIndex !== -1) tabs.splice(currentIndex, 1);
 	};
 	let seq = 0;
 	const exec = async (_command: string, args: string[]): Promise<ExecResult> => {

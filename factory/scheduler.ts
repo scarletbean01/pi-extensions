@@ -22,12 +22,22 @@ export function createFactoryQueueScheduler(options: {
 			return inFlight ??= Promise.resolve().then(async () => {
 				let view = inspect();
 				if (view.deleted || view.factory.management !== "managed") return;
-				if (heldReleasedAttempt(view) && heldReleasedAttempt(view)?.settlement?.execution_settlement.state !== "settled") {
+				const held = heldReleasedAttempt(view);
+				if (held && held.settlement?.execution_settlement.state !== "settled") {
 					const adv = await factory({ action: "advance_run", factory_id: factoryId, authority, assertAuthority: options.assertAuthority });
 					if (adv.advanced) {
 						view = inspect();
 						if (view.deleted || view.factory.management !== "managed") return;
 					}
+				}
+				const heldNow = heldReleasedAttempt(view);
+				const hasPriorReleased = Boolean(heldNow && view.attempts.some(item =>
+					item.release_authorized && (item.state === "cleared" || item.state === "settled") && item.task_id !== heldNow.task_id,
+				));
+				if (heldNow && heldNow.settlement?.execution_settlement.state !== "settled" && hasPriorReleased && !view.uncertainty.length) {
+					await factory({ action: "settle_run", factory_id: factoryId, authority, assertAuthority: options.assertAuthority });
+					view = inspect();
+					if (view.deleted || view.factory.management !== "managed") return;
 				}
 				const heldFailed = view.attempts.find(item => !item.historical && item.state === "failed_before_release" && !item.release_authorized);
 				// Only enter the write transaction for failed_before_release when inspect's own check did not already see live nodes or missing markers.

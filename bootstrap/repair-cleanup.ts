@@ -57,24 +57,18 @@ import { advanceAllSuccessions, needsAnySuccessionAdvance } from "./succession.t
 import { clearLaunchOwner, isLaunchOwnerAlive, readNodeSuccessions, successionOutcomeKey, updateNodeSuccession } from "./succession-store.ts";
 import { advanceModelLadders, finalizeCancelledLadderEntry } from "./ladder-runner.ts";
 import { activeClaimedRevisionAttempt, collectLadderAttempts, needsAnyLadderAdvance, readLadderFinal, readNodeCancelCause, resolveLadderNodeSpeaker, writeLadderFinal } from "./ladder-state.ts";
+import { slotForNextAttempt } from "./model-ladder.ts";
 import { resolveLadderAttemptRecord, resolveLadderRootInstance } from "./ladder-speaker.ts";
 import { contradictoryAdmissionReason, currentAttempt, handoffClaimPath, handoffOfferPath, markHandoffQueued, parseHandoffOffer, sendViaUnixComs } from "./handoff.ts";
 import { inspectFactoryReleaseState } from "./factory-evidence.ts";
 import { verifyManagedBoundReviewPlan } from "./factory-requests.ts";
 import { effectiveDependencyPolicy, decideAdmission, executionFromResult } from "./outcomes.ts";
-import { hasNoProcessIdUncertainHold, hasUncertainCheckoutHoldForInstances, recordFactoryTerminalsClosed, releaseCheckoutObservationRun, type KeptCheckoutHold } from "./checkout-observation.ts";
+import { hasNoProcessIdUncertainHold, hasUncertainCheckoutHoldForInstances, readyProcessStopped, recordFactoryTerminalsClosed, releaseCheckoutObservationRun, type KeptCheckoutHold } from "./checkout-observation.ts";
 import { resolveRunnerCapabilities } from "./node-runner-capabilities.ts";
 
 import { executionState, stopExecution } from "./node-runner-scope.ts";
 
 const KEPT_HOLD_NOTE_PREFIX = "Checkout observation hold kept for ";
-
-function readyStoppedIn(sessionDir: string, instanceId: string): boolean {
-	const rdyFile = readyPath(sessionDir, instanceId);
-	if (!pathEntryExists(rdyFile)) return true;
-	try { return !processAlive(parseWorkerReady(readJson<unknown>(rdyFile))); }
-	catch { return false; }
-}
 
 function formatKeptHoldNote(hold: KeptCheckoutHold): string {
 	if (hold.reason === "writer_alive") {
@@ -84,6 +78,136 @@ function formatKeptHoldNote(hold: KeptCheckoutHold): string {
 		return `${KEPT_HOLD_NOTE_PREFIX}${hold.node_id} (${hold.instance_id}, process group ${hold.process_group_id} is still alive); run bootstrap_cleanup again once it exits`;
 	}
 	return `${KEPT_HOLD_NOTE_PREFIX}${hold.node_id} (${hold.instance_id}, writer stop could not be verified without pid evidence)`;
+}
+
+function formatFactoryKeptHoldNote(hold: KeptCheckoutHold): string {
+	if (hold.reason === "writer_alive") {
+		return `${KEPT_HOLD_NOTE_PREFIX}${hold.node_id} (${hold.instance_id}, pid ${hold.pid} is still alive); wait for it to exit and retry /factory recover-node or /factory settle`;
+	}
+	if (hold.reason === "process_group_alive") {
+		return `${KEPT_HOLD_NOTE_PREFIX}${hold.node_id} (${hold.instance_id}, process group ${hold.process_group_id} is still alive); stop the process group and retry /factory recover-node or /factory settle`;
+	}
+	return `${KEPT_HOLD_NOTE_PREFIX}${hold.node_id} (${hold.instance_id}, writer stop could not be verified without pid evidence); verify closure/removal of corrupt pgid records and retry /factory recover-node or /factory settle`;
+}
+
+async function closeRecordedEntryTerminal(
+	host: Host,
+	manifest: BootstrapManifest,
+	entry: AgentLaunch,
+	signal: AbortSignal | undefined,
+	discoveryContext: unknown,
+): Promise<{ closed: boolean; note?: string; error?: string }> {
+	if (entry.status === "closed" || entry.status === "planned") return { closed: false };
+	const caps = resolveRunnerCapabilities(entry);
+	if ((caps?.launch_mode ?? "host_terminal") !== "host_terminal") return { closed: true };
+	try {
+		const res = await host.closeNode({
+			run_id: manifest.task_id,
+			node_id: entry.node_id,
+			persona_name: entry.persona_name,
+			kind: entry.kind === "delegate" ? undefined : entry.kind,
+			instance_id: entry.instance_id,
+			label: entry.label,
+			tab_id: entry.tab_id,
+			pane_id: entry.pane_id,
+			terminal_id: entry.terminal_id,
+			host_ref: entry.host_ref,
+		}, signal, discoveryContext);
+		return { closed: true, ...(res.outcome === "already_gone" ? { note: res.note } : {}) };
+	} catch (error) {
+		return { closed: false, error: `${nodeLabel(entry)}: ${errorMessage(error)}` };
+	}
+}
+
+async function closeRecordedFallbackTerminal(
+	host: Host,
+	manifest: BootstrapManifest,
+	loop: ReviewLoop,
+	esc: EscalationRecord,
+	signal: AbortSignal | undefined,
+	discoveryContext: unknown,
+): Promise<{ note?: string; error?: string }> {
+	if (!esc.host_ref && !esc.tab_id && !esc.pane_id && !esc.terminal_id) return {};
+	try {
+		const res = await host.closeNode({
+			run_id: manifest.task_id,
+			node_id: loop.on_reject,
+			persona_name: esc.fallback_persona,
+			kind: "agent",
+			instance_id: esc.fallback_instance_id,
+			label: `${manifest.task_id}:${esc.fallback_instance_id}`,
+			tab_id: esc.tab_id,
+			pane_id: esc.pane_id,
+			terminal_id: esc.terminal_id,
+			host_ref: esc.host_ref,
+		}, signal, discoveryContext);
+		return res.outcome === "already_gone" ? { note: res.note } : {};
+	} catch (error) {
+		return { error: `${loop.on_reject} (${esc.fallback_persona}): ${errorMessage(error)}` };
+	}
+}
+
+async function closeRecordedSuccessionTerminal(
+	host: Host,
+	manifest: BootstrapManifest,
+	succ: ReturnType<typeof readNodeSuccessions>[number],
+	signal: AbortSignal | undefined,
+	discoveryContext: unknown,
+): Promise<{ note?: string; error?: string }> {
+	if (!succ.host_ref && !succ.tab_id && !succ.pane_id && !succ.terminal_id) return {};
+	try {
+		const res = await host.closeNode({
+			run_id: manifest.task_id,
+			node_id: succ.node_id,
+			persona_name: succ.successor_persona,
+			kind: "agent",
+			instance_id: succ.successor_instance_id,
+			label: `${manifest.task_id}:${succ.successor_instance_id}`,
+			tab_id: succ.tab_id,
+			pane_id: succ.pane_id,
+			terminal_id: succ.terminal_id,
+			host_ref: succ.host_ref,
+		}, signal, discoveryContext);
+		return res.outcome === "already_gone" ? { note: res.note } : {};
+	} catch (error) {
+		return { error: `${succ.node_id} (${succ.successor_instance_id}): ${errorMessage(error)}` };
+	}
+}
+
+function resolveRecoveredLadderPosition(params: {
+	manifest: BootstrapManifest;
+	entry: AgentLaunch;
+	rootInstanceId: string;
+	ladder: NonNullable<AgentLaunch["model_ladder"]>;
+	latestAttempt: number;
+	latestModel?: string;
+}): { rung_index: number; try_in_rung: number; model: string } {
+	const fallbackModel = params.latestModel ?? params.ladder[0]!.model;
+	try {
+		const collected = collectLadderAttempts({
+			sessionDir: params.manifest.session_dir,
+			runId: params.manifest.task_id,
+			nodeId: params.entry.node_id,
+			personaName: params.entry.persona_name,
+			rootInstanceId: params.rootInstanceId,
+			ladder: params.ladder,
+			hasReviewPlan: Boolean(params.manifest.review_plan),
+			reviewPlan: params.manifest.review_plan,
+			version: params.manifest.version,
+			runLockHeld: true,
+		});
+		const exact = collected.attempts.find(a => a.attempt === params.latestAttempt);
+		if (exact) return { rung_index: exact.rung_index, try_in_rung: exact.try_in_rung, model: exact.model };
+		const nextSlot = slotForNextAttempt(params.ladder, collected.attempts);
+		if (nextSlot) return { rung_index: nextSlot.rung_index, try_in_rung: nextSlot.try_in_rung, model: params.latestModel ?? nextSlot.rung.model };
+		const last = collected.attempts.at(-1);
+		if (last) return { rung_index: last.rung_index, try_in_rung: last.try_in_rung, model: params.latestModel ?? last.model };
+	} catch { /* fall back to matching rung index by model */ }
+	if (params.latestModel) {
+		const idx = params.ladder.findIndex(r => r.model === params.latestModel);
+		if (idx >= 0) return { rung_index: idx, try_in_rung: 1, model: params.latestModel };
+	}
+	return { rung_index: 0, try_in_rung: 1, model: fallbackModel };
 }
 
 const CLEANUP_SETTLE_HOLD_SLACK_MS = 250;
@@ -606,7 +730,7 @@ export async function closeOwnedEntries(
 					const stillHeld = kept.some(hold =>
 						hold.instance_id === succ.predecessor_instance_id || hold.instance_id === succ.successor_instance_id);
 					if (stillHeld) continue;
-					if (!readyStoppedIn(manifest.session_dir, succ.predecessor_instance_id) || !readyStoppedIn(manifest.session_dir, succ.successor_instance_id)) continue;
+					if (!readyProcessStopped(manifest.session_dir, succ.predecessor_instance_id) || !readyProcessStopped(manifest.session_dir, succ.successor_instance_id)) continue;
 					updateNodeSuccession(manifest.session_dir, manifest.task_id, succ.root_instance_id, succ.sequence, () => ({
 						checkout_hold_settled: true,
 					}));
@@ -2444,7 +2568,7 @@ export async function releaseFactoryCheckoutHolds(
 			}
 		}
 		for (const instanceId of instanceIds) {
-			if (!readyStoppedIn(manifest.session_dir, instanceId)) {
+			if (!readyProcessStopped(manifest.session_dir, instanceId)) {
 				errors.push(`Cannot verify terminal closed while ${instanceId} is alive or has unreadable readiness`);
 			}
 		}
@@ -2453,29 +2577,9 @@ export async function releaseFactoryCheckoutHolds(
 		const discoveryContext = host.createDiscoveryContext?.();
 		let manifestChanged = false;
 		for (const entry of manifest.pane_manifest) {
-			if (entry.status === "closed" || entry.status === "planned") continue;
-			const caps = resolveRunnerCapabilities(entry);
-			if ((caps?.launch_mode ?? "host_terminal") === "host_terminal") {
-				try {
-					await host.closeNode({
-						run_id: manifest.task_id,
-						node_id: entry.node_id,
-						persona_name: entry.persona_name,
-						kind: entry.kind === "delegate" ? undefined : entry.kind,
-						instance_id: entry.instance_id,
-						label: entry.label,
-						tab_id: entry.tab_id,
-						pane_id: entry.pane_id,
-						terminal_id: entry.terminal_id,
-						host_ref: entry.host_ref,
-					}, undefined, discoveryContext);
-				} catch (error) {
-					errors.push(`${nodeLabel(entry)}: ${errorMessage(error)}`);
-					continue;
-				}
-			}
-			entry.status = "closed";
-			manifestChanged = true;
+			const res = await closeRecordedEntryTerminal(host, manifest, entry, undefined, discoveryContext);
+			if (res.error) { errors.push(res.error); continue; }
+			if (res.closed) { entry.status = "closed"; manifestChanged = true; }
 		}
 		if (manifest.review_plan) {
 			for (const loop of manifest.review_plan.loops) {
@@ -2483,43 +2587,14 @@ export async function releaseFactoryCheckoutHolds(
 				let esc: EscalationRecord | undefined;
 				try { esc = readEscalation(manifest.session_dir, manifest.task_id, loop); }
 				catch (error) { errors.push(`${loop.fallback.instance_id}: ${errorMessage(error)}`); continue; }
-				if (!esc || (!esc.host_ref && !esc.tab_id && !esc.pane_id && !esc.terminal_id)) continue;
-				try {
-					await host.closeNode({
-						run_id: manifest.task_id,
-						node_id: loop.on_reject,
-						persona_name: esc.fallback_persona,
-						kind: "agent",
-						instance_id: esc.fallback_instance_id,
-						label: `${manifest.task_id}:${esc.fallback_instance_id}`,
-						tab_id: esc.tab_id,
-						pane_id: esc.pane_id,
-						terminal_id: esc.terminal_id,
-						host_ref: esc.host_ref,
-					}, undefined, discoveryContext);
-				} catch (error) {
-					errors.push(`${loop.on_reject} (${esc.fallback_persona}): ${errorMessage(error)}`);
-				}
+				if (!esc) continue;
+				const res = await closeRecordedFallbackTerminal(host, manifest, loop, esc, undefined, discoveryContext);
+				if (res.error) errors.push(res.error);
 			}
 		}
 		for (const succ of succRecords) {
-			if (!succ.host_ref && !succ.tab_id && !succ.pane_id && !succ.terminal_id) continue;
-			try {
-				await host.closeNode({
-					run_id: manifest.task_id,
-					node_id: succ.node_id,
-					persona_name: succ.successor_persona,
-					kind: "agent",
-					instance_id: succ.successor_instance_id,
-					label: `${manifest.task_id}:${succ.successor_instance_id}`,
-					tab_id: succ.tab_id,
-					pane_id: succ.pane_id,
-					terminal_id: succ.terminal_id,
-					host_ref: succ.host_ref,
-				}, undefined, discoveryContext);
-			} catch (error) {
-				errors.push(`${succ.node_id} (${succ.successor_instance_id}): ${errorMessage(error)}`);
-			}
+			const res = await closeRecordedSuccessionTerminal(host, manifest, succ, undefined, discoveryContext);
+			if (res.error) errors.push(res.error);
 		}
 		if (errors.length > 0) return { kept: [], errors };
 		if (manifestChanged) deps.store.save(manifest);
@@ -2673,7 +2748,7 @@ export async function recoverFactoryNodeHold(
 			}
 		}
 		for (const instanceId of subsetInstanceIds) {
-			if (!readyStoppedIn(manifest.session_dir, instanceId)) {
+			if (!readyProcessStopped(manifest.session_dir, instanceId)) {
 				const rdyFile = readyPath(manifest.session_dir, instanceId);
 				let pid: number | undefined;
 				try {
@@ -2695,65 +2770,35 @@ export async function recoverFactoryNodeHold(
 				};
 			}
 		}
+		// Verify command/delegate local execution (process group / systemd scope) is stopped before releasing holds.
+		const attempt = attemptRecord(manifest, entry);
+		if (attempt && ownsLocalExecution(manifest, entry, attempt.key)) {
+			const graceMs = manifest.cancel_grace_ms ?? DEFAULT_CANCEL_GRACE_MS;
+			const stop = await stopLocalExecution(deps, manifest, entry, attempt.key, attempt.expected, graceMs);
+			if (!stop.verifiedDead) {
+				return {
+					recovered: false,
+					node_id: entry.node_id,
+					instance_id: entry.instance_id,
+					settled_successions: 0,
+					kept_holds: [{ node_id: entry.node_id, instance_id: entry.instance_id, reason: "unverified_writer" }],
+					reason: stop.reason ?? `${entry.node_id} local execution could not be verified stopped`,
+				};
+			}
+		}
 		gate(manifest);
 		const host = deps.hostForManifest(manifest);
 		const discoveryContext = host.createDiscoveryContext?.();
 		const closeErrors: string[] = [];
-		const caps = resolveRunnerCapabilities(entry);
-		if (entry.status !== "closed" && entry.status !== "planned" && (caps?.launch_mode ?? "host_terminal") === "host_terminal") {
-			try {
-				await host.closeNode({
-					run_id: manifest.task_id,
-					node_id: entry.node_id,
-					persona_name: entry.persona_name,
-					kind: entry.kind === "delegate" ? undefined : entry.kind,
-					instance_id: entry.instance_id,
-					label: entry.label,
-					tab_id: entry.tab_id,
-					pane_id: entry.pane_id,
-					terminal_id: entry.terminal_id,
-					host_ref: entry.host_ref,
-				}, signal, discoveryContext);
-			} catch (error) {
-				closeErrors.push(`${nodeLabel(entry)}: ${errorMessage(error)}`);
-			}
-		}
-		if (esc && (esc.host_ref || esc.tab_id || esc.pane_id || esc.terminal_id)) {
-			try {
-				await host.closeNode({
-					run_id: manifest.task_id,
-					node_id: entry.node_id,
-					persona_name: esc.fallback_persona,
-					kind: "agent",
-					instance_id: esc.fallback_instance_id,
-					label: `${manifest.task_id}:${esc.fallback_instance_id}`,
-					tab_id: esc.tab_id,
-					pane_id: esc.pane_id,
-					terminal_id: esc.terminal_id,
-					host_ref: esc.host_ref,
-				}, signal, discoveryContext);
-			} catch (error) {
-				closeErrors.push(`${entry.node_id} (${esc.fallback_persona}): ${errorMessage(error)}`);
-			}
+		const rootClose = await closeRecordedEntryTerminal(host, manifest, entry, signal, discoveryContext);
+		if (rootClose.error) closeErrors.push(rootClose.error);
+		if (esc && fallbackLoop) {
+			const fbClose = await closeRecordedFallbackTerminal(host, manifest, fallbackLoop, esc, signal, discoveryContext);
+			if (fbClose.error) closeErrors.push(fbClose.error);
 		}
 		for (const succ of succRecords) {
-			if (!succ.host_ref && !succ.tab_id && !succ.pane_id && !succ.terminal_id) continue;
-			try {
-				await host.closeNode({
-					run_id: manifest.task_id,
-					node_id: succ.node_id,
-					persona_name: succ.successor_persona,
-					kind: "agent",
-					instance_id: succ.successor_instance_id,
-					label: `${manifest.task_id}:${succ.successor_instance_id}`,
-					tab_id: succ.tab_id,
-					pane_id: succ.pane_id,
-					terminal_id: succ.terminal_id,
-					host_ref: succ.host_ref,
-				}, signal, discoveryContext);
-			} catch (error) {
-				closeErrors.push(`${succ.node_id} (${succ.successor_instance_id}): ${errorMessage(error)}`);
-			}
+			const succClose = await closeRecordedSuccessionTerminal(host, manifest, succ, signal, discoveryContext);
+			if (succClose.error) closeErrors.push(succClose.error);
 		}
 		if (closeErrors.length > 0) {
 			return {
@@ -2780,7 +2825,7 @@ export async function recoverFactoryNodeHold(
 				instance_id: entry.instance_id,
 				settled_successions: 0,
 				kept_holds: kept,
-				reason: `Checkout observation hold kept for ${entry.node_id}: ${kept.map(formatKeptHoldNote).join("; ")}`,
+				reason: `Checkout observation hold kept for ${entry.node_id}: ${kept.map(formatFactoryKeptHoldNote).join("; ")}`,
 			};
 		}
 		if (entry.status !== "closed" && entry.status !== "planned") {
@@ -2807,6 +2852,14 @@ export async function recoverFactoryNodeHold(
 			const lastInstanceId = latestRootSucc?.successor_instance_id ?? entry.instance_id;
 			const lastAttemptId = latestRootSucc?.successor_attempt_id ?? (manifest.review_plan ? `${entry.instance_id}.1` : (entry.attempt_id ?? `${entry.instance_id}.1`));
 			const lastKey = manifest.review_plan ? lastAttemptId : lastInstanceId;
+			const pos = resolveRecoveredLadderPosition({
+				manifest,
+				entry,
+				rootInstanceId: entry.instance_id,
+				ladder: entry.model_ladder,
+				latestAttempt: lastAttempt,
+				latestModel: latestRootSucc?.successor_model ?? entry.expected_model,
+			});
 			writeLadderFinal(manifest.session_dir, {
 				version: 1,
 				run_id: manifest.task_id,
@@ -2817,9 +2870,9 @@ export async function recoverFactoryNodeHold(
 				last_instance_id: lastInstanceId,
 				last_attempt_id: lastAttemptId,
 				last_key: lastKey,
-				last_model: latestRootSucc?.successor_model ?? entry.expected_model ?? entry.persona_name,
-				last_rung_index: 0,
-				last_try_in_rung: 1,
+				last_model: pos.model,
+				last_rung_index: pos.rung_index,
+				last_try_in_rung: pos.try_in_rung,
 				reason: recoveryReason,
 				finalized_at: nowIso,
 			}, true);
@@ -2830,6 +2883,14 @@ export async function recoverFactoryNodeHold(
 			const fbAtt = latestFbSucc ? attemptNumber(latestFbSucc.successor_attempt_id) : esc.fallback_attempt;
 			const fbInst = latestFbSucc?.successor_instance_id ?? esc.fallback_instance_id;
 			const fbAttId = latestFbSucc?.successor_attempt_id ?? `${esc.fallback_instance_id}.${fbAtt}`;
+			const pos = resolveRecoveredLadderPosition({
+				manifest,
+				entry,
+				rootInstanceId: esc.fallback_instance_id,
+				ladder: fallbackLoop.fallback.model_ladder,
+				latestAttempt: fbAtt,
+				latestModel: latestFbSucc?.successor_model ?? esc.fallback_model,
+			});
 			writeLadderFinal(manifest.session_dir, {
 				version: 1,
 				run_id: manifest.task_id,
@@ -2840,9 +2901,9 @@ export async function recoverFactoryNodeHold(
 				last_instance_id: fbInst,
 				last_attempt_id: fbAttId,
 				last_key: manifest.review_plan ? fbAttId : fbInst,
-				last_model: latestFbSucc?.successor_model ?? esc.fallback_model ?? esc.fallback_persona,
-				last_rung_index: 0,
-				last_try_in_rung: 1,
+				last_model: pos.model,
+				last_rung_index: pos.rung_index,
+				last_try_in_rung: pos.try_in_rung,
 				reason: recoveryReason,
 				finalized_at: nowIso,
 			}, true);

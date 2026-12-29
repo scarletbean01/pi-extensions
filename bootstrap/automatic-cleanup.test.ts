@@ -251,7 +251,12 @@ test("automatic cleanup records closure errors, stops automatic retries, and all
 	for (const agent of f.nodes.values()) await agent.complete(success);
 	const tabId = f.run.pane_manifest[0].tab_id!;
 	const shutdown = f.onTabClose.get(tabId)!;
-	f.onTabClose.set(tabId, async () => { await shutdown(); throw new Error("Lost close acknowledgement"); });
+	f.onTabClose.set(tabId, async () => {
+		await shutdown();
+		f.onTabClose.delete(tabId);
+		await f.closeTab(tabId);
+		throw new Error("Lost close acknowledgement");
+	});
 	const first = await f.service.statusWithCleanup(f.run.task_id);
 	assert.equal(first.manifest.phase, "cleanup-incomplete");
 	assert.match(formatAutomaticCleanup(first.manifest)!, /Retry with bootstrap_cleanup:[\s\S]*Lost close acknowledgement/);

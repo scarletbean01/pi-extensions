@@ -182,6 +182,19 @@ export function recordFactoryTerminalsClosed(params: {
 	atomicJson(join(params.sessionDir, FACTORY_TERMINALS_CLOSED_FILE), record, true);
 }
 
+/** True when the recorded `.ready.json` for `instanceId` is absent or refers to an exited process. Returns false when alive or unreadable. */
+export function readyProcessStopped(sessionDir: string, instanceId: string): boolean {
+	const rdyFile = join(sessionDir, `${instanceId}.ready.json`);
+	if (!pathEntryExists(rdyFile)) return true;
+	try {
+		const ready = readRegularJsonNoSymlink<{ pid?: unknown; start_time?: unknown }>(rdyFile, "checkout observation worker ready");
+		if (typeof ready.pid !== "number" || !Number.isInteger(ready.pid)) return false;
+		return !processAlive({ pid: ready.pid, ...(typeof ready.start_time === "string" ? { start_time: ready.start_time } : {}) });
+	} catch {
+		return false;
+	}
+}
+
 function factoryAllTerminalsVerifiedClosed(record: CheckoutLeaseRecord, cfg: WorkerConfig): boolean {
 	try {
 		const markerPath = join(cfg.session_dir, FACTORY_TERMINALS_CLOSED_FILE);
@@ -220,11 +233,7 @@ function factoryAllTerminalsVerifiedClosed(record: CheckoutLeaseRecord, cfg: Wor
 		}
 		for (const instanceId of instanceIds) {
 			if (!closedSet.has(instanceId)) return false;
-			const rdyFile = join(cfg.session_dir, `${instanceId}.ready.json`);
-			if (!pathEntryExists(rdyFile)) continue;
-			const ready = readRegularJsonNoSymlink<{ pid?: unknown; start_time?: unknown }>(rdyFile, "checkout observation worker ready");
-			if (typeof ready.pid !== "number" || !Number.isInteger(ready.pid)) return false;
-			if (processAlive({ pid: ready.pid, ...(typeof ready.start_time === "string" ? { start_time: ready.start_time } : {}) })) return false;
+			if (!readyProcessStopped(cfg.session_dir, instanceId)) return false;
 		}
 		return true;
 	} catch {
