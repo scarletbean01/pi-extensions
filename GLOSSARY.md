@@ -385,8 +385,16 @@ A human-declared, named verification command a reviewer may run during constrain
 _Avoid_: Test gate, auto-validation
 
 **Write scope**:
-The repository paths a **Node** is authorized to modify during an **Attempt**, checked mechanically against observed working-tree changes and distinct from advisory writer serialization.
+The repository paths a **Node** is authorized to modify during an **Attempt**, checked mechanically against observed working-tree changes and distinct from **Write-path ownership**.
 _Avoid_: File lock, sandbox, ownership (for mechanical path enforcement)
+
+**Write-path ownership**:
+The advisory reservation that keeps **Nodes** with overlapping declared write paths from working at the same time. It orders participating writers; it neither enforces **Write scope** nor proves who made a change.
+_Avoid_: Write scope, sandbox, checkout lock
+
+**Checkout observation**:
+The working-tree observation used to assess **Write scope** for an **Attempt** or a **Risk lane** for a **Loop body**. Shared observation can overlap, leaving the changes unattributed; exclusive observation keeps other participating work out of the observation window.
+_Avoid_: Write-path ownership, filesystem sandbox
 
 **Factory blueprint**:
 A reusable starter plan and **Persona** set used to pre-populate a draft before publishing an immutable **Factory definition version** for a **Software factory**. It is either bundled with the extension or supplied by the user in a project or global `factory/templates` folder, and is chosen by name; a more local source shadows a less local one of the same name.
