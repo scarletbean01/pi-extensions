@@ -3714,6 +3714,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 						const isReviewingFallback = Boolean(activeEscForReview && attempt >= activeEscForReview.fallback_attempt);
 						const targetRootForReview = isReviewingFallback && loop.fallback?.instance_id ? loop.fallback.instance_id : loop.target;
 						let exhausted: string | undefined;
+						let exhaustedCappedBy: string | undefined;
 						if (verdict === "reject") {
 							const builderLadder = evaluateBuilderRejectionStep({
 								sessionDir: config.session_dir,
@@ -3729,11 +3730,14 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 								const bStep = builderLadder.step;
 								if (bStep.action === "continue_in_session") {
 									exhausted = await reserveRevision(config.session_dir, config.task_id, config.review_plan!, loop, attempt + 1, Boolean(config.factory_managed), { builderTriesRemaining: builderLadder.remainingTries });
+									if (exhausted === revisionExhaustionReason(loop, "run_budget")) exhaustedCappedBy = "max_total_attempts";
 								} else if (bStep.action === "next_rung" || bStep.action === "fresh_same_rung") {
 									exhausted = await reserveRevision(config.session_dir, config.task_id, config.review_plan!, loop, attempt + 1, Boolean(config.factory_managed), { builderTriesRemaining: builderLadder.remainingTries });
 									if (!exhausted) {
 										// Fresh builder agent will be launched by the dispatcher; do NOT send feedback to the parked agent.
 										suppressHandoff = true;
+									} else if (exhausted === revisionExhaustionReason(loop, "run_budget")) {
+										exhaustedCappedBy = "max_total_attempts";
 									}
 								} else if (bStep.action === "persona_fallback" && loop.fallback?.instance_id && !isReviewingFallback) {
 									const fbInstance = loop.fallback.instance_id;
@@ -3774,6 +3778,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 									}
 								} else if (bStep.action === "finished") {
 									exhausted = bStep.reason;
+									exhaustedCappedBy = bStep.capped_by;
 								} else if (bStep.action === "needs_attention") {
 									suppressHandoff = true;
 								}
@@ -3828,6 +3833,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 									finalOutcome: loop.on_exhausted === "failed" ? "failure" : "exhausted",
 									reason: exhausted,
 									version: config.version,
+									cappedBy: exhaustedCappedBy,
 									...(isReviewingFallback ? { targetRootOverride: targetRootForReview } : {}),
 								});
 								suppressHandoff = true;

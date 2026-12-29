@@ -661,3 +661,150 @@ export function appendFallbackToLadderHistory(
 		usage_unavailable_by_reason: unavailByReason,
 	};
 }
+
+/**
+ * Whether a finalized ladder record represents a used-up ladder that must raise an exhaustion
+ * request and block automatic factory Restart.
+ *
+ * - A ladder cut short by a run-wide cap (`capped_by`) is always treated as used up.
+ * - A ladder that ended because every rung, or the last remaining one, was unreachable
+ *   (`ended_unreachable` without `capped_by`) is NOT used up: Restart applies as normal.
+ * - A ladder used up with an uncapped standing `partial` is treated as used up when the run
+ *   ended `failed` or `blocked` (e.g., blocking a dependent that requires success).
+ */
+export function isLadderExhaustionFinal(
+	final: {
+		final_outcome: string;
+		ended_unreachable?: boolean;
+		capped_by?: string;
+	},
+	options?: { runFailedOrBlocked?: boolean },
+): boolean {
+	if (final.final_outcome === "success" || final.final_outcome === "cancelled" || final.final_outcome === "blocked") {
+		return false;
+	}
+	if (final.capped_by) return true;
+	if (final.ended_unreachable) return false;
+	if (final.final_outcome === "partial") return options?.runFailedOrBlocked === true;
+	return final.final_outcome === "failure" || final.final_outcome === "exhausted";
+}
+
+/**
+ * Whether a finalization `exhausted.reason` text is one produced by `decideLadderStep`
+ * or `ladder-runner.ts` for a model ladder.
+ */
+export function isLadderExhaustionReason(reason: string): boolean {
+	return reason.startsWith("Model ladder exhausted")
+		|| reason.startsWith("Model ladder cut short by ")
+		|| reason.startsWith("Ladder cut short by ")
+		|| reason.startsWith("Model ladder ended after ")
+		|| /^All \d+ ladder rung\(s\) skipped as unreachable\b/.test(reason);
+}
+
+function truncateText(text: string, maxLen: number): string {
+	const cleaned = text.replace(/\0/g, "").replace(/\s+/g, " ").trim();
+	if (cleaned.length <= maxLen) return cleaned;
+	return `${cleaned.slice(0, Math.max(0, maxLen - 1)).trimEnd()}…`;
+}
+
+/** Summarize what each rung of a ladder tried, in rung order (bounded, deterministic). */
+export function formatLadderRungSummary(
+	ladder: readonly ResolvedModelRung[],
+	attempts: readonly LadderAttemptRecord[],
+): string {
+	if (ladder.length === 0) return "";
+	const { usedByRung, skipped } = advanceStats(ladder, attempts);
+	const parts: string[] = [];
+	for (let i = 0; i < ladder.length; i++) {
+		const rung = ladder[i]!;
+		const used = usedByRung[i] ?? 0;
+		const tryWord = rung.tries === 1 ? "try" : "tries";
+		const rungAttempts = attempts.filter(att => att.rung_index === i);
+		const modelLabel = rung.thinking ? `${rung.model}:${rung.thinking}` : rung.model;
+		if (skipped.has(i)) {
+			const cause = rungAttempts.find(att => att.outcome === "unreachable" && att.model_failure_cause)?.model_failure_cause;
+			const causeNote = cause ? `, ${cause}` : "";
+			parts.push(`rung ${i + 1}/${ladder.length} ${modelLabel}: skipped as unreachable (${used}/${rung.tries} ${tryWord}${causeNote})`);
+			continue;
+		}
+		if (used === 0) {
+			parts.push(`rung ${i + 1}/${ladder.length} ${modelLabel}: 0/${rung.tries} ${tryWord} (not run)`);
+			continue;
+		}
+		let failed = 0;
+		let rejected = 0;
+		let partial = 0;
+		let stopped = 0;
+		for (const att of rungAttempts) {
+			if (att.outcome === "rejected") rejected++;
+			else if (att.outcome === "stopped_for_attention") stopped++;
+			else if (att.outcome === "unsuccessful") {
+				if (att.status === "partial") partial++;
+				else failed++;
+			}
+		}
+		const details: string[] = [];
+		if (failed > 0) details.push(`${failed} failed`);
+		if (rejected > 0) details.push(`${rejected} rejected`);
+		if (partial > 0) details.push(`${partial} partial`);
+		if (stopped > 0) details.push(`${stopped} stopped`);
+		parts.push(`rung ${i + 1}/${ladder.length} ${modelLabel}: ${used}/${rung.tries} ${tryWord}${details.length ? ` (${details.join(", ")})` : ""}`);
+	}
+	return parts.join("; ");
+}
+
+/** Build the operator-facing copy for a used-up model ladder exhaustion request (bounded for SQLite request storage). */
+export function buildLadderExhaustionCopy(params: {
+	runId: string;
+	nodeId: string;
+	rootInstanceId: string;
+	ladder: readonly ResolvedModelRung[];
+	attempts: readonly LadderAttemptRecord[];
+	final: {
+		final_outcome: string;
+		reason: string;
+		capped_by?: string;
+		unreachable_models?: string[];
+	};
+	reviewKey?: string;
+	onExhausted: "needs_attention" | "failed";
+}): {
+	question: string;
+	reason: string;
+	evidence: string[];
+	exhaustion: { blocked_by: "loop_limit" | "run_budget"; on_exhausted: "needs_attention" | "failed" };
+} {
+	const { runId, nodeId, rootInstanceId, ladder, attempts, final, reviewKey, onExhausted } = params;
+	const rungSummary = formatLadderRungSummary(ladder, attempts);
+	const question = truncateText(
+		`Node ${nodeId} used up its model ladder. What should happen next?`,
+		500,
+	);
+	const reasonParts = [
+		rungSummary ? `Node ${nodeId}: ${rungSummary}` : `Node ${nodeId} used up its model ladder`,
+		final.capped_by ? `cut short by ${final.capped_by}` : undefined,
+		final.reason ? truncateText(final.reason, 400) : undefined,
+		`plan on_exhausted: ${onExhausted}.`,
+	].filter((p): p is string => Boolean(p));
+	const reason = truncateText(reasonParts.join("; "), 1900);
+	const evidence: string[] = [
+		truncateText(
+			`Run ${runId}, node ${nodeId} (${rootInstanceId}), ladder ${final.final_outcome}${reviewKey ? `, finalized review ${reviewKey}` : ""}`,
+			490,
+		),
+	];
+	if (rungSummary) evidence.push(truncateText(`Rungs: ${rungSummary}`, 490));
+	if (final.capped_by) evidence.push(truncateText(`Cut short by ${final.capped_by}`, 490));
+	if (final.unreachable_models?.length) {
+		evidence.push(truncateText(`Skipped unreachable model(s): ${final.unreachable_models.join(", ")}`, 490));
+	}
+	return {
+		question,
+		reason,
+		evidence,
+		exhaustion: {
+			blocked_by: final.capped_by ? "run_budget" : "loop_limit",
+			on_exhausted: onExhausted,
+		},
+	};
+}

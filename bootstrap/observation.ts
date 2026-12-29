@@ -59,7 +59,12 @@ import {
 	readEscalation, readFinalization, readLoopTransition, revisionCapacity, revisionExhaustionReason,
 	revisionReserved, reviewLoopFor, reviewRoutes, reviewVerdict, type EscalationRecord, type ReviewLoop,
 } from "./review-loop.ts";
-import { requireReviewedBuilderAttempt, reviewAttemptForBuilder, reviewMemberAttempt, reviewMemberInputAttempt } from "./review-pairing.ts";
+import {
+	buildLadderExhaustionView, definitionHasAnyLadder, hasBoundModelLadder,
+	hasLadderCandidateInDir, readLoopBuilderLadderEvidence, readSafeLadderEvidence,
+} from "./ladder-exhaustion.ts";
+import { isLadderExhaustionReason } from "./model-ladder.ts";
+import { requireReviewedBuilderAttempt, reviewedBuilderAttempt, reviewAttemptForBuilder, reviewMemberAttempt, reviewMemberInputAttempt } from "./review-pairing.ts";
 import {
 	assertNoSymlinkPath, assertSimpleIdentifier, assertTaskId, commandProcessGroupPath,
 	coordAnchorPath, coordMetaRecordDigest, dependencyPolicyOf, dispositionPath, errorMessage,
@@ -3910,10 +3915,12 @@ function hasExhaustionCandidate(taskId: string, cwd: string, definition: BoundDi
 	assertTaskId(taskId);
 	const dir = join(cwd, ".pi", "agent-sessions", taskId);
 	const reviewers = definition.agents.flatMap(({ node, decision }, i) => decision ? [{ instance: instanceForNode(node.node_id, i), decision }] : []);
-	if (!reviewers.length) return false;
+	const hasAnyLadder = definitionHasAnyLadder(definition);
+	if (!reviewers.length && !hasAnyLadder) return false;
 	assertNoSymlinkPath(dir);
 	// Missing directories are not proof that no request exists.
 	const files = new Set(readdirSync(dir));
+	if (hasAnyLadder && hasLadderCandidateInDir(files)) return true;
 	for (const { instance, decision } of reviewers) {
 		if (files.has(`${instance}.finalize.json`)) {
 			const path = finalizePath(dir, instance);
@@ -3959,13 +3966,60 @@ export function directionExhaustions(
 	}
 	const dir = manifest.session_dir;
 	verifyBoundReviewPlan(definition, manifest.review_plan, manifest.pane_manifest);
-	return definition.agents.flatMap(({ node, decision }) => {
-		if (!decision) return [];
+	const results: DirectionRequestView[] = [];
+	const handledLadderRoots = new Set<string>();
+	const emittedRequestIds = new Set<string>();
+	const isLadderLoop = (loop: ReviewLoop) =>
+		loop.builder_ladder_tries !== undefined || Boolean(loop.fallback?.model_ladder?.length) || Boolean(loop.member_ladders?.length);
+
+	for (const { node, decision } of definition.agents) {
+		if (!decision) continue;
 		const entry = manifest.pane_manifest.find(item => item.node_id === node.node_id);
 		if (!entry) throw new Error(`Missing decision ${node.node_id} in the run roster`);
 		const loop = reviewLoopFor(manifest.review_plan, entry.instance_id)!;
+		const ladderLoop = isLadderLoop(loop);
+		const builderLadder = ladderLoop ? readLoopBuilderLadderEvidence({ manifest, loop }) : undefined;
+		if (builderLadder) handledLadderRoots.add(builderLadder.rootInstanceId);
+		const reviewerLadderEv = entry.model_ladder?.length
+			? readSafeLadderEvidence({ manifest, rootEntry: entry, ladder: entry.model_ladder, loop })
+			: undefined;
+		if (entry.model_ladder?.length) handledLadderRoots.add(entry.instance_id);
+		const middleLadders = loop.members.slice(1, -1).flatMap(midInst => {
+			const midEntry = manifest.pane_manifest.find(item => item.instance_id === midInst);
+			if (!midEntry?.model_ladder?.length) return [];
+			handledLadderRoots.add(midEntry.instance_id);
+			const ev = readSafeLadderEvidence({ manifest, rootEntry: midEntry, ladder: midEntry.model_ladder, loop });
+			return ev ? [{ entry: midEntry, ladder: midEntry.model_ladder, evidence: ev }] : [];
+		});
+		const endedMemberLadder = [
+			...(reviewerLadderEv ? [{ entry, ladder: entry.model_ladder!, evidence: reviewerLadderEv }] : []),
+			...middleLadders,
+		].find(m =>
+			m.evidence.exhausted || (m.evidence.final.ended_unreachable && !m.evidence.final.capped_by),
+		);
 		const finalization = readFinalization(dir, manifest.task_id, loop, loop.reviewer, manifest.topology, manifest.version);
-		if (!finalization) return [];
+		if (!finalization) {
+			if (builderLadder?.evidence.exhausted) {
+				const view = buildLadderExhaustionView({
+					ids, manifest, nodeId: builderLadder.nodeId, rootInstanceId: builderLadder.rootInstanceId,
+					ladder: builderLadder.ladder, evidence: builderLadder.evidence, onExhausted: loop.on_exhausted,
+				});
+				if (!emittedRequestIds.has(view.request_id)) {
+					emittedRequestIds.add(view.request_id);
+					results.push(view);
+				}
+			} else if (endedMemberLadder?.evidence.exhausted) {
+				const view = buildLadderExhaustionView({
+					ids, manifest, nodeId: endedMemberLadder.entry.node_id, rootInstanceId: endedMemberLadder.entry.instance_id,
+					ladder: endedMemberLadder.ladder, evidence: endedMemberLadder.evidence, onExhausted: loop.on_exhausted,
+				});
+				if (!emittedRequestIds.has(view.request_id)) {
+					emittedRequestIds.add(view.request_id);
+					results.push(view);
+				}
+			}
+			continue;
+		}
 		if (!pathEntryExists(finalizePath(dir, loop.reviewer))) throw new Error(`Missing finalization evidence for ${loop.reviewer}`);
 		const key = finalization.attempt_id;
 		const attempt = attemptNumber(key);
@@ -3978,6 +4032,32 @@ export function directionExhaustions(
 		const capacity = revisionCapacity(dir, manifest.task_id, manifest.review_plan!, loop, attempt, true);
 		const resultFile = resultPath(dir, actorKey);
 		const dispositionFile = dispositionPath(dir, actorKey);
+		// A dispatcher-settled reviewer ladder may finalize with neither a result nor a disposition (e.g. outage or crash).
+		if (reviewerLadderEv && !pathEntryExists(resultFile) && !pathEntryExists(dispositionFile)) {
+			if (!reviewerLadderEv.exhausted && reviewerLadderEv.final.ended_unreachable && !reviewerLadderEv.final.capped_by) {
+				continue;
+			}
+			if (reviewerLadderEv.exhausted) {
+				const view = buildLadderExhaustionView({
+					ids, manifest,
+					nodeId: entry.node_id,
+					rootInstanceId: entry.instance_id,
+					ladder: entry.model_ladder!,
+					evidence: reviewerLadderEv,
+					onExhausted: loop.on_exhausted,
+					requestKey: key,
+					nodeAttemptId: key,
+					reviewKey: key,
+					createdAt: reviewerLadderEv.final.finalized_at,
+					verdict: { state: "not_applicable" },
+				});
+				if (!emittedRequestIds.has(view.request_id)) {
+					emittedRequestIds.add(view.request_id);
+					results.push(view);
+				}
+				continue;
+			}
+		}
 		const expected = { ...expectationFor(manifest, actorEntry), attempt_id: actorKey };
 		const outcome = readOutcomeClaimSafe(dir, cancelIdentity(manifest, actorEntry, actorKey), actorKey);
 		if (outcome.error) throw new Error(outcome.error);
@@ -3988,20 +4068,74 @@ export function directionExhaustions(
 		const limit = capacity.blocked_by;
 		const exhausted = finalization.exhausted;
 		const explicit = exhausted && (exhausted.reason === revisionExhaustionReason(loop, "loop_limit") || exhausted.reason === revisionExhaustionReason(loop, "run_budget"));
-		if (exhausted && !explicit && finalization.finalized_by !== "dispatcher") throw new Error(`Unknown exhaustion cause for ${key}`);
+		const ladderExplicit = Boolean(
+			ladderLoop && exhausted && isLadderExhaustionReason(exhausted.reason),
+		);
+		if (exhausted && !explicit && !ladderExplicit && finalization.finalized_by !== "dispatcher") throw new Error(`Unknown exhaustion cause for ${key}`);
 		if (explicit && (!limit || exhausted.reason !== revisionExhaustionReason(loop, limit) || exhausted.state !== loop.on_exhausted || route !== "reject" || revisionReserved(dir, manifest.task_id, loop, attempt + 1))) {
-			throw new Error(`Contradictory exhaustion evidence for ${key}`);
+			if (!(ladderLoop && builderLadder && exhausted.state === loop.on_exhausted && route === "reject" && !revisionReserved(dir, manifest.task_id, loop, attempt + 1))) {
+				throw new Error(`Contradictory exhaustion evidence for ${key}`);
+			}
+		}
+		if (ladderExplicit) {
+			const stateOk = exhausted!.state === loop.on_exhausted || (finalization.finalized_by === "dispatcher" && exhausted!.state === "needs_attention");
+			const reasonOk = !builderLadder || exhausted!.reason === builderLadder.evidence.final.reason;
+			if (!stateOk || !reasonOk || route !== "reject" || revisionReserved(dir, manifest.task_id, loop, attempt + 1)) {
+				throw new Error(`Contradictory exhaustion evidence for ${key}`);
+			}
 		}
 		if (finalization.settled_capacity && (route || disposition?.state === "cancelled" || finalization.settled_capacity !== limit)) {
 			throw new Error(`Contradictory settled revision capacity for ${key}`);
 		}
-		// An approval at the limit is still a success. Don't retroactively exhaust a loop because another loop later reserved budget.
-		if (!limit || (!explicit && !finalization.settled_capacity)) {
-			if (route === "reject" && finalization.finalized_by !== "dispatcher") throw new Error(`Missing exhaustion cause for ${key}`);
-			return [];
+		// If a non-builder member's ladder (reviewer or middle node) ended the loop without a verdict, let that ladder decide.
+		if (!route && endedMemberLadder) {
+			if (!endedMemberLadder.evidence.exhausted && endedMemberLadder.evidence.final.ended_unreachable && !endedMemberLadder.evidence.final.capped_by) {
+				continue;
+			}
+			if (endedMemberLadder.evidence.exhausted) {
+				const createdAt = outcome.claim?.claimed_at ?? disposition!.recorded_at;
+				const risk_lane = decisionAttemptRiskLane(manifest, entry, attempt, !pathEntryExists(resultFile));
+				const view = buildLadderExhaustionView({
+					ids, manifest,
+					nodeId: endedMemberLadder.entry.node_id,
+					rootInstanceId: endedMemberLadder.entry.instance_id,
+					ladder: endedMemberLadder.ladder,
+					evidence: endedMemberLadder.evidence,
+					onExhausted: loop.on_exhausted,
+					requestKey: key,
+					nodeAttemptId: key,
+					reviewKey: key,
+					createdAt,
+					verdict: { state: "not_applicable" },
+					riskLane: risk_lane,
+				});
+				if (!emittedRequestIds.has(view.request_id)) {
+					emittedRequestIds.add(view.request_id);
+					results.push(view);
+				}
+				continue;
+			}
 		}
-		const feedback = reviewFeedbackDestination(dir, manifest.task_id, loop, attempt);
-		const destinations = [...outboundEdgesOf(manifest.pane_manifest, entry.instance_id).map(target => `${target}.1`), attemptKey(manifest.review_plan, feedback.instance, feedback.attempt)];
+		// If the builder's ladder ended because every/last remaining rung was unreachable, Restart applies and no request is raised.
+		if (builderLadder && !builderLadder.evidence.exhausted && builderLadder.evidence.final.ended_unreachable && !builderLadder.evidence.final.capped_by) {
+			continue;
+		}
+		const hasLadderExhaustion = Boolean(builderLadder?.evidence.exhausted);
+		// An approval at the limit is still a success. Don't retroactively exhaust a loop because another loop later reserved budget.
+		if (route === "approve") continue;
+		if (!hasLadderExhaustion && (!limit || (!explicit && !ladderExplicit && !finalization.settled_capacity))) {
+			if (route === "reject" && finalization.finalized_by !== "dispatcher") throw new Error(`Missing exhaustion cause for ${key}`);
+			continue;
+		}
+		const outboundDests = outboundEdgesOf(manifest.pane_manifest, entry.instance_id).map(target => `${target}.1`);
+		const hasFeedbackTarget = Boolean(route) || !ladderLoop || Boolean(reviewedBuilderAttempt(dir, manifest.task_id, loop, attempt));
+		const feedbackDests = hasFeedbackTarget
+			? (() => {
+				const feedback = reviewFeedbackDestination(dir, manifest.task_id, loop, attempt);
+				return [attemptKey(manifest.review_plan, feedback.instance, feedback.attempt)];
+			})()
+			: [];
+		const destinations = [...outboundDests, ...feedbackDests];
 		if (destinations.some(destination => pathEntryExists(handoffOfferPath(dir, destination, entry.instance_id)) || pathEntryExists(handoffClaimPath(dir, destination, entry.instance_id)))) {
 			throw new Error(`Exhaustion evidence for ${key} contradicts a saved handoff`);
 		}
@@ -4010,18 +4144,70 @@ export function directionExhaustions(
 			if ((evidence.requireRoute && !evidence.approval) || (evidence.approval && (!evidence.approvalDelivered || evidence.approval.verdict !== loop[route]))) throw new Error(`Exhausted verdict for ${key} contradicts the bound human choice or delivery evidence`);
 		}
 		const risk_lane = decisionAttemptRiskLane(manifest, entry, attempt, !pathEntryExists(resultFile));
+		const createdAt = outcome.claim?.claimed_at ?? disposition!.recorded_at;
+		if (builderLadder?.evidence.exhausted) {
+			const view = buildLadderExhaustionView({
+				ids, manifest,
+				nodeId: builderLadder.nodeId,
+				rootInstanceId: builderLadder.rootInstanceId,
+				ladder: builderLadder.ladder,
+				evidence: builderLadder.evidence,
+				onExhausted: loop.on_exhausted,
+				requestKey: key,
+				nodeAttemptId: key,
+				reviewKey: key,
+				createdAt,
+				verdict: route ? { state: "recorded", value: loop[route] } : { state: "not_applicable" },
+				riskLane: risk_lane,
+			});
+			if (!emittedRequestIds.has(view.request_id)) {
+				emittedRequestIds.add(view.request_id);
+				results.push(view);
+			}
+			handledLadderRoots.add(entry.instance_id);
+			continue;
+		}
+		const effectiveLimit = limit ?? "loop_limit";
 		const request_id = `exhaust_${createHash("sha256").update(JSON.stringify([manifest.task_id, key])).digest("hex")}`;
-		return [{ ...ids, request_id, node_id: node.node_id, node_attempt_id: key,
+		if (emittedRequestIds.has(request_id)) continue;
+		emittedRequestIds.add(request_id);
+		handledLadderRoots.add(entry.instance_id);
+		results.push({ ...ids, request_id, node_id: node.node_id, node_attempt_id: key,
 			question: "This review loop is out of revision capacity. What should happen next?",
-			reason: `${revisionExhaustionReason(loop, limit)}; plan on_exhausted: ${loop.on_exhausted}.`,
+			reason: `${revisionExhaustionReason(loop, effectiveLimit)}; plan on_exhausted: ${loop.on_exhausted}.`,
 			evidence: [`Run ${manifest.task_id}, finalized review ${key}`],
 			choices: [{ choice_id: "retry", label: "Retry with a new brief" }, { choice_id: "takeover", label: "Take over the work manually" }, { choice_id: "discard", label: "Discard the escalation" }],
-			exhaustion: { blocked_by: limit, on_exhausted: loop.on_exhausted }, state: "pending", response_recorded: false,
-			created_at: outcome.claim?.claimed_at ?? disposition!.recorded_at, consumption: "not_applicable", can_respond: true, can_redeliver: false,
+			exhaustion: { blocked_by: effectiveLimit, on_exhausted: loop.on_exhausted }, state: "pending", response_recorded: false,
+			created_at: createdAt, consumption: "not_applicable", can_respond: true, can_redeliver: false,
 			reconciliation: "pending", verdict: route ? { state: "recorded", value: loop[route] } : { state: "not_applicable" }, admissions: null,
 			...(risk_lane ? { risk_lane } : {}),
-		}];
-	});
+		});
+	}
+
+	// Standalone ladder nodes (no reviewer) and reviewer nodes whose own ladder was used up.
+	for (const entry of manifest.pane_manifest) {
+		if (!entry.model_ladder?.length) continue;
+		if (handledLadderRoots.has(entry.instance_id)) continue;
+		const loop = manifest.review_plan ? reviewLoopFor(manifest.review_plan, entry.instance_id) : undefined;
+		// Skip a builder that handed off to a fallback persona (handled above via loop check).
+		if (loop && loop.target === entry.instance_id) continue;
+		const ev = readSafeLadderEvidence({ manifest, rootEntry: entry, ladder: entry.model_ladder, loop });
+		if (!ev || !ev.exhausted) continue;
+		const onExhausted = loop ? loop.on_exhausted : (ev.final.final_outcome === "exhausted" ? "needs_attention" : "failed");
+		const view = buildLadderExhaustionView({
+			ids, manifest,
+			nodeId: entry.node_id,
+			rootInstanceId: entry.instance_id,
+			ladder: entry.model_ladder,
+			evidence: ev,
+			onExhausted,
+		});
+		if (!emittedRequestIds.has(view.request_id)) {
+			emittedRequestIds.add(view.request_id);
+			results.push(view);
+		}
+	}
+	return results;
 }
 
 /** Observe exact-attempt result and destination claims separately. Never deliver, reconcile on disk, or clean up. */

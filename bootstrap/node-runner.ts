@@ -55,7 +55,7 @@ import {
 } from "./ownership.ts";
 import {
 	attemptAuthorized, attemptKey, attemptNumber, deadLoopMembers, finalizeMemberAfterDecision, finalizeReview,
-	readFinalization, reserveRevision, reviewLoopFor, reviewRoutes, reviewVerdict, revisionSourceForAttempt, settleReviewFailure,
+	readFinalization, reserveRevision, reviewLoopFor, reviewRoutes, reviewVerdict, revisionExhaustionReason, revisionSourceForAttempt, settleReviewFailure,
 } from "./review-loop.ts";
 import { evaluateBuilderRejectionStep, writeBuilderLadderFinalFromReview } from "./ladder-state.ts";
 import {
@@ -1367,6 +1367,7 @@ export function createNodeRunnerDriver(
 					settleReviewFailure(config, execution);
 				} else if (reviewer) {
 					let exhausted: string | undefined;
+					let exhaustedCappedBy: string | undefined;
 					if (verdict === "reject") {
 						const builderLadder = evaluateBuilderRejectionStep({
 							sessionDir: config.session_dir,
@@ -1381,14 +1382,18 @@ export function createNodeRunnerDriver(
 							const bStep = builderLadder.step;
 							if (bStep.action === "continue_in_session") {
 								exhausted = await reserveRevision(config.session_dir, config.task_id, config.review_plan!, loop, attempt + 1, durableReview, { builderTriesRemaining: builderLadder.remainingTries });
+								if (exhausted === revisionExhaustionReason(loop, "run_budget")) exhaustedCappedBy = "max_total_attempts";
 							} else if (bStep.action === "next_rung" || bStep.action === "fresh_same_rung") {
 								exhausted = await reserveRevision(config.session_dir, config.task_id, config.review_plan!, loop, attempt + 1, durableReview, { builderTriesRemaining: builderLadder.remainingTries });
 								if (!exhausted) {
 									// Fresh builder agent will be launched by the dispatcher; do NOT send feedback to the parked agent.
 									suppressHandoff = true;
+								} else if (exhausted === revisionExhaustionReason(loop, "run_budget")) {
+									exhaustedCappedBy = "max_total_attempts";
 								}
 							} else if (bStep.action === "finished") {
 								exhausted = bStep.reason;
+								exhaustedCappedBy = bStep.capped_by;
 							} else if (bStep.action === "needs_attention") {
 								suppressHandoff = true;
 							}
@@ -1433,6 +1438,7 @@ export function createNodeRunnerDriver(
 								finalOutcome: loop.on_exhausted === "failed" ? "failure" : "exhausted",
 								reason: exhausted,
 								version: config.version,
+								cappedBy: exhaustedCappedBy,
 							});
 							suppressHandoff = true;
 							if (loop.on_exhausted === "failed") publishFailure(exhausted);

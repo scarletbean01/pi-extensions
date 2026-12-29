@@ -20,6 +20,7 @@ import {
 	type StoredRequest,
 } from "../bootstrap/factory-requests.ts";
 import { sha256Hex } from "../bootstrap/factory-records.ts";
+import { definitionHasAnyLadder } from "../bootstrap/ladder-exhaustion.ts";
 import { errorMessage } from "../bootstrap/session-store.ts";
 import { admitInput, validateBrief } from "./admission.ts";
 import { authorityMatches, requireAuthority, type ManagerAuthority } from "./authority.ts";
@@ -165,7 +166,7 @@ function retryReceipt(db: DatabaseSync, view: DirectionRequestView): InputReceip
 
 export type ExhaustionCheckResult =
 	| { status: "none" }
-	| { status: "exhausted" }
+	| { status: "exhausted"; reason?: string }
 	| { status: "unreadable"; reason: string };
 
 /** Fail closed: reports whether the attempt raised exhaustion evidence or why none can be proven. */
@@ -174,16 +175,16 @@ export function attemptHasExhaustionRequest(
 	storePath: string,
 	bootstrap: FactoryBootstrapService,
 	attempt: StoredAttempt,
-	boundDef: { agents: ReadonlyArray<{ decision?: unknown }> },
+	boundDef: { agents: ReadonlyArray<{ decision?: unknown; model_ladder?: unknown }> },
 ): ExhaustionCheckResult {
 	try {
 		if (requestVersion(db) >= 11) {
 			const hasSaved = Boolean(db.prepare("SELECT 1 FROM factory_requests WHERE factory_id = ? AND attempt_id = ? AND substr(request_id, 1, 8) = 'exhaust_' LIMIT 1").get(attempt.factory_id, attempt.attempt_id));
-			if (hasSaved) return { status: "exhausted" };
+			if (hasSaved) return { status: "exhausted", reason: "exhaustion request already raised; asks a person instead of restarting" };
 			const hasAnswer = Boolean(db.prepare(
 				"SELECT 1 FROM factory_revision_escalation_answers a JOIN factory_requests r ON r.request_id = a.request_id WHERE a.factory_id = ? AND r.attempt_id = ? LIMIT 1",
 			).get(attempt.factory_id, attempt.attempt_id));
-			if (hasAnswer) return { status: "exhausted" };
+			if (hasAnswer) return { status: "exhausted", reason: "exhaustion request already raised; asks a person instead of restarting" };
 			const hasOrphanMailbox = Boolean(db.prepare(
 				"SELECT 1 FROM factory_direction_mailboxes m LEFT JOIN factory_requests r USING (request_id) WHERE m.factory_id = ? AND r.request_id IS NULL AND substr(m.request_id, 1, 8) = 'exhaust_' LIMIT 1",
 			).get(attempt.factory_id));
@@ -191,7 +192,7 @@ export function attemptHasExhaustionRequest(
 				return { status: "unreadable", reason: "orphan exhaust_ mailbox prevents proving no exhaustion request exists" };
 			}
 		}
-		if (!boundDef.agents.some(entry => entry.decision)) return { status: "none" };
+		if (!boundDef.agents.some(entry => entry.decision) && !definitionHasAnyLadder(boundDef as Parameters<typeof definitionHasAnyLadder>[0])) return { status: "none" };
 		if (!bootstrap.directionExhaustions) {
 			return { status: "unreadable", reason: "exhaustion evidence reader is unavailable" };
 		}
@@ -210,7 +211,12 @@ export function attemptHasExhaustionRequest(
 			(node_id, node_attempt_id) => requestDecisionEvidence(db, { ...ids, node_id, node_attempt_id }),
 			false,
 		);
-		return views.length > 0 ? { status: "exhausted" } : { status: "none" };
+		if (views.length === 0) return { status: "none" };
+		const first = views[0]!;
+		const reason = first.question.includes("model ladder")
+			? `model ladder used up on ${first.node_id}; asks a person instead of restarting`
+			: `exhaustion request raised on ${first.node_id}; asks a person instead of restarting`;
+		return { status: "exhausted", reason };
 	} catch (error) {
 		return { status: "unreadable", reason: `exhaustion evidence unreadable: ${errorMessage(error)}` };
 	}
@@ -252,7 +258,7 @@ function exhaustionRequests(
 				definition = boundDirectionDefinition(db, attempt);
 				definitions.set(bound_version, definition);
 			}
-			if (!definition.agents.some(entry => entry.decision) && !saved.length) continue;
+			if (!definition.agents.some(entry => entry.decision) && !definitionHasAnyLadder(definition) && !saved.length) continue;
 			const ids = { factory_id, input_id, attempt_id, task_id };
 			const views = bootstrap.directionExhaustions(ids, canonical_checkout, dbPath, definition,
 				(node_id, node_attempt_id) => requestDecisionEvidence(db, { ...ids, node_id, node_attempt_id }), saved.length > 0);

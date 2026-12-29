@@ -408,7 +408,11 @@ function identity(value: unknown, label: string): string {
 interface BoundDirection { policy?: InterventionPolicy; decision?: PlannedDecision; definition: BoundDirectionDefinition }
 export interface BoundDirectionDefinition {
 	max_total_attempts: number;
-	agents: Array<{ node: { node_id: string; intervention?: InterventionPolicy }; decision?: PlannedDecision }>;
+	agents: Array<{
+		node: { node_id: string; intervention?: InterventionPolicy };
+		decision?: PlannedDecision;
+		model_ladder?: Array<{ model: string; thinking?: string; tries: number }>;
+	}>;
 }
 
 export function verifyBoundReviewPlan(definition: BoundDirectionDefinition, plan: ReviewPlan | undefined, roster: ReadonlyArray<{ node_id: string; instance_id: string }>): void {

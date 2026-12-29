@@ -19,6 +19,8 @@ import {
 	handoffRecoveryPath,
 	handoffRejectionsPath,
 } from "../../bootstrap/handoff.ts";
+import { readLadderFinal, resolveLadderAttemptRecord } from "../../bootstrap/ladder-speaker.ts";
+import { readNodeSuccessions } from "../../bootstrap/succession-store.ts";
 import {
 	decideAdmission,
 	deriveEdgeState,
@@ -446,6 +448,7 @@ interface SharedNodeContext {
 	latestAttemptId?: string;
 	latestSourceInstance?: string;
 	finalization?: ReturnType<typeof readFinalization>;
+	ladderActor?: { instance_id: string; attempt_id: string; key: string };
 	processState: ResolvedNodeObservation["process_state"];
 	readyAlive: boolean;
 	runCancelRecord?: ReturnType<typeof readRunCancelRecordSafe>["record"];
@@ -453,6 +456,57 @@ interface SharedNodeContext {
 	startedAt?: string;
 	updatedAt?: string;
 	waitingForHumanSince?: string;
+}
+
+/**
+ * Resolve a ladder node's active/final speaker identity strictly read-only (no symlinks).
+ * Throws if the succession chain or ladder-final record is corrupt, symlinked, or points to a foreign instance.
+ */
+function resolveSafeLadderSpeakerActor(
+	manifest: BootstrapManifest,
+	entry: AgentLaunch,
+	attemptNumHint: number,
+): { instance_id: string; attempt_num?: number; attempt_id: string; key: string } | undefined {
+	if (!entry.model_ladder?.length) return undefined;
+	const dir = manifest.session_dir;
+	const task_id = manifest.task_id;
+	const hasReviewPlan = Boolean(manifest.review_plan);
+	const chain = readNodeSuccessions(dir, task_id, entry.instance_id);
+	const final = readLadderFinal(dir, task_id, entry.instance_id);
+	if (final) {
+		const knownInstance = final.last_instance_id === entry.instance_id
+			|| chain.some(rec => rec.successor_instance_id === final.last_instance_id);
+		if (!knownInstance) {
+			throw new Error(`Ladder final record for ${entry.instance_id} references unknown instance ${final.last_instance_id}`);
+		}
+		return {
+			instance_id: final.last_instance_id,
+			attempt_num: final.last_attempt,
+			attempt_id: final.last_attempt_id,
+			key: final.last_key,
+		};
+	}
+	if (chain.length > 0) {
+		if (hasReviewPlan) {
+			const resolved = resolveLadderAttemptRecord(dir, task_id, entry.instance_id, attemptNumHint, true);
+			if (resolved.instance_id !== entry.instance_id) {
+				return {
+					instance_id: resolved.instance_id,
+					attempt_id: resolved.attempt_id,
+					key: resolved.key,
+				};
+			}
+		}
+		const latest = chain[chain.length - 1]!;
+		const latestAttNum = hasReviewPlan ? attemptNumber(latest.successor_attempt_id) : chain.length + 1;
+		return {
+			instance_id: latest.successor_instance_id,
+			attempt_num: latestAttNum,
+			attempt_id: latest.successor_attempt_id,
+			key: hasReviewPlan ? latest.successor_attempt_id : latest.successor_instance_id,
+		};
+	}
+	return undefined;
 }
 
 /**
@@ -491,13 +545,26 @@ function resolveSingleAttemptFromContext(
 			? loop.reviewer
 			: (inbound.length === 1 ? inbound[0] : undefined));
 	const hasScopedAttempts = Boolean(review_plan && !manifest.session_dir_removed);
-	const attemptId = hasScopedAttempts || targetAttemptNum > 1
-		? `${entry.instance_id}.${targetAttemptNum}`
-		: entry.attempt_id;
-	const key = review_plan && (hasScopedAttempts || finalization || targetAttemptNum > 1)
-		? (attemptId ?? entry.instance_id)
-		: entry.instance_id;
-	const expected: CompletionExpectation = { ...expectationFor(manifest, entry), attempt_id: attemptId };
+	const resolvedLadderActor = entry.model_ladder?.length
+		? (isLatest && ctx.ladderActor
+			? ctx.ladderActor
+			: (review_plan ? resolveLadderAttemptRecord(dir, task_id, entry.instance_id, targetAttemptNum, true) : undefined))
+		: undefined;
+	const actorInstanceId = resolvedLadderActor?.instance_id ?? entry.instance_id;
+	const attemptId = resolvedLadderActor
+		? resolvedLadderActor.attempt_id
+		: (hasScopedAttempts || targetAttemptNum > 1
+			? `${entry.instance_id}.${targetAttemptNum}`
+			: entry.attempt_id);
+	const key = resolvedLadderActor
+		? resolvedLadderActor.key
+		: (review_plan && (hasScopedAttempts || finalization || targetAttemptNum > 1)
+			? (attemptId ?? entry.instance_id)
+			: entry.instance_id);
+	const expected: CompletionExpectation = {
+		...expectationFor(manifest, actorInstanceId !== entry.instance_id ? { ...entry, instance_id: actorInstanceId } : entry),
+		attempt_id: attemptId,
+	};
 
 	try {
 		const resFile = resultPath(dir, key);
@@ -518,7 +585,7 @@ function resolveSingleAttemptFromContext(
 			run_id: task_id,
 			node_id: entry.node_id,
 			persona_name: entry.persona_name,
-			instance_id: entry.instance_id,
+			instance_id: actorInstanceId,
 			...(attemptId ? { attempt_id: attemptId } : {}),
 		};
 		const cancelInfo = readCancelRecordSafe(dir, identity);
@@ -684,7 +751,7 @@ function resolveSingleAttemptFromContext(
 
 		const scopedErrorFile = join(dir, `${key}.error.json`);
 		const errorFile = review_plan && !pathEntryExists(scopedErrorFile) && targetAttemptNum === 1
-			? join(dir, `${entry.instance_id}.error.json`)
+			? join(dir, `${actorInstanceId}.error.json`)
 			: scopedErrorFile;
 		assertPathInsideDir(dir, errorFile, "node error");
 		if (pathEntryExists(errorFile)) {
@@ -1092,26 +1159,40 @@ function resolveSharedNodeContext(
 
 	let attempt = currentAttempt(manifest, entry);
 	const finalization = loop && readFinalization(dir, task_id, loop, entry.instance_id, manifest.topology, manifest.version);
+	const ladderHint = finalization ? attemptNumber(finalization.attempt_id) : (attempt?.number ?? 1);
+	const ladderSpeaker = resolveSafeLadderSpeakerActor(manifest, entry, ladderHint);
 	if (finalization && attempt && attemptNumber(finalization.attempt_id) < attempt.number) {
 		attempt = { ...attempt, number: attemptNumber(finalization.attempt_id) };
 	}
-	const attemptNum = attempt?.number ?? 1;
-	const attemptId = attempt ? `${entry.instance_id}.${attempt.number}` : entry.attempt_id;
+	const attemptNum = ladderSpeaker
+		? (finalization
+			? attemptNumber(finalization.attempt_id)
+			: (ladderSpeaker.attempt_num ?? attempt?.number ?? 1))
+		: (attempt?.number ?? 1);
+	const attemptId = ladderSpeaker
+		? (attempt || review_plan ? `${entry.instance_id}.${attemptNum}` : entry.attempt_id)
+		: (attempt ? `${entry.instance_id}.${attempt.number}` : entry.attempt_id);
+	const actorInstanceId = ladderSpeaker?.instance_id ?? entry.instance_id;
+	const actorAttemptId = ladderSpeaker?.attempt_id ?? attemptId;
+	const actorKey = ladderSpeaker?.key ?? (review_plan && (attempt || finalization) ? (attemptId ?? entry.instance_id) : entry.instance_id);
 	if (tracker) {
 		tracker.attemptNum = attemptNum;
-		tracker.attemptId = attemptId;
+		tracker.attemptId = actorAttemptId;
 	}
 	if (finalization && attemptId && finalization.attempt_id !== attemptId) {
 		throw new Error("Finalization does not match the latest attempt");
 	}
 	if (tracker) {
-		tracker.key = review_plan && (attempt || finalization) ? (attemptId ?? entry.instance_id) : entry.instance_id;
-		tracker.expected = { ...expectationFor(manifest, entry), attempt_id: attemptId };
+		tracker.key = actorKey;
+		tracker.expected = {
+			...expectationFor(manifest, actorInstanceId !== entry.instance_id ? { ...entry, instance_id: actorInstanceId } : entry),
+			attempt_id: actorAttemptId,
+		};
 	}
 
-	const readyFile = readyPath(dir, entry.instance_id);
-	const progressFile = join(dir, `${entry.instance_id}.progress.json`);
-	const cancelFile = cancelPath(dir, entry.instance_id);
+	const readyFile = readyPath(dir, actorInstanceId);
+	const progressFile = join(dir, `${actorInstanceId}.progress.json`);
+	const cancelFile = cancelPath(dir, actorInstanceId);
 	const runCancelFile = runCancelPath(dir);
 	const ffFile = failFastPath(dir);
 	assertPathInsideDir(dir, cancelFile, "cancel record");
@@ -1126,7 +1207,7 @@ function resolveSharedNodeContext(
 	let readyAlive = false;
 	if (readyRead.exists) {
 		const ready = parseWorkerReady(readyRead.value);
-		if (ready.token !== manifest.token || ready.task_id !== task_id || ready.instance_id !== entry.instance_id) {
+		if (ready.token !== manifest.token || ready.task_id !== task_id || ready.instance_id !== actorInstanceId) {
 			throw new Error("Foreign readiness");
 		}
 		readyAlive = processAlive(ready);
@@ -1144,8 +1225,8 @@ function resolveSharedNodeContext(
 	if (progressRead.exists) {
 		const progress = progressRead.value;
 		if (progress.token !== manifest.token) throw new Error("Foreign progress");
-		if (progress.attempt_id !== undefined && progress.attempt_id !== attemptId) {
-			if (!(review_plan && progress.state === "completed" && progress.attempt_id.startsWith(`${entry.instance_id}.`))) {
+		if (progress.attempt_id !== undefined && progress.attempt_id !== actorAttemptId && progress.attempt_id !== attemptId) {
+			if (!(review_plan && progress.state === "completed" && progress.attempt_id.startsWith(`${actorInstanceId}.`))) {
 				throw new Error("Progress attempt mismatch");
 			}
 		} else if (review_plan && progress.attempt_id === undefined) {
@@ -1172,6 +1253,7 @@ function resolveSharedNodeContext(
 		latestAttemptId: attemptId,
 		latestSourceInstance: attempt?.source,
 		finalization,
+		...(ladderSpeaker ? { ladderActor: { instance_id: ladderSpeaker.instance_id, attempt_id: ladderSpeaker.attempt_id, key: ladderSpeaker.key } } : {}),
 		processState,
 		readyAlive,
 		runCancelRecord: runCancelInfo.record,
@@ -1414,10 +1496,11 @@ export function resolveRunObservations(
 			let handoffClaimed = false;
 			let handoffRejectedReason: string | undefined;
 			try {
+				const handoffDestInstance = obs.expected?.instance_id ?? launched.instance_id;
 				verifyRegularHandoffFiles(
 					manifest.session_dir,
 					obs.key,
-					launched.instance_id,
+					handoffDestInstance,
 					srcLaunched.instance_id,
 					srcObs.key,
 					sourceScope(srcLaunched.instance_id),
@@ -1425,8 +1508,8 @@ export function resolveRunObservations(
 				const view = describeHandoff(manifest.session_dir, srcLaunched.instance_id, obs.key, {
 					run_id: manifest.task_id,
 					source_instance_id: srcLaunched.instance_id,
-					destination: { node_id: node.node_id, instance_id: launched.instance_id, attempt_id: manifest.review_plan ? obs.key : launched.attempt_id },
-				}, sourceScope(srcLaunched.instance_id), launched.instance_id);
+					destination: { node_id: node.node_id, instance_id: handoffDestInstance, attempt_id: manifest.review_plan ? obs.key : launched.attempt_id },
+				}, sourceScope(srcLaunched.instance_id), handoffDestInstance);
 				if (view?.problems.length) {
 					throw new Error(view.problems[0]);
 				}

@@ -1281,6 +1281,12 @@ export async function settleRun(ctx: SettlementContext, request: SettleRun): Pro
 					const exhaustionCheck = attemptHasExhaustionRequest(db, path, bootstrap, attempt, boundDefinition);
 					if (exhaustionCheck.status === "unreadable") {
 						restartUnavailableReason = sanitizeOperatorText(exhaustionCheck.reason, 512, blockedPaths);
+					} else if (exhaustionCheck.status === "exhausted") {
+						restartUnavailableReason = sanitizeOperatorText(
+							exhaustionCheck.reason ?? "exhaustion request raised; asks a person instead of restarting",
+							512,
+							blockedPaths,
+						);
 					} else if (exhaustionCheck.status === "none") {
 						const used = countRestartsForInput(db, factoryId, attempt.input_id, settleVersion);
 						const trigger: RestartTrigger = observed.outcome === "blocked" ? "run_blocked" : "run_failed";

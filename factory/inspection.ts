@@ -1479,7 +1479,12 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 	}
 
 	const interventions = params.pendingRequests?.map((item): AttentionItem => {
-		const state = item.can_respond ? item.exhaustion ? `${item.node_id} exhausted its revision capacity` : `${item.node_id} is waiting for a person`
+		const state = item.can_respond
+			? item.exhaustion
+				? item.question.includes("model ladder")
+					? `${item.node_id} exhausted its model ladder`
+					: `${item.node_id} exhausted its revision capacity`
+				: `${item.node_id} is waiting for a person`
 			: item.can_redeliver ? `${item.node_id} has a recorded response awaiting consumption`
 			: `${item.node_id}'s request is uncertain: ${item.recovery_reason}`;
 		const request_state = item.can_respond ? "awaiting_answer" as const : item.can_redeliver ? "awaiting_consumption" as const : "uncertain" as const;

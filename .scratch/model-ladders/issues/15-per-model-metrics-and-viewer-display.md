@@ -15,3 +15,10 @@
 - [ ] The viewer shows a node's current model, try and rung, and its attempt history with reasons and skipped rungs.
 - [ ] Text from models or providers is scrubbed and bounded like other viewer content.
 - [ ] The docs that describe this behaviour are updated, and the deterministic and typecheck suites pass.
+
+## Notes
+
+- From ticket 13 review r4 (non-blocking 2): while a replacement ladder agent is actively working (before `ladder-final.json` exists), `factory/viewer/attempt-resolution.ts` (`resolveSafeLadderSpeakerActor`, `resolveSharedNodeContext` progress check, and `entry.status === "closed"` branch of `resolveSingleAttemptFromContext`) can report the working replacement as uncertain or damaged:
+  1. It reads the replacement's readiness and progress while still checking the root entry's `status` (which is `closed` because the first agent was replaced), showing `"Uncertain: The node's resource closed before an outcome was recorded"`.
+  2. With `cheap x1, strong x2`, once `strong` starts its second try after a rejection (`.3`), `resolveSafeLadderSpeakerActor` picks the attempt that started the replacement (`.2`), throwing `"Progress attempt mismatch"` until the ladder finishes.
+  Fix by using the replacement's own resource status and taking the attempt number from the latest attempt the replacement has started.
