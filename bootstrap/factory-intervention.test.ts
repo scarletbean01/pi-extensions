@@ -2441,6 +2441,28 @@ test("/factory respond reports a late answer after cancellation without promptin
 	assert.equal(savedRequests(f)[0].response_recorded, false);
 });
 
+test("/factory clear keeps both holds when the operator confirms the target but declines acknowledging unknown effects", async t => {
+	const f = await fixture(t, [agents()[0]]);
+	const worker = await admittedWorker(t, f);
+	worker.vanish();
+	revokeManagerAuthority(f.authority);
+	const pi = await commandSession(t, f);
+	await pi.run(`takeover ${f.factory.factory_id}`);
+	pi.prompts.input = "Verified worker exit";
+	const prompts: string[] = [];
+	pi.ctx.ui.confirm = async title => {
+		prompts.push(title);
+		return title === "Clear uncertain capacity hold?";
+	};
+	assert.match(await pi.run(`clear ${f.factory.factory_id}`), /Clearance declined; nothing changed/);
+	assert.deepEqual(prompts, ["Clear uncertain capacity hold?", "Acknowledge unknown past effects?"]);
+	const view = inspect(f);
+	assert.notEqual(view.capacity.factory_slot, "free");
+	assert.notEqual(view.capacity.checkout_slot, "free");
+	assert.equal(view.capacity.blocking_hold?.task_id, f.run.task_id);
+	assert.equal(view.attempts[0].clearance, undefined);
+});
+
 test("respond refuses bad usage, a missing UI and requests that are not pending before touching anything", async t => {
 	const f = await fixture(t, [agents()[0]], false);
 	const pi = await commandSession(t, f);

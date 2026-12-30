@@ -62,10 +62,14 @@ function usage(): string {
 	].join("\n");
 }
 
-function writeMessages(messages: DaemonResponse["messages"], stream: NodeJS.WriteStream): void {
+function safeDecisionText(text: string): string {
+	return text.split("\n").map(stripTerminalControl).join("\n");
+}
+
+function writeMessages(messages: DaemonResponse["messages"], stream: NodeJS.WriteStream, display = (text: string) => text): void {
 	for (const msg of messages) {
-		if (msg.level === "error") stream.write(`${msg.text}\n`);
-		else if (msg.level === "warning") process.stderr.write(`${msg.text}\n`);
+		if (msg.level === "error") stream.write(`${display(msg.text)}\n`);
+		else if (msg.level === "warning") process.stderr.write(`${display(msg.text)}\n`);
 	}
 }
 
@@ -164,13 +168,15 @@ async function runConfirmedDaemonCommand(
 	}
 	const socketPath = resolveDaemonSocketPath(process.env);
 	const request = { action, args, answers };
+	const decision = action === "respond" || action === "clear";
+	const display = decision ? safeDecisionText : (text: string) => text;
 	let res = await sendDaemonRequest(socketPath, { ...request, confirmed: false });
 	for (let attempt = 0; !res.ok && res.confirmation_required; attempt++) {
 		const rawPrompt = res.confirmation_required;
 		const prompt = {
 			...rawPrompt,
-			title: stripTerminalControl(rawPrompt.title),
-			message: rawPrompt.message.split("\n").map(stripTerminalControl).join("\n"),
+			title: display(rawPrompt.title),
+			message: display(rawPrompt.message),
 		};
 		if (yes) {
 			if (attempt > 0) {
@@ -209,16 +215,16 @@ async function runConfirmedDaemonCommand(
 		}, confirmedTimeoutMs);
 	}
 	if (!res.ok) {
-		writeMessages(res.messages, process.stderr);
-		process.stderr.write(`${res.error}\n`);
+		writeMessages(res.messages, process.stderr, display);
+		process.stderr.write(`${display(res.error)}\n`);
 		return DAEMON_EXIT_CODES.error;
 	}
-	writeMessages(res.messages, process.stderr);
-	if (res.data !== undefined && action !== "respond" && action !== "clear") {
+	writeMessages(res.messages, process.stderr, display);
+	if (res.data !== undefined && !decision) {
 		process.stdout.write(`${JSON.stringify(res.data, null, 2)}\n`);
 	} else if (res.messages.length > 0) {
 		for (const msg of res.messages) {
-			if (msg.level === "info") process.stdout.write(`${msg.text}\n`);
+			if (msg.level === "info") process.stdout.write(`${display(msg.text)}\n`);
 		}
 	}
 	return DAEMON_EXIT_CODES.ok;
