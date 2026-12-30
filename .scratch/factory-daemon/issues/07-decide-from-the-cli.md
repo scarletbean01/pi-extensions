@@ -4,7 +4,7 @@
 
 **Blocked by:** 03
 
-**Status:** ready-for-review
+**Status:** done
 
 - [ ] `respond` records a choice, or a decline where allowed, with optional guidance, and the waiting run continues.
 - [ ] A choice that needs a new brief, such as answering an exhaustion request, accepts one from a file or standard input.
