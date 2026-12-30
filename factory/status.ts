@@ -603,7 +603,7 @@ function formatManagementLabel(management: FactoryManagement): string {
 	return management ?? "unknown";
 }
 
-function formatNodeLine(node: LiveGraphNode): string {
+export function formatNodeLine(node: LiveGraphNode): string {
 	const state = node.parked ? "parked" : node.status;
 	const extras: string[] = [];
 	if (node.kind && node.kind !== "agent") extras.push(node.kind);
@@ -624,7 +624,7 @@ function formatNodeLine(node: LiveGraphNode): string {
 	return `  ${stripTerminalControl(node.id)}  ${state}${meta}${reason}`;
 }
 
-function formatFactoryStateLabel(row: StatusFactoryRow): string {
+export function formatFactoryStateLabel(row: StatusFactoryRow): string {
 	if (row.summary.evidence === "unavailable") return "uncertain";
 	const { state, outcome, settlement, progress } = row.summary;
 	let label = state;
@@ -636,7 +636,7 @@ function formatFactoryStateLabel(row: StatusFactoryRow): string {
 	return row.uncertain && state !== "uncertain" ? `${label} [uncertain]` : label;
 }
 
-function formatDaemonStatusLine(daemon: DaemonStatusInfo): string {
+export function formatDaemonStatusLine(daemon: DaemonStatusInfo): string {
 	if (daemon.running) {
 		return daemon.pid !== undefined ? `Daemon: running (pid ${daemon.pid})` : "Daemon: running";
 	}

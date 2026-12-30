@@ -175,6 +175,7 @@ export function sendDaemonRequest(
 	socketPath: string,
 	input: Omit<DaemonRequest, "id"> & { id?: string },
 	timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+	signal?: AbortSignal,
 ): Promise<DaemonResponse> {
 	const id = input.id ?? randomUUID();
 	const payload: DaemonRequest = {
@@ -186,6 +187,7 @@ export function sendDaemonRequest(
 		...(input.answers ? { answers: input.answers } : {}),
 	};
 
+	if (signal?.aborted) return Promise.reject(new Error("Factory daemon request aborted"));
 	if (Buffer.byteLength(socketPath, "utf8") > MAX_UNIX_SOCKET_PATH_BYTES) {
 		return Promise.reject(new Error(`Factory daemon socket path exceeds ${MAX_UNIX_SOCKET_PATH_BYTES} bytes: ${socketPath}`));
 	}
@@ -216,16 +218,23 @@ export function sendDaemonRequest(
 			if (settled) return;
 			settled = true;
 			clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
 			try { socket?.destroy(); } catch { /* already closed */ }
 			if (err) rejectPromise(err);
 			else resolvePromise(value!);
 		};
+		const onAbort = () => finish(new Error("Factory daemon request aborted"));
 
 		const timer = setTimeout(() => {
 			if (sent) finish(new DaemonConnectionLostError(socketPath, `timed out after ${timeoutMs}ms waiting for response`));
 			else finish(new DaemonDownError(socketPath, `timed out after ${timeoutMs}ms connecting to daemon`));
 		}, timeoutMs);
 		timer.unref?.();
+		if (signal?.aborted) {
+			finish(new Error("Factory daemon request aborted"));
+			return;
+		}
+		signal?.addEventListener("abort", onAbort, { once: true });
 
 		socket = createConnection({ path: socketPath });
 		socket.setEncoding("utf8");
@@ -300,9 +309,9 @@ export function sendDaemonRequest(
 	});
 }
 
-export async function probeDaemon(socketPath: string, timeoutMs = DEFAULT_PROBE_TIMEOUT_MS): Promise<DaemonStatusInfo> {
+export async function probeDaemon(socketPath: string, timeoutMs = DEFAULT_PROBE_TIMEOUT_MS, signal?: AbortSignal): Promise<DaemonStatusInfo> {
 	try {
-		const res = await sendDaemonRequest(socketPath, { action: "ping" }, timeoutMs);
+		const res = await sendDaemonRequest(socketPath, { action: "ping" }, timeoutMs, signal);
 		if (!res.ok) {
 			return { running: false, socket_path: socketPath, error: res.error };
 		}
