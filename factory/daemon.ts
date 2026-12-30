@@ -860,6 +860,7 @@ export async function runDaemonServe(options: {
 }
 
 export async function promptConfirmation(prompt: DaemonConfirmationPrompt): Promise<boolean> {
+	if (process.stdin.readableEnded || process.stdin.destroyed) return false;
 	process.stderr.write(`${prompt.title}\n${prompt.message}\nProceed? [y/N] `);
 	const rl = createInterface({ input: process.stdin, output: process.stderr, terminal: false });
 	try {

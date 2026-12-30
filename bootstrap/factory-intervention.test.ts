@@ -2340,7 +2340,23 @@ async function decisionDaemon(t: test.TestContext, f: Fixture) {
 	const run = (args: string[], input?: string) => spawnSync(cli, args, { env, cwd: f.root, input, encoding: "utf8", timeout: 15_000 });
 	const added = run(["add", "direction", "--yes"]);
 	assert.equal(added.status, 0, added.stderr + log);
-	return { run, socket };
+	const runWithTerminalInput = (args: string[], input: string) => spawnSync("python3", ["-c", [
+		"import errno, os, pty, subprocess, sys, termios",
+		"master, slave = pty.openpty()",
+		"attrs = termios.tcgetattr(slave)",
+		"attrs[3] &= ~termios.ECHO",
+		"termios.tcsetattr(slave, termios.TCSANOW, attrs)",
+		"os.write(master, sys.argv[1].encode() + b'\\x04')",
+		"status = subprocess.call(sys.argv[2:], stdin=slave, stderr=slave, timeout=10)",
+		"os.close(slave)",
+		"try:",
+		"    while chunk := os.read(master, 4096):",
+		"        sys.stderr.buffer.write(chunk)",
+		"except OSError as error:",
+		"    if error.errno != errno.EIO: raise",
+		"sys.exit(status)",
+	].join("\n"), input, cli, ...args], { env, cwd: f.root, encoding: "utf8", timeout: 15_000 });
+	return { run, runWithTerminalInput, socket };
 }
 
 test("real daemon CLI displays pending direction and records a choice and an explicit decline", { timeout: 60_000 }, async t => {
@@ -2406,8 +2422,17 @@ for (const source of ["file", "stdin"] as const) test(`real daemon CLI queues an
 	await waiting;
 	await review.complete(SUCCESS);
 	const escalation = savedRequests(f).find(item => item.exhaustion)!;
-	const { run, socket } = await decisionDaemon(t, f);
+	const { run, runWithTerminalInput, socket } = await decisionDaemon(t, f);
 	const args = ["respond", "direction", escalation.request_id];
+	if (source === "stdin") {
+		// Ctrl-D from a real terminal ends the brief but leaves stdin marked as a TTY.
+		const refused = runWithTerminalInput([...args, "retry", "--file", "-"], "terminal brief\n");
+		assert.equal(refused.status, 2, refused.error?.message ?? refused.stderr);
+		assert.match(refused.stderr, /--file - requires --yes.*--file <path>/);
+		assert.doesNotMatch(refused.stderr, /Proceed\?/);
+		assert.equal(savedRequests(f).find(item => item.exhaustion)?.state, "pending");
+		assert.equal(inspect(f).queue.some(item => item.reference === escalation.request_id), false);
+	}
 	assert.match(run([...args, "--decline", "--yes"]).stderr, /cannot be declined/);
 	assert.match(run([...args, "retry", "--yes"]).stderr, /requires non-empty brief/);
 	assert.equal(savedRequests(f).find(item => item.exhaustion)?.state, "pending");

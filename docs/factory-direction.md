@@ -31,7 +31,7 @@ Answer with `/factory respond <factory-id> <request-id>`:
 - **Take over the work manually:** confirm the exact request. This records your intention to continue outside the run; it does not authorize work on an occupied checkout or take over factory management.
 - **Discard the escalation:** confirm the exact request to dismiss it. This does not discard the old input, change its recorded outcome, cancel any work, or free a hold.
 
-For a daemon-managed factory, use `pi-factory respond <factory> <request-id> retry --file <path>` or pipe the brief to `pi-factory respond <factory> <request-id> retry --file - --yes`. The brief is read as UTF-8 and retained unchanged. Use `takeover` or `discard` instead of `retry` to record either of the other decisions, without a file. Exhaustion does not offer `--decline` or accept `--guidance`.
+For a daemon-managed factory, use `pi-factory respond <factory> <request-id> retry --file <path>` or pipe the brief to `pi-factory respond <factory> <request-id> retry --file - --yes`. `--file -` requires `--yes`; use `--file <path>` to confirm interactively. The brief is read as UTF-8 and retained unchanged. Use `takeover` or `discard` instead of `retry` to record either of the other decisions, without a file. Exhaustion does not offer `--decline` or accept `--guidance`.
 
 At the record-operation level, a repeated identical response returns the saved result and a changed choice or retry brief is rejected. The commands only accept pending requests. Escalation answers have no worker consumption or wake-up stage.
 

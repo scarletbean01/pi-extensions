@@ -58,6 +58,7 @@ function usage(): string {
 		"  pi-factory retry <factory> <input-id> <previous-attempt-id> [--yes]",
 		"  pi-factory submit <factory> [reference] [--file <path>] [--reference <ref>] [--json]",
 		"  pi-factory respond <factory> <request-id> (<choice-id> | --decline) [--guidance <text>] [--file <path|->] [--yes]",
+		"    For respond, --file - requires --yes.",
 		"  pi-factory clear <factory> --reason <text> --evidence <text> --acknowledge-unknown-effects [--yes]",
 	].join("\n");
 }
@@ -1035,6 +1036,7 @@ async function runDecision(action: "respond" | "clear", args: string[]): Promise
 		return invalid("Respond requires a factory, request ID, and either a choice ID or --decline.");
 	}
 	if (values.file === "") return invalid("--file path cannot be empty.");
+	if (values.file === "-" && values.yes !== true) return invalid("--file - requires --yes; use --file <path> to confirm interactively.");
 	if (isBootstrapWorkerSession(process.env)) {
 		process.stderr.write('Refusing to run changing command "respond" from inside a Bootstrap worker session.\n');
 		return DAEMON_EXIT_CODES.error;
