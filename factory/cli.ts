@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { isInputFinal } from "../bootstrap/factory-records.ts";
 import { clipGraphText } from "../bootstrap/graph-view.ts";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -25,6 +26,9 @@ import {
 	readFactoryStatusDetail,
 	readFactoryStatusList,
 	stripTerminalControl,
+	type StatusDetailResult,
+	type StatusFactoryRow,
+	type StatusListResult,
 } from "./status.ts";
 import { createViewerReader } from "./viewer/server.ts";
 
@@ -90,6 +94,199 @@ function parseMonitorOptions(args: string[]): MonitorOptions | { help: true } | 
 	return { target, showAll, intervalMs: Math.max(1, intervalSeconds * 1000) };
 }
 
+function cleanMonitorText(value: string): string {
+	return value
+		.toWellFormed()
+		.replace(/[\r\n\t\u2028\u2029]+/g, " ")
+		.replace(/[\x00-\x1f\x7f-\x9f]/g, "")
+		.replace(/[\u202a-\u202e\u2066-\u2069\p{Cf}]/gu, "")
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
+function fitMonitorLine(line: string, width: number): string {
+	if (clipGraphText(line, width) === line) return line;
+	let fitted = "";
+	for (const word of line.trim().split(/\s+/u)) {
+		const candidate = fitted ? `${fitted} ${word}` : word;
+		if (clipGraphText(candidate, width) !== candidate) break;
+		fitted = candidate;
+	}
+	while (fitted && clipGraphText(`${fitted}…`, width) !== `${fitted}…`) {
+		const lastSpace = fitted.lastIndexOf(" ");
+		if (lastSpace < 0) {
+			fitted = "";
+			break;
+		}
+		fitted = fitted.slice(0, lastSpace);
+	}
+	return fitted ? `${fitted}…` : clipGraphText("…", width);
+}
+
+function stoppedLabel(stopped: boolean | null): string {
+	return stopped === true ? "stopped" : stopped === false ? "active" : "unknown";
+}
+
+function managementLabel(row: StatusFactoryRow): string {
+	return row.control_error ? "control uncertain" : row.management ?? "unknown";
+}
+
+function listStateLabel(row: StatusFactoryRow): string {
+	if (row.summary.evidence === "unavailable") return "uncertain";
+	return row.uncertain && row.summary.state !== "uncertain" ? `${row.summary.state} uncertain` : row.summary.state;
+}
+
+function formatMonitorList(result: StatusListResult, showAll: boolean, height: number): string {
+	const groups: string[][] = [];
+	for (const row of result.factories) {
+		const lines = [
+			`Factory: ${cleanMonitorText(row.name)}`,
+			`Version: ${cleanMonitorText(row.current_version)}`,
+			`Mgmt: ${managementLabel(row)}`,
+			`Stopped: ${stoppedLabel(row.stopped)}`,
+			`State: ${listStateLabel(row)}`,
+		];
+		if (row.summary.evidence === "available" && row.summary.progress) {
+			lines.push(`Progress: ${row.summary.progress.finished}/${row.summary.progress.total} finished`);
+		}
+		lines.push(
+			`Queue: ${row.summary.evidence === "available" ? row.summary.queue_depth : "unknown"}`,
+			`Attention: ${row.summary.evidence === "available" ? row.summary.attention_count : "unknown"}`,
+		);
+		if (row.uncertain || row.summary.evidence === "unavailable") lines.push("Evidence: uncertain/damaged");
+		groups.push(lines);
+	}
+	for (const row of result.damaged) {
+		groups.push([
+			`Factory: ${cleanMonitorText(row.name)}`,
+			`Version: ${cleanMonitorText(row.current_version)}`,
+			"Mgmt: unknown",
+			"Stopped: unknown",
+			"State: uncertain",
+			"Queue: unknown",
+			"Attention: unknown",
+			"Evidence: damaged/uncertain",
+		]);
+	}
+	if (showAll) {
+		for (const row of result.deleted) {
+			groups.push([
+				`Factory: ${cleanMonitorText(row.name)}`,
+				`Version: ${cleanMonitorText(row.current_version)}`,
+				`Mgmt: ${row.management}`,
+				"Stopped: unknown",
+				"State: deleted",
+				"Queue: n/a",
+				"Attention: n/a",
+			]);
+		}
+	}
+	if (groups.length === 0) {
+		return result.deleted.length > 0
+			? `No active factories published (${result.deleted.length} deleted; pass --all to show).`
+			: "No factories published.";
+	}
+	const lines: string[] = [];
+	const budget = Math.max(1, height - 2);
+	let used = 0;
+	let shown = 0;
+	for (const group of groups) {
+		if (used + group.length > budget) break;
+		lines.push(...group);
+		used += group.length;
+		shown += 1;
+	}
+	if (shown < groups.length) {
+		lines.push(`+${groups.length - shown} more factory records; use status for full view`);
+	}
+	return lines.join("\n");
+}
+
+function queueMonitorLines(detail: StatusDetailResult, width: number): string[] {
+	const queue = detail.queue;
+	if (!queue) return ["Queue: unavailable"];
+	const open = queue.inputs.filter(row => !isInputFinal(row));
+	const head = queue.head_status.input_id
+		? queue.inputs.find(row => row.input_id === queue.head_status.input_id)
+		: undefined;
+	const chosen = head ? [head, ...open.filter(row => row.input_id !== head.input_id).slice(0, 1)] : open.slice(0, 1);
+	const lines = [`Queue: ${queue.total_inputs} total/${open.length} open`];
+	if (head) {
+		const eligibility = queue.head_status.eligible ? "eligible" : `blocked ${queue.head_status.blocking_kind ?? "unknown"}`;
+		lines.push(`Head: #${head.queue_position} ${head.disposition} ${eligibility}`);
+	} else {
+		lines.push(`Head: none · ${queue.head_status.blocking_kind ?? "empty"}`);
+	}
+	for (const row of chosen.slice(head ? 1 : 0)) {
+		lines.push(`Open: #${row.queue_position} ${row.disposition}`);
+	}
+	const omitted = Math.max(0, queue.total_inputs - chosen.length);
+	if (omitted > 0) lines.push(`+${omitted} more inputs`);
+	const hold = queue.capacity.blocking_hold ? ` · hold ${queue.capacity.blocking_hold.state}` : "";
+	lines.push(`Capacity: ${queue.capacity.queue_used}/${queue.capacity.queue_limit}${hold}`);
+	return lines.slice(0, 5).map(line => fitMonitorLine(line, width));
+}
+
+function graphMonitorLines(detail: StatusDetailResult, width: number): string[] {
+	const formatted = formatStatusDetail(detail, width).split("\n");
+	const start = formatted.findIndex(line => line.startsWith("Run graph:"));
+	if (start < 0) return ["Run graph: unavailable"];
+	const end = formatted.findIndex((line, index) => index > start && (line === "Nodes:" || line === "Pending direction requests:"));
+	const section = formatted.slice(start, end < 0 ? formatted.length : end).filter(Boolean);
+	if (section.length <= 3) return section.map(line => fitMonitorLine(line, width));
+	return [
+		fitMonitorLine(section[0]!, width),
+		fitMonitorLine(section[1]!, width),
+		`+${section.length - 2} more graph lines`,
+	].map(line => fitMonitorLine(line, width));
+}
+
+function detailMonitorLines(detail: StatusDetailResult, width: number): string[] {
+	const f = detail.factory;
+	const lines = [
+		fitMonitorLine(`Factory: ${cleanMonitorText(f.name)}`, width),
+		fitMonitorLine(`Version: ${cleanMonitorText(f.current_version)}`, width),
+		fitMonitorLine(`Mgmt: ${f.control_error ? "control uncertain" : f.deleted ? "deleted" : f.management ?? "unknown"}`, width),
+		fitMonitorLine(`Stopped: ${stoppedLabel(f.stopped)}`, width),
+		fitMonitorLine(`State: ${cleanMonitorText(detail.state)}${detail.uncertain && detail.state !== "uncertain" ? " uncertain" : ""}`, width),
+	];
+	if (detail.damaged || detail.evidence === "unavailable" || detail.uncertain || detail.uncertainty.length > 0) {
+		lines.push(detail.damaged ? "Evidence: damaged/uncertain" : "Evidence: uncertain");
+	}
+	const attentionCount = detail.attention && detail.attention.readable && !detail.attention.deleted
+		? detail.attention.total
+		: detail.uncertain ? "unknown" : 0;
+	lines.push(`Attention: ${attentionCount}`);
+	const attentionItem = detail.attention?.items[0];
+	if (attentionItem) {
+		const label = [attentionItem.source, attentionItem.requestState, attentionItem.outcome, attentionItem.reference ?? attentionItem.linkReference]
+			.filter((value): value is string => Boolean(value))
+			.map(cleanMonitorText)
+			.join(" ");
+		lines.push(fitMonitorLine(`Attention item: ${label}`, width));
+	}
+	lines.push(...queueMonitorLines(detail, width));
+	lines.push(...graphMonitorLines(detail, width));
+	lines.push(`Nodes: ${detail.nodes.length}`);
+	for (const node of detail.nodes.slice(0, 2)) {
+		lines.push(fitMonitorLine(`Node: ${cleanMonitorText(node.id)} · ${node.parked ? "parked" : node.status}`, width));
+	}
+	if (detail.nodes.length > 2) lines.push(`+${detail.nodes.length - 2} more nodes`);
+	if (detail.pending_requests.length > 0) {
+		lines.push(`Requests: ${detail.pending_requests.length} pending`);
+		lines.push(fitMonitorLine(`Question: ${cleanMonitorText(detail.pending_requests[0]!.question)}`, width));
+		if (detail.pending_requests.length > 1) lines.push(`+${detail.pending_requests.length - 1} more requests`);
+	}
+	return lines;
+}
+
+function readMonitorStatusText(statePath: string, options: MonitorOptions, width: number, height: number): string {
+	const reader = createViewerReader({ statePath, env: process.env });
+	return options.target !== undefined
+		? detailMonitorLines(readFactoryStatusDetail(reader, options.target), width).join("\n")
+		: formatMonitorList(readFactoryStatusList(reader), options.showAll, height);
+}
+
 function readStatusText(statePath: string, target: string | undefined, showAll: boolean, width: number): string {
 	const reader = createViewerReader({ statePath, env: process.env });
 	return target !== undefined
@@ -98,20 +295,17 @@ function readStatusText(statePath: string, target: string | undefined, showAll: 
 }
 
 function fitMonitorFrame(header: string, statusText: string, width: number, height: number): string {
-	const lines = [header, ...statusText.split("\n")].map(line => {
-		const fitted = clipGraphText(line, width);
-		if (fitted === line) return line;
-		return `${clipGraphText(line, Math.max(0, width - 1))}…`;
-	});
+	const lines = [header, ...statusText.split("\n")].map(line => fitMonitorLine(line, width));
 	if (lines.length <= height) return lines.join("\n");
-	const truncation = clipGraphText("… output truncated; use status for full view …", width);
+	const truncation = fitMonitorLine("… output truncated; use status for full view …", width);
 	if (height <= 1) return truncation;
 	return [...lines.slice(0, height - 1), truncation].join("\n");
 }
 
 function readStatusForMonitor(statePath: string, options: MonitorOptions): string {
 	const width = Number.isFinite(process.stdout.columns) ? Math.max(4, process.stdout.columns) : 100;
-	return readStatusText(statePath, options.target, options.showAll, width);
+	const height = Number.isFinite(process.stdout.rows) ? Math.max(1, process.stdout.rows) : 24;
+	return readMonitorStatusText(statePath, options, width, height);
 }
 
 async function runMonitor(statePath: string, options: MonitorOptions): Promise<number> {
@@ -130,18 +324,47 @@ async function runMonitor(statePath: string, options: MonitorOptions): Promise<n
 		initialStatus = `Status unavailable: ${error instanceof Error ? error.message : String(error)}`;
 	}
 	let stopping = false;
+	let suspended = false;
 	let wakeWait: (() => void) | undefined;
+	let alternateScreenEntered = false;
+	const enterAlternateScreen = () => {
+		if (alternateScreenEntered) return;
+		process.stdout.write("\u001b[?1049h\u001b[?25l");
+		alternateScreenEntered = true;
+	};
+	const leaveAlternateScreen = () => {
+		if (!alternateScreenEntered) return;
+		process.stdout.write("\u001b[?25h\u001b[0m\u001b[?1049l");
+		alternateScreenEntered = false;
+	};
 	const onSignal = () => {
 		stopping = true;
 		wakeWait?.();
 	};
+	const onQuit = () => {
+		onSignal();
+		setImmediate(() => process.exit(0));
+	};
+	const onSuspend = () => {
+		if (stopping || suspended) return;
+		suspended = true;
+		leaveAlternateScreen();
+		process.kill(process.pid, "SIGSTOP");
+	};
+	const onContinue = () => {
+		if (stopping || !suspended) return;
+		suspended = false;
+		enterAlternateScreen();
+		wakeWait?.();
+	};
 	process.on("SIGINT", onSignal);
+	process.on("SIGQUIT", onQuit);
 	process.on("SIGTERM", onSignal);
 	process.on("SIGHUP", onSignal);
-	let alternateScreenEntered = false;
+	process.on("SIGTSTP", onSuspend);
+	process.on("SIGCONT", onContinue);
 	try {
-		process.stdout.write("\u001b[?1049h\u001b[?25l");
-		alternateScreenEntered = true;
+		enterAlternateScreen();
 		while (!stopping) {
 			let statusText = initialStatus;
 			initialStatus = "";
@@ -173,9 +396,12 @@ async function runMonitor(statePath: string, options: MonitorOptions): Promise<n
 		return 0;
 	} finally {
 		process.off("SIGINT", onSignal);
+		process.off("SIGQUIT", onQuit);
 		process.off("SIGTERM", onSignal);
 		process.off("SIGHUP", onSignal);
-		if (alternateScreenEntered) process.stdout.write("\u001b[?25h\u001b[0m\u001b[?1049l");
+		process.off("SIGTSTP", onSuspend);
+		process.off("SIGCONT", onContinue);
+		leaveAlternateScreen();
 	}
 }
 
