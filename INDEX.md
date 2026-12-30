@@ -352,6 +352,7 @@ Folder: `bootstrap/`
 | [factory-web-viewer-overview.test.ts](bootstrap/factory-web-viewer-overview.test.ts) | Overview tab |
 | [factory-web-viewer-attention.test.ts](bootstrap/factory-web-viewer-attention.test.ts) | Attention items |
 | [factory-web-viewer-factories.test.ts](bootstrap/factory-web-viewer-factories.test.ts) | Factory list summaries from the API |
+| [factory-daemon-status.test.ts](bootstrap/factory-daemon-status.test.ts) | Plain-Node `pi-factory status` CLI tests (wrapper, list, detail, graph, queue, requests, attention, damaged/uncertain) |
 | [factory-web-viewer-cards.test.ts](bootstrap/factory-web-viewer-cards.test.ts) | Factory cards and sidebar status |
 | [factory-web-viewer-deletion.test.ts](bootstrap/factory-web-viewer-deletion.test.ts) | Deleted and damaged factories |
 | [factory-web-viewer-queue.test.ts](bootstrap/factory-web-viewer-queue.test.ts) | Queue and receipts |

@@ -13,7 +13,7 @@ import { liveSnapshot } from "./viewer/live.ts";
 import { queueSnapshot } from "./viewer/queue.ts";
 import { projectViewerDeletion, type ViewerDeletionSummary } from "./viewer/sanitize.ts";
 import { createViewerReader } from "./viewer/server.ts";
-import { factorySummary, unavailableSummary, type FactorySummary } from "./viewer/summary.ts";
+import { factoryAttention, factorySummary, unavailableSummary, type FactorySummary, type SharedAttentionItem, type SharedAttentionSummary } from "./viewer/summary.ts";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -21,7 +21,7 @@ export type ViewerReader = ReturnType<typeof createViewerReader>;
 export type LiveSnapshotResult = ReturnType<typeof liveSnapshot>;
 export type LiveGraphResult = LiveSnapshotResult["graph"];
 export type LiveGraphNode = Extract<LiveGraphResult, { evidence: "available" }>["nodes"][number];
-export type AttentionSummary = ReturnType<typeof queueSnapshot>["attention"];
+export type AttentionSummary = SharedAttentionSummary;
 export type FactoryManagement = "managed" | "unmanaged" | null;
 
 export interface StatusFactoryRow {
@@ -235,7 +235,7 @@ interface SharedFactoryEvidence {
 	queue: QueueView;
 	live: LiveSnapshotResult;
 	summary: FactorySummary | null;
-	attention: AttentionSummary;
+	attention: AttentionSummary | null;
 	pendingRequests: StatusPendingRequest[];
 	requestErrors: string[];
 	nodeErrors: string[];
@@ -249,7 +249,12 @@ function collectFactoryEvidence(reader: ViewerReader, factoryId: string): Shared
 	const queue = buildQueueView(inspection, false);
 	const live = liveSnapshot(inspection, releases, blockedPaths);
 	const viewerQueue = queueSnapshot(inspection, factoryId, "all", blockedPaths);
-	const attention = viewerQueue.attention;
+	let attention: AttentionSummary | null = null;
+	try {
+		attention = factoryAttention(live, viewerQueue);
+	} catch {
+		attention = null;
+	}
 	let summary: FactorySummary | null = null;
 	if (!inspection.deleted) {
 		try {
@@ -622,14 +627,15 @@ function formatNodeLine(node: LiveGraphNode): string {
 }
 
 function formatFactoryStateLabel(row: StatusFactoryRow): string {
-	if (row.uncertain || row.summary.evidence === "unavailable") return "uncertain";
+	if (row.summary.evidence === "unavailable") return "uncertain";
 	const { state, outcome, settlement, progress } = row.summary;
-	if (state === "running" && progress) return `running (${progress.finished}/${progress.total})`;
-	if (state === "ended" && (outcome || settlement)) {
+	let label = state;
+	if (state === "running" && progress) label = `running (${progress.finished}/${progress.total})`;
+	else if (state === "ended" && (outcome || settlement)) {
 		const parts = [outcome, settlement].filter(Boolean);
-		return `ended (${parts.join(", ")})`;
+		label = `ended (${parts.join(", ")})`;
 	}
-	return state;
+	return row.uncertain && state !== "uncertain" ? `${label} [uncertain]` : label;
 }
 
 export function formatStatusList(result: StatusListResult, options: { all?: boolean } = {}): string {
@@ -670,36 +676,71 @@ export function formatStatusList(result: StatusListResult, options: { all?: bool
 	return lines.join("\n");
 }
 
+function formatAttentionItem(item: SharedAttentionItem): string {
+	const refs: string[] = [];
+	if (item.requestId) refs.push(`request=${stripTerminalControl(item.requestId)}`);
+	if (item.proposalId) refs.push(`proposal=${stripTerminalControl(item.proposalId)}`);
+	if (item.inputId) refs.push(`input=${stripTerminalControl(item.inputId)}`);
+	if (item.attemptId) refs.push(`attempt=${stripTerminalControl(item.attemptId)}`);
+	const suffix = refs.length > 0 ? ` [${refs.join(", ")}]` : "";
+	const ref = item.reference ?? item.linkReference;
+	const refPrefix = ref ? `${stripTerminalControl(ref)} ` : "";
+	switch (item.source) {
+		case "blocked": {
+			const kind = stripTerminalControl(item.blockingKind ?? "blocked");
+			const reason = item.reason ? `: ${stripTerminalControl(item.reason)}` : "";
+			return `  - Blocked head: ${refPrefix}(${kind}${reason})${suffix}`;
+		}
+		case "request": {
+			const st = item.requestState ? stripTerminalControl(item.requestState) : "awaiting_answer";
+			return `  - Direction request (${st})${suffix}`;
+		}
+		case "proposal":
+			return `  - Constraint proposal awaiting review${suffix}`;
+		case "failed_run":
+			return `  - Failed run${refPrefix ? `: ${refPrefix.trim()}` : ""}${suffix}`;
+		case "result":
+			return `  - Recent ${stripTerminalControl(item.outcome ?? "result")}${refPrefix ? `: ${refPrefix.trim()}` : ""}${suffix}`;
+		case "pending_restart": {
+			const seq = item.restartSeq !== null && item.restartSeq !== undefined && item.maxRestarts !== null && item.maxRestarts !== undefined
+				? ` ${item.restartSeq}/${item.maxRestarts}`
+				: "";
+			const rem = item.remainingRestarts !== null && item.remainingRestarts !== undefined
+				? ` (${item.remainingRestarts} left)`
+				: "";
+			const stopped = item.stopped ? " [stopped]" : "";
+			return `  - Pending restart${seq}${rem}${stopped}${suffix}`;
+		}
+		case "restart_skipped": {
+			const reason = item.reason ? `: ${stripTerminalControl(item.reason)}` : "";
+			return `  - Restart skipped${reason}${suffix}`;
+		}
+		case "restart_exhausted": {
+			const used = item.usedRestarts !== null && item.usedRestarts !== undefined && item.maxRestarts !== null && item.maxRestarts !== undefined
+				? ` (${item.usedRestarts}/${item.maxRestarts})`
+				: "";
+			return `  - Restart limit exhausted${used}${suffix}`;
+		}
+		case "previous_report_unavailable": {
+			const reason = item.reason ? `: ${stripTerminalControl(item.reason)}` : "";
+			return `  - Previous run report unavailable${reason}${suffix}`;
+		}
+		case "uncertain":
+			return "  - Unconfirmed evidence";
+		default:
+			return `  - ${stripTerminalControl(item.source)}${item.reason ? `: ${stripTerminalControl(item.reason)}` : ""}${suffix}`;
+	}
+}
+
 function formatAttentionLines(detail: StatusDetailResult): string[] {
-	const items = detail.attention?.items ?? [];
-	const head = detail.queue?.head_status;
-	const blockedHead = Boolean(
-		head?.input_id
-		&& !head.eligible
-		&& head.blocking_kind
-		&& head.blocking_kind !== "empty",
-	);
-	const listCount = detail.summary?.evidence === "available" ? detail.summary.attention_count : items.length;
-	if (items.length === 0 && !blockedHead && listCount === 0) return [];
-	const lines: string[] = [`Attention (${listCount}):`];
-	if (blockedHead && head) {
-		const ref = stripTerminalControl(head.reference ?? head.input_id ?? "");
-		const kind = stripTerminalControl(head.blocking_kind ?? "blocked");
-		const reason = head.reason ? `: ${stripTerminalControl(head.reason)}` : "";
-		lines.push(`  - Blocked head: ${ref} (${kind}${reason})`);
+	const attention = detail.attention;
+	if (!attention || attention.deleted || !attention.readable || attention.total === 0) return [];
+	const lines: string[] = [`Attention (${attention.total}):`];
+	for (const item of attention.items) {
+		lines.push(formatAttentionItem(item));
 	}
-	for (const item of items) {
-		const refs: string[] = [];
-		if ("request_id" in item && item.request_id) refs.push(`request=${stripTerminalControl(String(item.request_id))}`);
-		if ("proposal_id" in item && item.proposal_id) refs.push(`proposal=${stripTerminalControl(String(item.proposal_id))}`);
-		if ("input_id" in item && item.input_id) refs.push(`input=${stripTerminalControl(String(item.input_id))}`);
-		if ("attempt_id" in item && item.attempt_id) refs.push(`attempt=${stripTerminalControl(String(item.attempt_id))}`);
-		if ("task_id" in item && item.task_id) refs.push(`run=${stripTerminalControl(String(item.task_id))}`);
-		const suffix = refs.length > 0 ? ` [${refs.join(", ")}]` : "";
-		lines.push(`  - ${stripTerminalControl(item.label)}: ${stripTerminalControl(item.explanation)}${suffix}`);
-	}
-	if (items.length === 0 && !blockedHead && listCount > 0 && detail.uncertainty.length > 0) {
-		lines.push(`  - Unconfirmed evidence: ${stripTerminalControl(detail.uncertainty.join("; "))}`);
+	if (attention.total > attention.items.length) {
+		lines.push(`  - ...and ${attention.total - attention.items.length} more item(s)`);
 	}
 	return lines;
 }
@@ -712,9 +753,11 @@ export function formatStatusDetail(detail: StatusDetailResult, width = 100): str
 			? (f.deletion?.deleted_at ? `deleted at ${stripTerminalControl(f.deletion.deleted_at)}` : "deleted")
 			: formatManagementLabel(f.management);
 	const stopped = f.stopped === true ? "stopped" : f.stopped === false ? "active" : "unknown";
+	const rawState = stripTerminalControl(detail.state);
+	const stateLabel = detail.uncertain && detail.state !== "uncertain" ? `${rawState} [uncertain]` : rawState;
 	const lines: string[] = [
 		`Factory: ${stripTerminalControl(f.name)} (${f.factory_id})`,
-		`Version: ${stripTerminalControl(f.current_version)}  Management: ${mgmt}  Stopped: ${stopped}  State: ${stripTerminalControl(detail.state)}`,
+		`Version: ${stripTerminalControl(f.current_version)}  Management: ${mgmt}  Stopped: ${stopped}  State: ${stateLabel}`,
 		`Reason: ${stripTerminalControl(detail.reason)}`,
 	];
 	if (detail.uncertainty.length > 0) {
@@ -764,9 +807,6 @@ export function formatStatusDetail(detail: StatusDetailResult, width = 100): str
 				lines.push(`    Exhaustion: blocked_by=${JSON.stringify(req.exhaustion.blocked_by)} on_exhausted=${req.exhaustion.on_exhausted}`);
 			}
 		}
-	}
-	if (detail.request_errors.length > 0) {
-		lines.push("", `Direction request evidence errors: ${detail.request_errors.map(stripTerminalControl).join("; ")}`);
 	}
 	return lines.join("\n");
 }

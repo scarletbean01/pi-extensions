@@ -43,13 +43,49 @@ export interface SummaryBounds {
 	now?: () => number;
 }
 
-interface CardApi { summarizeFactoryCard(live: unknown, queue: unknown): Omit<FactorySummaryAvailable, "evidence"> | null }
+export interface SharedAttentionItem {
+	key: string;
+	tier: "person" | "failure" | "notice";
+	source: string;
+	view: string;
+	blockingKind?: string;
+	requestState?: string;
+	outcome?: string;
+	reference?: string;
+	linkReference?: string;
+	reason?: string;
+	skipAction?: "retry" | "receipt";
+	restartSeq?: number | null;
+	maxRestarts?: number | null;
+	remainingRestarts?: number | null;
+	usedRestarts?: number | null;
+	trigger?: string;
+	stopped?: boolean;
+	inputId?: string;
+	attemptId?: string;
+	requestId?: string;
+	proposalId?: string;
+}
+
+export interface SharedAttentionSummary {
+	deleted: boolean;
+	readable: boolean;
+	total: number;
+	items: SharedAttentionItem[];
+}
+
+interface CardApi {
+	summarizeFactoryCard(live: unknown, queue: unknown): Omit<FactorySummaryAvailable, "evidence"> | null;
+	summarizeAttentionItems(live: unknown, queue: unknown): SharedAttentionSummary | null;
+}
 
 export interface CardRunner {
 	summarize(live: unknown, queue: unknown): Omit<FactorySummaryAvailable, "evidence"> | null;
+	summarizeAttention?(live: unknown, queue: unknown): SharedAttentionSummary | null;
 }
 
 const CALL_SCRIPT = new Script("__card_api.summarizeFactoryCard(__card_live, __card_queue)", { filename: "summary-call.js" });
+const CALL_ATTENTION_SCRIPT = new Script("__card_api.summarizeAttentionItems(__card_live, __card_queue)", { filename: "attention-call.js" });
 
 let cachedRunner: CardRunner | undefined;
 function pageCardRunner(): CardRunner {
@@ -58,23 +94,106 @@ function pageCardRunner(): CardRunner {
 	const context = createContext(Object.create(null)) as Record<string, unknown>;
 	new Script(source, { filename: "safe.js" }).runInContext(context, { timeout: SUMMARY_VM_TIMEOUT_MS });
 	const api = (context as { FactoryViewerSafe?: CardApi }).FactoryViewerSafe;
-	if (!api || typeof api.summarizeFactoryCard !== "function") {
-		throw new Error("FactoryViewerSafe.summarizeFactoryCard is unavailable");
+	if (!api || typeof api.summarizeFactoryCard !== "function" || typeof api.summarizeAttentionItems !== "function") {
+		throw new Error("FactoryViewerSafe summary/attention helpers are unavailable");
 	}
 	context.__card_api = api;
+	const runWith = <T>(script: Script, live: unknown, queue: unknown): T => {
+		context.__card_live = live;
+		context.__card_queue = queue;
+		try {
+			return script.runInContext(context, { timeout: SUMMARY_VM_TIMEOUT_MS }) as T;
+		} finally {
+			delete context.__card_live;
+			delete context.__card_queue;
+		}
+	};
 	cachedRunner = {
-		summarize(live, queue) {
-			context.__card_live = live;
-			context.__card_queue = queue;
-			try {
-				return CALL_SCRIPT.runInContext(context, { timeout: SUMMARY_VM_TIMEOUT_MS }) as Omit<FactorySummaryAvailable, "evidence"> | null;
-			} finally {
-				delete context.__card_live;
-				delete context.__card_queue;
-			}
-		},
+		summarize: (live, queue) => runWith<Omit<FactorySummaryAvailable, "evidence"> | null>(CALL_SCRIPT, live, queue),
+		summarizeAttention: (live, queue) => runWith<SharedAttentionSummary | null>(CALL_ATTENTION_SCRIPT, live, queue),
 	};
 	return cachedRunner;
+}
+
+function optionalString(value: unknown): string | undefined {
+	return typeof value === "string" && value ? value : undefined;
+}
+
+function optionalNumberOrNull(value: unknown): number | null | undefined {
+	if (value === null) return null;
+	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function pickAttentionSummary(raw: unknown): SharedAttentionSummary {
+	if (!raw || typeof raw !== "object") {
+		throw new Error("Factory attention summary returned invalid data");
+	}
+	const obj = raw as Record<string, unknown>;
+	const rawItems = Array.isArray(obj.items) ? obj.items : [];
+	const items: SharedAttentionItem[] = [];
+	for (let i = 0; i < rawItems.length; i += 1) {
+		const entry = rawItems[i];
+		if (!entry || typeof entry !== "object") continue;
+		const row = entry as Record<string, unknown>;
+		const tier = row.tier === "person" || row.tier === "failure" || row.tier === "notice" ? row.tier : "notice";
+		const item: SharedAttentionItem = {
+			key: typeof row.key === "string" ? row.key : String(i),
+			tier,
+			source: typeof row.source === "string" ? row.source : "unknown",
+			view: typeof row.view === "string" ? row.view : "work",
+		};
+		const blockingKind = optionalString(row.blockingKind);
+		const requestState = optionalString(row.requestState);
+		const outcome = optionalString(row.outcome);
+		const reference = optionalString(row.reference);
+		const linkReference = optionalString(row.linkReference);
+		const reason = optionalString(row.reason);
+		const trigger = optionalString(row.trigger);
+		const inputId = optionalString(row.inputId);
+		const attemptId = optionalString(row.attemptId);
+		const requestId = optionalString(row.requestId);
+		const proposalId = optionalString(row.proposalId);
+		const restartSeq = optionalNumberOrNull(row.restartSeq);
+		const maxRestarts = optionalNumberOrNull(row.maxRestarts);
+		const remainingRestarts = optionalNumberOrNull(row.remainingRestarts);
+		const usedRestarts = optionalNumberOrNull(row.usedRestarts);
+		if (blockingKind) item.blockingKind = blockingKind;
+		if (requestState) item.requestState = requestState;
+		if (outcome) item.outcome = outcome;
+		if (reference) item.reference = reference;
+		if (linkReference) item.linkReference = linkReference;
+		if (reason) item.reason = reason;
+		if (row.skipAction === "retry" || row.skipAction === "receipt") item.skipAction = row.skipAction;
+		if (restartSeq !== undefined) item.restartSeq = restartSeq;
+		if (maxRestarts !== undefined) item.maxRestarts = maxRestarts;
+		if (remainingRestarts !== undefined) item.remainingRestarts = remainingRestarts;
+		if (usedRestarts !== undefined) item.usedRestarts = usedRestarts;
+		if (trigger) item.trigger = trigger;
+		if (typeof row.stopped === "boolean") item.stopped = row.stopped;
+		if (inputId) item.inputId = inputId;
+		if (attemptId) item.attemptId = attemptId;
+		if (requestId) item.requestId = requestId;
+		if (proposalId) item.proposalId = proposalId;
+		items.push(item);
+	}
+	return {
+		deleted: Boolean(obj.deleted),
+		readable: Boolean(obj.readable),
+		total: typeof obj.total === "number" && Number.isFinite(obj.total) ? obj.total : items.length,
+		items,
+	};
+}
+
+/** Attention items and total for one factory, computed by the same `safe.js` helper that `factorySummary` uses. */
+export function factoryAttention(
+	live: unknown,
+	queue: unknown,
+	runner: CardRunner = pageCardRunner(),
+): SharedAttentionSummary {
+	if (typeof runner.summarizeAttention !== "function") {
+		throw new Error("FactoryViewerSafe.summarizeAttentionItems is unavailable");
+	}
+	return pickAttentionSummary(runner.summarizeAttention(live, queue));
 }
 
 /** Rebuild a summary card as plain host objects containing only the explicitly allowlisted fields. */

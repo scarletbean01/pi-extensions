@@ -55,6 +55,7 @@ test("pi-factory status reports no factories when store is empty (text and --jso
 	const root = mkdtempSync(join(tmpdir(), "pi-factory-status-empty-"));
 	try {
 		const env = makeEnv(root);
+		const before = snapshotStateDir(root);
 		const textRes = runCli(["status"], env);
 		assert.equal(textRes.status, 0, `stderr: ${textRes.stderr}`);
 		assert.match(textRes.stdout, /no factories/i);
@@ -66,6 +67,7 @@ test("pi-factory status reports no factories when store is empty (text and --jso
 		assert.deepEqual(parsed.factories, []);
 		assert.deepEqual(parsed.damaged, []);
 		assert.deepEqual(parsed.deleted, []);
+		assertStateDirUnchanged(root, before, "empty store root");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
@@ -270,16 +272,23 @@ test("pi-factory status <factory> shows queue, Run graph, and node statuses for 
 	assert.match(detailRes.stdout, /Nodes:/);
 	assert.match(detailRes.stdout, /build.*succeeded/i);
 	assert.match(detailRes.stdout, /check.*(waiting|pending)/i);
+	// A healthy running factory whose second queued input is only held by its own run (factory_held) has zero attention items.
+	assert.equal(detailRes.stdout.includes("Attention ("), false, `unexpected attention section for factory_held backlog:\n${detailRes.stdout}`);
 
 	const jsonRes = runCli(["status", "runner-factory", "--json"], env);
 	assert.equal(jsonRes.status, 0, `stderr: ${jsonRes.stderr}`);
 	const parsed = JSON.parse(jsonRes.stdout) as {
 		state: string;
+		summary: { attention_count: number };
+		attention: { total: number; items: unknown[] };
 		queue: { total_inputs: number; inputs: Array<{ reference: string }> };
 		graph: { evidence: string; nodes: Array<{ id: string; status: string }> };
 		nodes: Array<{ id: string; status: string }>;
 	};
 	assert.equal(parsed.state, "running");
+	assert.equal(parsed.summary.attention_count, 0);
+	assert.equal(parsed.attention.total, 0);
+	assert.deepEqual(parsed.attention.items, []);
 	assert.equal(parsed.queue.total_inputs, 2);
 	assert.deepEqual(parsed.queue.inputs.map(i => i.reference), ["run-ref-1", "run-ref-2"]);
 	assert.equal(parsed.graph.evidence, "available");
@@ -628,8 +637,17 @@ test("pi-factory status list and detail agree on damaged Direction request and n
 	}
 	const reqRow = listJson.factories.find(x => x.name === "req-damaged")!;
 	assert.ok(reqRow.uncertainty.some(u => /request|digest/i.test(u)), `expected request error, got: ${reqRow.uncertainty.join("; ")}`);
+	// State preservation: keep real state and add an `[uncertain]` marker rather than replacing it with plain `uncertain`.
+	const reqLine = listText.trim().split("\n").find(l => l.startsWith("req-damaged "))!;
+	assert.match(reqLine, /ended \(succeeded, unsettled\) \[uncertain\]/, `expected preserved ended state with [uncertain] marker, got: ${reqLine}`);
+	const reqDetailText = runCli(["status", "req-damaged"], env).stdout;
+	assert.match(reqDetailText, /State:\s+ended \[uncertain\]/, `expected detail header to preserve ended [uncertain], got:\n${reqDetailText}`);
+	// Avoid duplicating request_errors under two headings in detail text.
+	assert.equal(reqDetailText.includes("Direction request evidence errors:"), false, `unexpected duplicate request error section:\n${reqDetailText}`);
 	const nodeRow = listJson.factories.find(x => x.name === "node-damaged-2")!;
 	assert.ok(nodeRow.uncertainty.some(u => /Node build/i.test(u)), `expected node error, got: ${nodeRow.uncertainty.join("; ")}`);
+	const nodeLine = listText.trim().split("\n").find(l => l.startsWith("node-damaged-2 "))!;
+	assert.match(nodeLine, /running \(0\/1\) \[uncertain\]/, `expected preserved running state with [uncertain] marker, got: ${nodeLine}`);
 });
 
 test("pi-factory status preserves known management when inspection throws instead of defaulting to unmanaged", { timeout: 60000 }, t => {
@@ -784,7 +802,7 @@ test("pi-factory status keeps local paths and routes intact while stripping term
 	assert.equal(textRes.stdout.includes("\x07"), false, "text must strip BEL control char");
 });
 
-test("pi-factory status detail prints attention summaries counted by the list", { timeout: 60000 }, async t => {
+test("pi-factory status detail prints attention summaries matching the shared viewer window and omits empty attention", { timeout: 60000 }, async t => {
 	const f = serviceFixture(t, ["builder"]);
 	const statePath = join(f.root, "factories.sqlite");
 	const coordinationPath = join(f.root, "factory-coordination.sqlite");
@@ -796,18 +814,26 @@ test("pi-factory status detail prints attention summaries counted by the list", 
 		agents: [{ node_id: "build", persona: "builder", sub_task: "Work" }],
 	};
 	const published = ops({ action: "publish", name: "attn-factory", draft, sessionModel });
+	const idleHealthy = ops({ action: "publish", name: "attn-healthy", draft, sessionModel });
 	const auth = createManagerAuthority({ pi_session_id: "sess-attn" });
 	ops({ action: "resume", factory_id: published.factory_id, authority: auth });
-	ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "attn-ref-1", brief: "Fail once" });
-	const run = await ops({ action: "launch", factory_id: published.factory_id, authority: auth });
-	const buildEntry = run.manifest.pane_manifest[0]!;
-	const buildConfig = readJson<WorkerConfig>(join(run.manifest.session_dir, `${buildEntry.instance_id}.config.json`));
-	atomicJson(
-		resultPath(run.manifest.session_dir, buildEntry.instance_id),
-		completionRecord(buildConfig, { agent_name: buildEntry.persona_name, node_id: "build", status: "failure", summary: "Boom", detail: "Failed" }, "not_required", "2026-01-01T00:00:01.000Z"),
-	);
-	await ops({ action: "settle_run", factory_id: published.factory_id, authority: auth });
+
+	// Settle 6 failed runs (one beyond ATTENTION_RESULT_WINDOW = 5) so the oldest failure is evicted from attention.
+	const inputIds: string[] = [];
+	for (let i = 1; i <= 6; i += 1) {
+		const submitted = ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: `attn-ref-${i}`, brief: `Fail ${i}` });
+		inputIds.push(submitted.input_id);
+		const run = await ops({ action: "launch", factory_id: published.factory_id, authority: auth });
+		const buildEntry = run.manifest.pane_manifest[0]!;
+		const buildConfig = readJson<WorkerConfig>(join(run.manifest.session_dir, `${buildEntry.instance_id}.config.json`));
+		atomicJson(
+			resultPath(run.manifest.session_dir, buildEntry.instance_id),
+			completionRecord(buildConfig, { agent_name: buildEntry.persona_name, node_id: "build", status: "failure", summary: `Boom ${i}`, detail: `Failed ${i}` }, "not_required", `2026-01-01T00:00:0${i}.000Z`),
+		);
+		await ops({ action: "settle_run", factory_id: published.factory_id, authority: auth });
+	}
 	revokeManagerAuthority(auth);
+	assert.ok(idleHealthy.factory_id);
 
 	const env = makeEnv(f.root, {
 		HOME: f.home,
@@ -820,17 +846,25 @@ test("pi-factory status detail prints attention summaries counted by the list", 
 		factories: Array<{ name: string; summary: { evidence: string; attention_count: number } }>;
 	};
 	const row = listJson.factories.find(x => x.name === "attn-factory")!;
-	assert.ok(row.summary.evidence === "available" && row.summary.attention_count >= 1);
+	assert.equal(row.summary.evidence, "available");
+	assert.equal(row.summary.attention_count, 5, "viewer attention window keeps only the 5 most recent failed runs");
 
 	const detailJson = JSON.parse(runCli(["status", "attn-factory", "--json"], env).stdout) as {
 		summary: { evidence: string; attention_count: number };
-		attention: { count: number; items: Array<{ kind: string; label: string; explanation: string }> } | null;
+		attention: { total: number; items: Array<{ source: string; inputId?: string }> } | null;
 	};
 	assert.equal(detailJson.summary.attention_count, row.summary.attention_count);
-	assert.ok(detailJson.attention && detailJson.attention.count >= 1);
-	assert.ok(detailJson.attention.items.some(item => item.kind === "failed_run"));
+	assert.ok(detailJson.attention);
+	assert.equal(detailJson.attention.total, 5);
+	assert.equal(detailJson.attention.items.length, 5);
+	assert.equal(detailJson.attention.items.every(item => item.source === "failed_run"), true);
+	assert.equal(detailJson.attention.items.some(item => item.inputId === inputIds[0]), false, "oldest settled failure must not remain in attention");
 
 	const detailText = runCli(["status", "attn-factory"], env).stdout;
-	assert.match(detailText, /Attention \(/);
+	assert.match(detailText, /Attention \(5\):/);
 	assert.match(detailText, /Failed run/i);
+	assert.equal(detailText.includes(inputIds[0]!), false, "evicted oldest failure must not appear in attention text");
+
+	const healthyText = runCli(["status", "attn-healthy"], env).stdout;
+	assert.equal(healthyText.includes("Attention ("), false, `healthy factory must have no Attention section:\n${healthyText}`);
 });
