@@ -320,6 +320,76 @@ export function takeoverFactory(ctx: ManagementContext, request: Takeover): Resu
 	} finally { if (inTx && db) try { db.exec("ROLLBACK"); } catch {} db?.close(); }
 }
 
+export interface AddManagerConflict {
+	kind: "live" | "dead" | "unknown";
+	pid: number;
+	incarnation_id: string;
+	message: string;
+}
+
+function classifyAddManagerConflict(
+	factoryRow: Pick<StoredFactory, "name" | "factory_id">,
+	existingManager: StoredManager | undefined,
+	authRecord: ReturnType<typeof requireAuthority>,
+): AddManagerConflict | undefined {
+	if (!existingManager || authorityMatches(existingManager, authRecord)) return undefined;
+	let alive = true;
+	let livenessError: string | undefined;
+	try {
+		alive = priorManagerCanStillRun(existingManager);
+	} catch (error) {
+		livenessError = errorMessage(error);
+	}
+	if (livenessError) {
+		return {
+			kind: "unknown",
+			pid: existingManager.pid,
+			incarnation_id: existingManager.incarnation_id,
+			message: `Cannot add factory "${factoryRow.name}" (${factoryRow.factory_id}): cannot verify whether prior manager PID ${existingManager.pid} is still alive (${livenessError})`,
+		};
+	}
+	if (alive) {
+		return {
+			kind: "live",
+			pid: existingManager.pid,
+			incarnation_id: existingManager.incarnation_id,
+			message: `Cannot add factory "${factoryRow.name}" (${factoryRow.factory_id}): currently managed by live Pi session (PID ${existingManager.pid}, incarnation ${existingManager.incarnation_id}). Hand it back or close that session first.`,
+		};
+	}
+	return {
+		kind: "dead",
+		pid: existingManager.pid,
+		incarnation_id: existingManager.incarnation_id,
+		message: `Cannot add factory "${factoryRow.name}" (${factoryRow.factory_id}): has a prior manager record (PID ${existingManager.pid}, incarnation ${existingManager.incarnation_id}) that is no longer running; take over management before adding.`,
+	};
+}
+
+/** Read-only precheck sharing the exact live-vs-dead manager classification used by `addFactory`. */
+export function inspectAddManagerConflict(
+	path: string,
+	factoryIdToken: string,
+	authority: ManagerAuthority,
+): AddManagerConflict | undefined {
+	const factoryId = validateToken(factoryIdToken, "factory_id");
+	const authRecord = requireAuthority(authority);
+	const db = openWritableDb(path, false);
+	if (!db) throw new Error(`Factory not found: ${factoryId}`);
+	try {
+		const { factoryRow } = assertFactoryMutable(db, factoryId);
+		const version = schemaVersion(db);
+		if (version < 2) return undefined;
+		const { manager } = verifyEstablishedState(
+			factoryRow,
+			selectState(db, factoryId),
+			selectManager(db, factoryId),
+			hasAcceptedInputs(db, factoryId),
+		);
+		return classifyAddManagerConflict(factoryRow, manager, authRecord);
+	} finally {
+		db.close();
+	}
+}
+
 export function addFactory(ctx: ManagementContext, request: AddFactory): AddFactoryResult {
 	const { path, atCommit } = ctx;
 	const factoryId = validateToken(request.factory_id, "factory_id");
@@ -339,28 +409,8 @@ export function addFactory(ctx: ManagementContext, request: AddFactory): AddFact
 			selectManager(db, factoryId),
 			hasAcceptedInputs(db, factoryId),
 		);
-		if (existingManager && !authorityMatches(existingManager, authRecord)) {
-			let alive = true;
-			let livenessError: string | undefined;
-			try {
-				alive = priorManagerCanStillRun(existingManager);
-			} catch (error) {
-				livenessError = errorMessage(error);
-			}
-			if (livenessError) {
-				throw new Error(
-					`Cannot add factory "${factoryRow.name}" (${factoryRow.factory_id}): cannot verify whether prior manager PID ${existingManager.pid} is still alive (${livenessError})`,
-				);
-			}
-			if (alive) {
-				throw new Error(
-					`Cannot add factory "${factoryRow.name}" (${factoryRow.factory_id}): currently managed by live Pi session (PID ${existingManager.pid}, incarnation ${existingManager.incarnation_id}). Hand it back or close that session first.`,
-				);
-			}
-			throw new Error(
-				`Cannot add factory "${factoryRow.name}" (${factoryRow.factory_id}): has a prior manager record (PID ${existingManager.pid}, incarnation ${existingManager.incarnation_id}) that is no longer running; take over management before adding.`,
-			);
-		}
+		const conflict = classifyAddManagerConflict(factoryRow, existingManager, authRecord);
+		if (conflict) throw new Error(conflict.message);
 		if (!existingManager) {
 			const manager: Omit<StoredManager, "record_digest"> = {
 				factory_id: factoryId,

@@ -1,4 +1,4 @@
-import { dirname, join, resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	DAEMON_EXIT_CODES,
@@ -7,21 +7,24 @@ import {
 	isBootstrapWorkerSession,
 	probeDaemon,
 	promptConfirmation,
+	rawDaemonSocketPath,
 	resolveDaemonSocketPath,
+	resolveFactoryStatePath,
 	runDaemonServe,
 	sendDaemonRequest,
 	type DaemonResponse,
+	type DaemonStatusInfo,
 } from "./daemon.ts";
 import {
 	formatStatusDetail,
 	formatStatusList,
 	readFactoryStatusDetail,
 	readFactoryStatusList,
-	resolveFactoryStatePath,
 } from "./status.ts";
 import { createViewerReader } from "./viewer/server.ts";
 
 const BOOTSTRAP_EXTENSION_PATH = resolve(dirname(fileURLToPath(import.meta.url)), "..", "bootstrap.ts");
+const MAX_CONFIRM_REPROMPTS = 5;
 
 function usage(): string {
 	return [
@@ -47,6 +50,22 @@ function formatCommandError(error: unknown): { code: number; message: string } {
 		return { code: DAEMON_EXIT_CODES.connectionLost, message: error.message };
 	}
 	return { code: DAEMON_EXIT_CODES.error, message: error instanceof Error ? error.message : String(error) };
+}
+
+async function probeDaemonForStatus(env: NodeJS.ProcessEnv): Promise<DaemonStatusInfo> {
+	let socketPath: string;
+	try {
+		socketPath = resolveDaemonSocketPath(env);
+	} catch (error) {
+		let fallback = "";
+		try { fallback = rawDaemonSocketPath(env); } catch { /* ignore */ }
+		return {
+			running: false,
+			socket_path: fallback,
+			error: error instanceof Error ? error.message : String(error),
+		};
+	}
+	return probeDaemon(socketPath);
 }
 
 async function runStatus(rest: string[]): Promise<number> {
@@ -78,8 +97,7 @@ async function runStatus(rest: string[]): Promise<number> {
 	}
 
 	const statePath = resolveFactoryStatePath(process.env);
-	const socketPath = resolveDaemonSocketPath(process.env);
-	const daemon = await probeDaemon(socketPath);
+	const daemon = await probeDaemonForStatus(process.env);
 	const reader = createViewerReader({ statePath, env: process.env });
 	if (target !== undefined) {
 		if (showAll) {
@@ -119,14 +137,35 @@ async function runConfirmedDaemonCommand(
 	let res = await sendDaemonRequest(socketPath, {
 		action,
 		args,
-		confirmed: yes,
+		confirmed: false,
 	});
-	if (!res.ok && res.confirmation_required) {
+	for (let attempt = 0; !res.ok && res.confirmation_required; attempt++) {
 		const prompt = res.confirmation_required;
+		if (yes) {
+			if (attempt > 0) {
+				process.stderr.write(`${prompt.title}\n${prompt.message}\n`);
+				process.stderr.write("Target changed before confirmation completed; re-run with --yes to confirm the updated facts.\n");
+				return DAEMON_EXIT_CODES.usage;
+			}
+			res = await sendDaemonRequest(socketPath, {
+				action,
+				args,
+				confirmed: true,
+				confirmation_digest: prompt.digest,
+			});
+			continue;
+		}
 		if (!process.stdin.isTTY || !process.stderr.isTTY) {
 			process.stderr.write(`${prompt.title}\n${prompt.message}\n`);
 			process.stderr.write("Confirmation required in non-interactive mode; re-run with --yes to confirm.\n");
 			return DAEMON_EXIT_CODES.usage;
+		}
+		if (attempt >= MAX_CONFIRM_REPROMPTS) {
+			process.stderr.write("Target kept changing during confirmation; aborting without making changes.\n");
+			return DAEMON_EXIT_CODES.error;
+		}
+		if (attempt > 0) {
+			process.stderr.write("The target changed since the previous prompt. Please review the updated facts:\n");
 		}
 		const accepted = await promptConfirmation(prompt);
 		if (!accepted) {
@@ -137,6 +176,7 @@ async function runConfirmedDaemonCommand(
 			action,
 			args,
 			confirmed: true,
+			confirmation_digest: prompt.digest,
 		});
 	}
 	if (!res.ok) {

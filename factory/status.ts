@@ -6,8 +6,8 @@ import {
 	type GraphViewNode,
 } from "../bootstrap/graph-view.ts";
 import type { DirectionRequestView } from "../bootstrap/factory-requests.ts";
-import type { DaemonStatusInfo } from "./daemon.ts";
-import { defaultFactoryStorePath, type Inspection, type ReleasedFactoryRun } from "./operations.ts";
+import { resolveFactoryStatePath, type DaemonStatusInfo } from "./daemon.ts";
+import { type Inspection, type ReleasedFactoryRun } from "./operations.ts";
 import { validateToken } from "./storage.ts";
 import { buildQueueView, formatQueueTable, type QueueView } from "./queue.ts";
 import { liveSnapshot } from "./viewer/live.ts";
@@ -120,15 +120,7 @@ export class FactoryStatusNotFoundError extends Error {
 	}
 }
 
-export function resolveFactoryStatePath(env: NodeJS.ProcessEnv = process.env): string {
-	if (env.FACTORY_STATE_PATH !== undefined) {
-		if (!env.FACTORY_STATE_PATH.trim()) {
-			throw new Error("FACTORY_STATE_PATH cannot be empty.");
-		}
-		return env.FACTORY_STATE_PATH;
-	}
-	return defaultFactoryStorePath(env);
-}
+export { resolveFactoryStatePath };
 
 /**
  * Strip terminal control, bidi, and zero-width characters for safe local display

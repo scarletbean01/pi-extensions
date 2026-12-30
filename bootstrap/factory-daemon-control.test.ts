@@ -154,15 +154,20 @@ import { DatabaseSync } from "node:sqlite";
 import { buildStateRow } from "./factory-records.ts";
 import { sendDaemonRequest } from "../factory/daemon.ts";
 
-function runCliAsync(args: string[], env: NodeJS.ProcessEnv): Promise<{ status: number | null; stdout: string; stderr: string }> {
+function runCliAsync(args: string[], env: NodeJS.ProcessEnv, timeoutMs = 20_000): Promise<{ status: number | null; stdout: string; stderr: string }> {
 	return new Promise((resolveDone, rejectDone) => {
 		const child = spawn(PI_FACTORY_BIN, args, { env, stdio: ["ignore", "pipe", "pipe"] });
 		let stdout = "";
 		let stderr = "";
+		const timer = setTimeout(() => {
+			try { child.kill("SIGKILL"); } catch { /* already dead */ }
+			rejectDone(new Error(`CLI timed out after ${timeoutMs}ms: pi-factory ${args.join(" ")}\nstdout: ${stdout}\nstderr: ${stderr}`));
+		}, timeoutMs);
+		timer.unref?.();
 		child.stdout.on("data", chunk => { stdout += chunk.toString(); });
 		child.stderr.on("data", chunk => { stderr += chunk.toString(); });
-		child.once("error", rejectDone);
-		child.once("exit", code => resolveDone({ status: code, stdout, stderr }));
+		child.once("error", err => { clearTimeout(timer); rejectDone(err); });
+		child.once("exit", code => { clearTimeout(timer); resolveDone({ status: code, stdout, stderr }); });
 	});
 }
 
@@ -387,10 +392,17 @@ setInterval(() => {}, 1000);
 
 	const refusedLive = runCli(["add", "live-managed", "--yes"], stoppedSetup.env);
 	assert.notEqual(refusedLive.status, 0);
-	assert.match(refusedLive.stderr, /already managed by another session|currently managed by live Pi session/i);
+	assert.match(refusedLive.stderr, /currently managed by live Pi session/i);
 
 	holder.kill("SIGKILL");
 	await new Promise<void>(r => holder.once("exit", () => r()));
+
+	// After the live manager exits, add must distinctly report a dead previous manager (not live).
+	const refusedDead = runCli(["add", "live-managed", "--yes"], stoppedSetup.env);
+	assert.notEqual(refusedDead.status, 0);
+	assert.match(refusedDead.stderr, /no longer running/i);
+	assert.match(refusedDead.stderr, /take over/i);
+	assert.doesNotMatch(refusedDead.stderr, /currently managed by live Pi session/i);
 	await daemon.stop();
 });
 
@@ -500,11 +512,349 @@ test("untrusted project is refused with instructions", { timeout: 90_000 }, asyn
 
 	await daemon.stop();
 
-	// Daemon started in an untrusted project cwd itself also refuses with instructions.
+	// Daemon started in an untrusted project cwd itself also refuses with restart instructions.
 	const untrustedDaemon = await startDaemon(t, setup.env, setup.f.cwd);
 	const refusedDaemonCwd = runCli(["add", "cmd-factory", "--yes"], setup.env);
 	assert.notEqual(refusedDaemonCwd.status, 0);
 	assert.match(refusedDaemonCwd.stderr, /not trusted/i);
 	assert.match(refusedDaemonCwd.stderr, /To trust it/i);
+	assert.match(refusedDaemonCwd.stderr, /restart/i);
 	await untrustedDaemon.stop();
+});
+
+import { chmodSync, readFileSync } from "node:fs";
+import { createConnection } from "node:net";
+import { processIncarnation } from "../factory/authority.ts";
+import { createDaemonControlServer, resolveDaemonLockPath } from "../factory/daemon.ts";
+import { BootstrapService } from "./lifecycle.ts";
+
+test("pi-factory status still works on state paths longer than 107 bytes", { timeout: 30_000 }, t => {
+	const root = mkdtempSync(join(tmpdir(), "pi-fd-long-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const longStateDir = join(root, "a".repeat(45), "b".repeat(45), "c".repeat(45));
+	mkdirSync(longStateDir, { recursive: true });
+	const env = makeDaemonEnv(root, {
+		PI_FACTORY_STATE_DIR: longStateDir,
+		PI_BOOTSTRAP_STATE_DIR: longStateDir,
+	});
+	const textRes = runCli(["status"], env);
+	assert.equal(textRes.status, 0, `stderr: ${textRes.stderr}`);
+	assert.match(textRes.stdout, /Daemon:\s*down/i);
+	assert.match(textRes.stdout, /107 bytes/i);
+
+	const jsonRes = runCli(["status", "--json"], env);
+	assert.equal(jsonRes.status, 0, `stderr: ${jsonRes.stderr}`);
+	const parsed = JSON.parse(jsonRes.stdout) as { daemon: { running: boolean; error?: string }; factories: unknown[] };
+	assert.equal(parsed.daemon.running, false);
+	assert.match(parsed.daemon.error ?? "", /107 bytes/i);
+	assert.deepEqual(parsed.factories, []);
+});
+
+test("FACTORY_STATE_PATH is honored consistently across serve, add, and status", { timeout: 60_000 }, async t => {
+	const f = serviceFixture(t, ["builder"]);
+	const customDir = join(f.root, "custom-store-dir");
+	const otherDir = join(f.root, "other-unused-dir");
+	const agentDir = join(f.home, ".pi", "agent");
+	const coordDir = join(f.root, "coord");
+	for (const dir of [customDir, otherDir, agentDir, coordDir]) mkdirSync(dir, { recursive: true });
+
+	const customStatePath = join(customDir, "custom.sqlite");
+	const coordPath = join(coordDir, "factory-coordination.sqlite");
+	const ops = factoryOperations(customStatePath, f.service, { coordinationPath: coordPath });
+	const published = ops({ action: "publish", name: "custom-path-fac", draft: commandDraft(f.cwd), sessionModel });
+
+	const env = makeDaemonEnv(f.root, {
+		HOME: f.home,
+		XDG_DATA_HOME: join(f.root, "xdg"),
+		PI_CODING_AGENT_DIR: agentDir,
+		PI_FACTORY_STATE_DIR: otherDir,
+		PI_BOOTSTRAP_STATE_DIR: otherDir,
+		PI_FACTORY_COORDINATION_DIR: coordDir,
+		FACTORY_STATE_PATH: customStatePath,
+	});
+	const daemonCwd = join(f.root, "daemon-cwd");
+	mkdirSync(daemonCwd, { recursive: true });
+	const socketPath = join(customDir, "daemon.sock");
+	let stdout = "";
+	let stderr = "";
+	const child = spawn(PI_FACTORY_BIN, ["serve"], { env, cwd: daemonCwd, stdio: ["ignore", "pipe", "pipe"] });
+	child.stdout.on("data", c => { stdout += c.toString(); });
+	child.stderr.on("data", c => { stderr += c.toString(); });
+	t.after(async () => {
+		if (child.exitCode === null) {
+			child.kill("SIGTERM");
+			await new Promise<void>(r => child.once("exit", () => r()));
+		}
+	});
+	await waitFor(() => existsSync(socketPath) || child.exitCode !== null, `daemon did not start on custom store\n${stdout}\n${stderr}`);
+	assert.equal(child.exitCode, null, `daemon exited early\n${stderr}`);
+
+	const addRes = await runCliAsync(["add", "custom-path-fac", "--yes"], env);
+	assert.equal(addRes.status, 0, `stderr: ${addRes.stderr}`);
+	const statusRes = JSON.parse((await runCliAsync(["status", "custom-path-fac", "--json"], env)).stdout) as {
+		daemon: { running: boolean; socket_path: string };
+		factory: { factory_id: string; management: string };
+	};
+	assert.equal(statusRes.daemon.running, true);
+	assert.equal(statusRes.daemon.socket_path, socketPath);
+	assert.equal(statusRes.factory.factory_id, published.factory_id);
+	assert.equal(statusRes.factory.management, "managed");
+	assert.equal(existsSync(join(otherDir, "factories.sqlite")), false, "other dir must stay untouched");
+});
+
+test("single-daemon lock is keyed to the state store independent of PI_FACTORY_DAEMON_SOCKET and detects stale boot/start locks", { timeout: 60_000 }, async t => {
+	const root = mkdtempSync(join(tmpdir(), "pi-fd-lock-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const stateDir = join(root, "state");
+	const sockDir = join(root, "socks");
+	const checkout = join(root, "checkout");
+	mkdirSync(stateDir, { recursive: true });
+	mkdirSync(sockDir, { recursive: true });
+	mkdirSync(checkout, { recursive: true });
+	const env1 = makeDaemonEnv(root, {
+		PI_FACTORY_STATE_DIR: stateDir,
+		PI_BOOTSTRAP_STATE_DIR: stateDir,
+		PI_FACTORY_DAEMON_SOCKET: join(sockDir, "one.sock"),
+	});
+	if (!gate(t, await probeCommand("pi", ["--version"], env1))) return;
+
+	const statePath = join(stateDir, "factories.sqlite");
+	const lockPath = resolveDaemonLockPath(statePath);
+	const own = processIncarnation(process.pid);
+
+	// Stale lock with a LIVE PID (ours) but wrong start time (PID reuse) must be reclaimed.
+	writeFileSync(lockPath, JSON.stringify({ pid: process.pid, boot: own.boot, start: String(Number(own.start) + 999999) }));
+	const daemon = await startDaemon(t, env1, checkout);
+
+	// Second daemon on the same state store with a DIFFERENT socket path must be refused.
+	const env2 = makeDaemonEnv(root, {
+		PI_FACTORY_STATE_DIR: stateDir,
+		PI_BOOTSTRAP_STATE_DIR: stateDir,
+		PI_FACTORY_DAEMON_SOCKET: join(sockDir, "two.sock"),
+	});
+	const second = await runCliAsync(["serve"], env2);
+	assert.notEqual(second.status, 0);
+	assert.match(second.stderr, /already holds/i);
+
+	await daemon.stop();
+
+	// Stale lock with a different boot ID and live PID must also be reclaimed.
+	writeFileSync(lockPath, JSON.stringify({ pid: process.pid, boot: "00000000-0000-0000-0000-000000000000", start: own.start }));
+	const daemonAfterBoot = await startDaemon(t, env1, checkout);
+	await daemonAfterBoot.stop();
+});
+
+test("confirmation digest rejects stale v1 confirmation after factory updates to v2 and control commands return structured data", { timeout: 60_000 }, async t => {
+	const { f, ops, published, env, daemonCwd } = makeFactorySetup(t);
+	if (!gate(t, await probeCommand("pi", ["--version"], env))) return;
+
+	const daemon = await startDaemon(t, env, daemonCwd);
+
+	// Preflight returns v1 confirmation prompt + digest.
+	const pre = await sendDaemonRequest(daemon.socketPath, { action: "add", args: ["cmd-factory"], confirmed: false });
+	assert.equal(pre.ok, false);
+	assert.ok(pre.confirmation_required?.digest, "preflight must return confirmation digest");
+	assert.match(pre.confirmation_required.message, /at v1 /);
+	const v1Digest = pre.confirmation_required.digest;
+
+	// Update factory to v2 before confirming.
+	ops({ action: "update", factory_id: published.factory_id, draft: { ...commandDraft(f.cwd), task: "Updated v2" }, sessionModel });
+
+	// Confirming with stale v1 digest must NOT mutate and must return a fresh v2 prompt.
+	const stale = await sendDaemonRequest(daemon.socketPath, {
+		action: "add",
+		args: ["cmd-factory"],
+		confirmed: true,
+		confirmation_digest: v1Digest,
+	});
+	assert.equal(stale.ok, false);
+	assert.ok(stale.confirmation_required?.digest);
+	assert.notEqual(stale.confirmation_required.digest, v1Digest);
+	assert.match(stale.confirmation_required.message, /at v2 /);
+
+	const stillUnmanaged = JSON.parse(runCli(["status", "cmd-factory", "--json"], env).stdout) as { factory: { management: string } };
+	assert.equal(stillUnmanaged.factory.management, "unmanaged");
+
+	// Confirming with the matching v2 digest succeeds.
+	const okAdd = await sendDaemonRequest(daemon.socketPath, {
+		action: "add",
+		args: ["cmd-factory"],
+		confirmed: true,
+		confirmation_digest: stale.confirmation_required.digest,
+	});
+	assert.equal(okAdd.ok, true, okAdd.ok ? "" : okAdd.error);
+	assert.equal((okAdd.data as { added: boolean }).added, true);
+
+	// Converted control commands return structured `data`, not just `messages`.
+	const queueRes = await sendDaemonRequest(daemon.socketPath, { action: "queue", args: ["cmd-factory", "--json"] });
+	assert.equal(queueRes.ok, true, queueRes.ok ? "" : queueRes.error);
+	assert.ok(queueRes.data && typeof queueRes.data === "object" && "inputs" in queueRes.data, "queue --json must return structured data");
+
+	const metricsRes = await sendDaemonRequest(daemon.socketPath, { action: "metrics", args: ["cmd-factory", "--json"] });
+	assert.equal(metricsRes.ok, true, metricsRes.ok ? "" : metricsRes.error);
+	assert.ok(metricsRes.data && typeof metricsRes.data === "object" && "factory_id" in metricsRes.data, "metrics --json must return structured data");
+
+	const requestsRes = await sendDaemonRequest(daemon.socketPath, { action: "requests", args: ["cmd-factory"] });
+	assert.equal(requestsRes.ok, true, requestsRes.ok ? "" : requestsRes.error);
+	assert.ok(Array.isArray(requestsRes.data), "requests must return structured array data");
+
+	const proposalsRes = await sendDaemonRequest(daemon.socketPath, { action: "proposals", args: ["cmd-factory"] });
+	assert.equal(proposalsRes.ok, true, proposalsRes.ok ? "" : proposalsRes.error);
+	assert.ok(Array.isArray(proposalsRes.data), "proposals must return structured array data");
+
+	await daemon.stop();
+});
+
+test("idle client cannot block daemon shutdown and partial request hits read timeout", { timeout: 30_000 }, async t => {
+	const root = mkdtempSync(join(tmpdir(), "pi-fd-idle-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const socketPath = join(root, "ctrl.sock");
+	const server = await createDaemonControlServer({
+		socketPath,
+		readTimeoutMs: 250,
+		onRequest: async req => ({ id: req.id, ok: true, data: { ok: true }, messages: [] }),
+	});
+
+	// Partial request with no newline gets timed out promptly.
+	const timeoutReply = await new Promise<string>(resolveReply => {
+		const sock = createConnection({ path: socketPath });
+		let buf = "";
+		sock.setEncoding("utf8");
+		sock.on("connect", () => sock.write('{"id":"p1","action":"pi'));
+		sock.on("data", c => { buf += c; });
+		sock.on("close", () => resolveReply(buf));
+	});
+	assert.match(timeoutReply, /timed out/i);
+
+	// Fresh idle client stays open while server.close() must return promptly.
+	const idle = createConnection({ path: socketPath });
+	await new Promise<void>(r => idle.once("connect", () => r()));
+	idle.on("error", () => { /* expected on server destroy */ });
+	const closeStart = Date.now();
+	await server.close();
+	assert.ok(Date.now() - closeStart < 2_000, `server.close() took too long (${Date.now() - closeStart}ms)`);
+	idle.destroy();
+});
+
+test("nested Pi session inheriting daemon env does not exit, and launched workers receive PI_BOOTSTRAP_WORKER=1", { timeout: 60_000 }, async t => {
+	const root = mkdtempSync(join(tmpdir(), "pi-fd-nested-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const env = makeDaemonEnv(root);
+	if (!gate(t, await probeCommand("pi", ["--version"], env))) return;
+	const checkout = join(root, "checkout");
+	mkdirSync(checkout, { recursive: true });
+
+	const daemon = await startDaemon(t, env, checkout);
+
+	// Nested Pi RPC inheriting PI_FACTORY_DAEMON=1 + parent PI_FACTORY_DAEMON_PID must NOT exit or touch daemon.sock.
+	const nestedEnv: NodeJS.ProcessEnv = {
+		...env,
+		PI_FACTORY_DAEMON: "1",
+		PI_FACTORY_DAEMON_SOCKET: daemon.socketPath,
+		PI_FACTORY_DAEMON_PID: String(daemon.child.pid),
+	};
+	const nested = spawn("pi", [
+		"--no-extensions", "--no-skills", "--no-prompt-templates", "--no-mcp", "--no-context-files",
+		"--offline", "--no-session", "--mode", "rpc", "-e", BOOTSTRAP_EXT,
+	], { cwd: checkout, env: nestedEnv, stdio: ["pipe", "pipe", "pipe"] });
+	let nestedErr = "";
+	nested.stderr.on("data", c => { nestedErr += c.toString(); });
+	t.after(() => { try { nested.kill("SIGTERM"); } catch { /* ignore */ } });
+	await new Promise(r => setTimeout(r, 1_500));
+	assert.equal(nested.exitCode, null, `nested Pi must stay alive when inheriting daemon env\nstderr: ${nestedErr}`);
+	nested.kill("SIGTERM");
+	await new Promise<void>(r => nested.once("exit", () => r()));
+
+	// Actual hc launcher generated by BootstrapService sets PI_BOOTSTRAP_WORKER=1 and unsets PI_FACTORY_DAEMON*,
+	// and running pi-factory inside the launched worker process refuses changing commands.
+	const f = serviceFixture(t, ["builder"]);
+	const fakeHcBin = join(root, "fake-hc-bin");
+	mkdirSync(fakeHcBin, { recursive: true });
+	const envReportPath = join(root, "worker-env.json");
+	const fakeHcPath = join(fakeHcBin, "hc");
+	writeFileSync(fakeHcPath, `#!/bin/sh
+if [ "$1" = "run" ]; then
+  echo '{"address":"term-1","name":"n1","cwd":"${f.cwd}","state":"working","agent":"sh","turn":0}'
+  exit 0
+fi
+echo '[]'
+exit 0
+`);
+	chmodSync(fakeHcPath, 0o755);
+
+	const hcCalls: string[] = [];
+	let capturedLauncher = "";
+	const hcEnv: NodeJS.ProcessEnv = {
+		...env,
+		PATH: `${fakeHcBin}:${env.PATH ?? "/usr/bin:/bin"}`,
+		PI_BOOTSTRAP_HOST: "hc",
+		PI_FACTORY_DAEMON: "1",
+		PI_FACTORY_DAEMON_SOCKET: daemon.socketPath,
+		PI_FACTORY_DAEMON_PID: "123",
+	};
+	const hcService = new BootstrapService({
+		extensionDir: REPO_ROOT,
+		stateDir: f.stateDir,
+		home: f.home,
+		env: hcEnv,
+		exec: async (cmd, args) => {
+			hcCalls.push(`${cmd} ${args.join(" ")}`);
+			if (cmd === "hc" && args[0] === "server") {
+				return { stdout: JSON.stringify({ core: { id: "fake" }, version: "0.1.22" }), stderr: "", code: 0, killed: false };
+			}
+			if (cmd === "hc" && args[0] === "run") {
+				const launcherPath = args[args.length - 1]!;
+				capturedLauncher = readFileSync(launcherPath, "utf8");
+				const child = spawn("/bin/sh", [launcherPath], { env: hcEnv, stdio: "ignore", detached: true });
+				child.unref();
+				return { stdout: JSON.stringify({ address: "term-1", name: "n1", cwd: f.cwd, state: "working", agent: "sh", turn: 0 }), stderr: "", code: 0, killed: false };
+			}
+			if (cmd === "hc" && args[0] === "get") {
+				return { stdout: JSON.stringify({ address: "term-1", name: "n1", cwd: f.cwd, state: "working", agent: "sh", turn: 0 }), stderr: "", code: 0, killed: false };
+			}
+			return { stdout: "[]", stderr: "", code: 0, killed: false };
+		},
+	});
+	const launched = await hcService.generate({
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Check worker env",
+		agents: [
+			{
+				node_id: "cmd",
+				kind: "command",
+				sub_task: "Check env",
+				command: process.execPath,
+				args: [
+					"-e",
+					`const fs = require("node:fs"); const cp = require("node:child_process"); const res = cp.spawnSync(${JSON.stringify(PI_FACTORY_BIN)}, ["add", "anything", "--yes"], { encoding: "utf8", env: process.env }); fs.writeFileSync(${JSON.stringify(envReportPath)}, JSON.stringify({ worker: process.env.PI_BOOTSTRAP_WORKER ?? null, daemon: process.env.PI_FACTORY_DAEMON ?? null, socket: process.env.PI_FACTORY_DAEMON_SOCKET ?? null, daemonPid: process.env.PI_FACTORY_DAEMON_PID ?? null, status: res.status, stderr: res.stderr }));`,
+				],
+			},
+		],
+	});
+	assert.ok(capturedLauncher.length > 0, `expected hc launcher capture; calls=${hcCalls.join(" | ")}`);
+	assert.match(capturedLauncher, /export PI_BOOTSTRAP_WORKER='1'/);
+	assert.match(capturedLauncher, /unset .*PI_FACTORY_DAEMON/);
+	assert.match(capturedLauncher, /unset .*PI_FACTORY_DAEMON_SOCKET/);
+	assert.match(capturedLauncher, /unset .*PI_FACTORY_DAEMON_PID/);
+	assert.ok(launched.task_id);
+
+	// Wait for the launched worker command (executed through the real generated launcher script) to finish.
+	await waitFor(() => existsSync(envReportPath), `worker did not write ${envReportPath}`);
+	const workerEnv = JSON.parse(readFileSync(envReportPath, "utf8")) as {
+		worker: string | null;
+		daemon: string | null;
+		socket: string | null;
+		daemonPid: string | null;
+		status: number | null;
+		stderr: string;
+	};
+	assert.equal(workerEnv.worker, "1");
+	assert.equal(workerEnv.daemon, null);
+	assert.equal(workerEnv.socket, null);
+	assert.equal(workerEnv.daemonPid, null);
+	assert.notEqual(workerEnv.status, 0);
+	assert.match(workerEnv.stderr, /Bootstrap worker session/i);
+
+	await daemon.stop();
 });

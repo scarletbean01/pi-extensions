@@ -708,7 +708,7 @@ test("repeated and concurrent scheduler advances and takeover produce exactly on
 	assert.equal(f.open()({ action: "inspect", factory_id: fac.factory_id }).attempts.length, 2);
 });
 
-test("storage upgrades v14/v15/v16 -> v17 on explicit write only; read-only commands and evidence checks accept v16; missing table & v18 fail closed", async t => {
+test("storage upgrades v14/v15/v16 -> v17/v18 on explicit write only; read-only commands and evidence checks accept v16/v17; missing table & v19 fail closed", async t => {
 	const f = restartFixture(t);
 	const fac = f.publish("migrate-fac", { ...f.draft, restart: true });
 	const auth = f.makeAuthority();

@@ -33,10 +33,12 @@ import { launchOrRetryFactory, type Launch, type RetryLaunch } from "./launch.ts
 import {
 	addFactory,
 	deleteFactory,
+	inspectAddManagerConflict,
 	resumeFactory,
 	stopFactory,
 	takeoverFactory,
 	type AddFactory,
+	type AddManagerConflict,
 	type DeleteFactory,
 	type ManagementContext,
 	type Resume,
@@ -166,6 +168,7 @@ export {
 	defaultFactoryStorePath,
 	formatDeletedFactoryError,
 	heldReleasedAttempt,
+	inspectAddManagerConflict,
 	inspectLaunchEvidence,
 	MAX_BRIEF_BYTES,
 	MAX_QUEUED_INPUTS,
@@ -179,6 +182,7 @@ export {
 
 export type {
 	AddFactoryResult,
+	AddManagerConflict,
 	AttemptSettlement,
 	AttemptSummary,
 	AttentionItem,

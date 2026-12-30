@@ -519,6 +519,7 @@ export const commandNodeAdapter: NodeRunnerAdapter = {
 		const env: NodeJS.ProcessEnv = {
 			...buildCommandEnv(context.baseEnv),
 			PWD: wd,
+			PI_BOOTSTRAP_WORKER: "1",
 			BOOTSTRAP_TASK_ID: config.task_id,
 			BOOTSTRAP_NODE_ID: config.node_id,
 			BOOTSTRAP_INSTANCE_ID: config.instance_id,

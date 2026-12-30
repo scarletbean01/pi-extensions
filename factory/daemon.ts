@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	chmodSync,
 	closeSync,
@@ -8,14 +8,16 @@ import {
 	mkdirSync,
 	openSync,
 	readFileSync,
+	realpathSync,
 	statSync,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { processIncarnation } from "./authority.ts";
 
 export const DAEMON_EXIT_CODES = {
 	ok: 0,
@@ -29,6 +31,7 @@ export const MAX_UNIX_SOCKET_PATH_BYTES = 107;
 const MAX_CONTROL_MESSAGE_BYTES = 16 * 1024 * 1024;
 const DEFAULT_PROBE_TIMEOUT_MS = 1_500;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_REQUEST_READ_TIMEOUT_MS = 10_000;
 
 export interface FactoryCommandMessage {
 	level: "info" | "warning" | "error";
@@ -38,6 +41,7 @@ export interface FactoryCommandMessage {
 export interface DaemonConfirmationPrompt {
 	title: string;
 	message: string;
+	digest: string;
 	kind?: string;
 }
 
@@ -46,6 +50,7 @@ export interface DaemonRequest {
 	action: string;
 	args?: string[];
 	confirmed?: boolean;
+	confirmation_digest?: string;
 	answers?: Record<string, unknown>;
 }
 
@@ -91,33 +96,69 @@ export class DaemonConnectionLostError extends Error {
 	}
 }
 
+export function confirmationDigest(prompt: { title: string; message: string; kind?: string }): string {
+	return createHash("sha256")
+		.update(JSON.stringify(["factory-confirm-v1", prompt.title, prompt.message, prompt.kind ?? null]))
+		.digest("hex");
+}
+
 export function isBootstrapWorkerSession(env: NodeJS.ProcessEnv = process.env): boolean {
 	return env.PI_BOOTSTRAP_WORKER === "1" || Boolean(env.BOOTSTRAP_ATTEMPT_ID);
+}
+
+/** Single source of truth for the factory SQLite store path across daemon, CLI, status, and extension. */
+export function resolveFactoryStatePath(
+	env: NodeJS.ProcessEnv = process.env,
+	home: string = homedir(),
+): string {
+	if (env.FACTORY_STATE_PATH !== undefined) {
+		if (!env.FACTORY_STATE_PATH.trim()) {
+			throw new Error("FACTORY_STATE_PATH cannot be empty.");
+		}
+		return resolve(env.FACTORY_STATE_PATH);
+	}
+	return resolve(join(
+		env.PI_FACTORY_STATE_DIR ?? env.PI_BOOTSTRAP_STATE_DIR ?? join(home, ".pi", "agent", "bootstrap-sessions"),
+		"factories.sqlite",
+	));
+}
+
+export function rawDaemonSocketPath(
+	env: NodeJS.ProcessEnv = process.env,
+	home: string = homedir(),
+): string {
+	if (env.PI_FACTORY_DAEMON_SOCKET !== undefined) {
+		const trimmed = env.PI_FACTORY_DAEMON_SOCKET.trim();
+		if (!trimmed) throw new Error("PI_FACTORY_DAEMON_SOCKET cannot be empty.");
+		return resolve(trimmed);
+	}
+	return join(dirname(resolveFactoryStatePath(env, home)), "daemon.sock");
 }
 
 export function resolveDaemonSocketPath(
 	env: NodeJS.ProcessEnv = process.env,
 	home: string = homedir(),
 ): string {
-	let socketPath: string;
-	if (env.PI_FACTORY_DAEMON_SOCKET !== undefined) {
-		const trimmed = env.PI_FACTORY_DAEMON_SOCKET.trim();
-		if (!trimmed) throw new Error("PI_FACTORY_DAEMON_SOCKET cannot be empty.");
-		socketPath = resolve(trimmed);
-	} else {
-		const statePath = env.FACTORY_STATE_PATH !== undefined && env.FACTORY_STATE_PATH.trim()
-			? env.FACTORY_STATE_PATH
-			: join(env.PI_FACTORY_STATE_DIR ?? env.PI_BOOTSTRAP_STATE_DIR ?? join(home, ".pi", "agent", "bootstrap-sessions"), "factories.sqlite");
-		socketPath = join(dirname(resolve(statePath)), "daemon.sock");
-	}
+	const socketPath = rawDaemonSocketPath(env, home);
 	if (Buffer.byteLength(socketPath, "utf8") > MAX_UNIX_SOCKET_PATH_BYTES) {
 		throw new Error(`Factory daemon socket path exceeds ${MAX_UNIX_SOCKET_PATH_BYTES} bytes: ${socketPath}`);
 	}
 	return socketPath;
 }
 
-export function resolveDaemonLockPath(socketPath: string): string {
-	return `${socketPath}.lock`;
+function canonicalStatePath(statePath: string): string {
+	const resolved = resolve(statePath);
+	const parent = dirname(resolved);
+	try {
+		return join(realpathSync(parent), basename(resolved));
+	} catch {
+		return resolved;
+	}
+}
+
+/** Key single-daemon lock to the canonical state store path, independent of PI_FACTORY_DAEMON_SOCKET. */
+export function resolveDaemonLockPath(statePath: string): string {
+	return `${canonicalStatePath(statePath)}.daemon.lock`;
 }
 
 function errorCode(error: unknown): string | undefined {
@@ -141,6 +182,7 @@ export function sendDaemonRequest(
 		action: input.action,
 		...(input.args ? { args: input.args } : {}),
 		...(input.confirmed !== undefined ? { confirmed: input.confirmed } : {}),
+		...(input.confirmation_digest !== undefined ? { confirmation_digest: input.confirmation_digest } : {}),
 		...(input.answers ? { answers: input.answers } : {}),
 	};
 
@@ -320,8 +362,9 @@ export async function createDaemonControlServer(options: {
 	socketPath: string;
 	onRequest: (req: DaemonRequest) => Promise<DaemonResponse>;
 	onError?: (error: Error) => void;
+	readTimeoutMs?: number;
 }): Promise<DaemonControlServerHandle> {
-	const { socketPath, onRequest, onError } = options;
+	const { socketPath, onRequest, onError, readTimeoutMs = DEFAULT_REQUEST_READ_TIMEOUT_MS } = options;
 	if (Buffer.byteLength(socketPath, "utf8") > MAX_UNIX_SOCKET_PATH_BYTES) {
 		throw new Error(`Factory daemon socket path exceeds ${MAX_UNIX_SOCKET_PATH_BYTES} bytes: ${socketPath}`);
 	}
@@ -351,17 +394,46 @@ export async function createDaemonControlServer(options: {
 
 	let closed = false;
 	let socketIno: number | undefined;
+	const openSockets = new Set<Socket>();
 
 	const server: Server = createServer(socket => {
+		if (closed) {
+			socket.destroy();
+			return;
+		}
+		openSockets.add(socket);
 		socket.setEncoding("utf8");
 		let buffer = "";
 		let handling = false;
 
+		const readTimer = setTimeout(() => {
+			if (handling || socket.destroyed) return;
+			handling = true;
+			writeJsonLine(socket, {
+				id: "",
+				ok: false,
+				error: `Control request read timed out after ${readTimeoutMs}ms`,
+				messages: [],
+			});
+			socket.destroy();
+		}, readTimeoutMs);
+		readTimer.unref?.();
+
+		const clearReadTimer = () => {
+			clearTimeout(readTimer);
+		};
+
+		socket.once("close", () => {
+			clearReadTimer();
+			openSockets.delete(socket);
+		});
 		socket.on("error", () => { /* client reset or disconnect */ });
 		socket.on("data", chunk => {
 			if (handling) return;
 			buffer += chunk;
 			if (Buffer.byteLength(buffer, "utf8") > MAX_CONTROL_MESSAGE_BYTES) {
+				handling = true;
+				clearReadTimer();
 				writeJsonLine(socket, {
 					id: "",
 					ok: false,
@@ -374,6 +446,7 @@ export async function createDaemonControlServer(options: {
 			const newlineIdx = buffer.indexOf("\n");
 			if (newlineIdx === -1) return;
 			handling = true;
+			clearReadTimer();
 			const line = buffer.slice(0, newlineIdx).trim();
 			let parsed: unknown;
 			try {
@@ -472,7 +545,12 @@ export async function createDaemonControlServer(options: {
 		async close(): Promise<void> {
 			if (closed) return;
 			closed = true;
-			await new Promise<void>(r => server.close(() => r()));
+			const closeDone = new Promise<void>(r => server.close(() => r()));
+			for (const socket of openSockets) {
+				try { socket.destroy(); } catch { /* already destroyed */ }
+			}
+			openSockets.clear();
+			await closeDone;
 			if (socketIno !== undefined) {
 				try {
 					if (lstatSync(socketPath).ino === socketIno) unlinkSync(socketPath);
@@ -484,23 +562,51 @@ export async function createDaemonControlServer(options: {
 	};
 }
 
-function isPidAlive(pid: number): boolean {
-	if (!Number.isInteger(pid) || pid <= 0) return false;
+interface DaemonLockRecord {
+	pid: number;
+	boot?: string;
+	start?: string;
+	statePath?: string;
+	socketPath?: string;
+	startedAt?: string;
+}
+
+function lockHolderStillAlive(record: DaemonLockRecord, lockPath: string): boolean {
+	if (!Number.isInteger(record.pid) || record.pid <= 0) {
+		throw new Error(`Daemon lock ${lockPath} has an invalid PID; remove it only after verifying no daemon is running.`);
+	}
+	if (typeof record.boot !== "string" || typeof record.start !== "string" || !record.boot || !record.start) {
+		throw new Error(`Daemon lock ${lockPath} lacks boot/process-start identity for PID ${record.pid}; refusing to steal it automatically.`);
+	}
+	const currentBoot = processIncarnation(process.pid).boot;
+	if (record.boot !== currentBoot) return false;
 	try {
-		process.kill(pid, 0);
+		const holder = processIncarnation(record.pid);
+		if (holder.start !== record.start) return false;
+		if (holder.state === "Z" || holder.state === "X" || holder.state === "x") return false;
 		return true;
 	} catch (error) {
-		return errorCode(error) === "EPERM";
+		if (/ENOENT|ESRCH/.test(errorText(error))) return false;
+		throw error;
 	}
 }
 
-function acquireDaemonLock(lockPath: string, socketPath: string): () => void {
+function acquireDaemonLock(lockPath: string, statePath: string, socketPath: string): () => void {
 	mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+	const ownIdentity = processIncarnation(process.pid);
 	for (let attempt = 0; attempt < 2; attempt++) {
 		try {
 			const fd = openSync(lockPath, "wx", 0o600);
 			try {
-				writeFileSync(fd, JSON.stringify({ pid: process.pid, socketPath, startedAt: new Date().toISOString() }), "utf8");
+				const record: DaemonLockRecord = {
+					pid: process.pid,
+					boot: ownIdentity.boot,
+					start: ownIdentity.start,
+					statePath: canonicalStatePath(statePath),
+					socketPath,
+					startedAt: new Date().toISOString(),
+				};
+				writeFileSync(fd, JSON.stringify(record), "utf8");
 			} finally {
 				closeSync(fd);
 			}
@@ -512,15 +618,22 @@ function acquireDaemonLock(lockPath: string, socketPath: string): () => void {
 			};
 		} catch (error) {
 			if (errorCode(error) !== "EEXIST") throw error;
-			let holderPid: number | undefined;
+			let record: DaemonLockRecord | undefined;
 			try {
-				const raw = JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: unknown };
-				if (typeof raw.pid === "number") holderPid = raw.pid;
-			} catch { /* corrupt or half-written lock */ }
-			if (holderPid !== undefined && isPidAlive(holderPid)) {
-				throw new Error(`Another factory daemon (PID ${holderPid}) already holds ${lockPath}`);
+				const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as unknown;
+				if (parsed && typeof parsed === "object" && typeof (parsed as { pid?: unknown }).pid === "number") {
+					record = parsed as DaemonLockRecord;
+				}
+			} catch (readError) {
+				throw new Error(`Cannot read existing daemon lock ${lockPath}: ${errorText(readError)}. Verify no daemon is running before removing it.`);
 			}
-			// Stale lock from a dead process; remove and retry once.
+			if (!record) {
+				throw new Error(`Daemon lock ${lockPath} is malformed; verify no daemon is running before removing it.`);
+			}
+			if (lockHolderStillAlive(record, lockPath)) {
+				throw new Error(`Another factory daemon (PID ${record.pid}) already holds ${lockPath}`);
+			}
+			// Verified stale lock (different boot, different process start time, dead, or zombie); reclaim once.
 			if (attempt === 0) {
 				try { unlinkSync(lockPath); } catch { /* raced */ }
 				continue;
@@ -537,8 +650,9 @@ export async function runDaemonServe(options: {
 	bootstrapPath: string;
 }): Promise<number> {
 	const { env, cwd, bootstrapPath } = options;
+	const statePath = resolveFactoryStatePath(env);
 	const socketPath = resolveDaemonSocketPath(env);
-	const lockPath = resolveDaemonLockPath(socketPath);
+	const lockPath = resolveDaemonLockPath(statePath);
 
 	// Refuse immediately if another daemon is already serving on this socket.
 	if (existsSync(socketPath)) {
@@ -551,7 +665,7 @@ export async function runDaemonServe(options: {
 
 	let releaseLock: (() => void) | undefined;
 	try {
-		releaseLock = acquireDaemonLock(lockPath, socketPath);
+		releaseLock = acquireDaemonLock(lockPath, statePath, socketPath);
 	} catch (error) {
 		process.stderr.write(`${errorText(error)}\n`);
 		return DAEMON_EXIT_CODES.error;
@@ -561,7 +675,9 @@ export async function runDaemonServe(options: {
 		...env,
 		PI_FACTORY_DAEMON: "1",
 		PI_FACTORY_DAEMON_SOCKET: socketPath,
+		...(env.FACTORY_STATE_PATH !== undefined ? { FACTORY_STATE_PATH: statePath } : {}),
 	};
+	delete childEnv.PI_FACTORY_DAEMON_PID;
 
 	let shuttingDown = false;
 	const child = spawn("pi", [

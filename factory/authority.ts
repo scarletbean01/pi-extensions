@@ -24,7 +24,7 @@ export interface AuthorityRecord {
 const authorities = new WeakMap<ManagerAuthority, AuthorityRecord>();
 const revokedIncarnations = new Set<string>();
 
-function processIncarnation(pid: number): { boot: string; start: string; state: string } {
+export function processIncarnation(pid: number): { boot: string; start: string; state: string } {
 	try {
 		const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
 		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
