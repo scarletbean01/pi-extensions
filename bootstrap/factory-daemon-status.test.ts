@@ -317,20 +317,26 @@ test("pi-factory status <factory> shows pending Direction requests with ids, que
 	const run = await ops({ action: "launch", factory_id: published.factory_id, authority: auth });
 
 	const buildEntry = run.manifest.pane_manifest.find(e => e.node_id === "build")!;
-	const buildConfig = readJson<WorkerConfig>(join(run.manifest.session_dir, `${buildEntry.instance_id}.config.json`));
 	const proc = directionProcess(process.pid);
 	const readiness = {
+		version: 2 as const,
+		task_id: run.task_id,
+		token: run.manifest.token,
 		instance_id: buildEntry.instance_id,
-		run_token: run.manifest.token,
 		session_id: `sess-${buildEntry.instance_id}`,
-		incarnation: "inc-ask-1",
+		direction_incarnation: "inc-ask-1",
 		pid: process.pid,
-		...proc,
-		attempt_id: `${buildEntry.instance_id}.1`,
-		updated_at: Date.now(),
-		started_at: Date.now(),
+		start_time: proc.start,
+		recorded_at: new Date().toISOString(),
 	};
 	atomicJson(readyPath(run.manifest.session_dir, buildEntry.instance_id), readiness);
+	atomicJson(join(run.manifest.session_dir, `${buildEntry.instance_id}.progress.json`), {
+		token: run.manifest.token,
+		state: "working",
+		attempt_id: buildEntry.attempt_id,
+		updated_at: Date.now(),
+		started_at: Date.now(),
+	});
 	const reqDb = openRequestDatabase(statePath);
 	let requestId = "";
 	try {
@@ -341,7 +347,7 @@ test("pi-factory status <factory> shows pending Direction requests with ids, que
 				attempt_id: run.attempt_id,
 				task_id: run.task_id,
 				node_id: "build",
-				node_attempt_id: `${buildConfig.instance_id}.1`,
+				node_attempt_id: buildEntry.instance_id,
 				question: "Which API strategy should we follow?",
 				reason: "Public contract would change for downstream callers.",
 				evidence: ["src/api.ts removes deprecated flag", "2 callers still pass --legacy"],
@@ -351,7 +357,7 @@ test("pi-factory status <factory> shows pending Direction requests with ids, que
 				instance_id: buildEntry.instance_id,
 				run_token: run.manifest.token,
 				session_id: readiness.session_id,
-				incarnation: readiness.incarnation,
+				incarnation: readiness.direction_incarnation,
 				pid: readiness.pid,
 				...proc,
 			});
@@ -476,10 +482,15 @@ test("pi-factory status surfaces damaged and uncertain records as such, and exit
 	// Querying the orphan deletion id directly shows it as damaged instead of falsely reporting not found.
 	const orphanDetail = runCli(["status", orphanId, "--json"], env);
 	assert.equal(orphanDetail.status, 0, `stderr: ${orphanDetail.stderr}`);
-	const orphanParsed = JSON.parse(orphanDetail.stdout) as { uncertain: boolean; damaged?: boolean; evidence?: string };
+	const orphanParsed = JSON.parse(orphanDetail.stdout) as { factory: { management: string | null }; uncertain: boolean; damaged?: boolean; evidence?: string };
+	assert.equal(orphanParsed.factory.management, null);
 	assert.equal(orphanParsed.uncertain, true);
 	assert.equal(orphanParsed.damaged, true);
 	assert.equal(orphanParsed.evidence, "unavailable");
+
+	const orphanText = runCli(["status", orphanId], env);
+	assert.equal(orphanText.status, 0, `stderr: ${orphanText.stderr}`);
+	assert.match(orphanText.stdout, /Management:\s+unknown/i);
 
 	assertStateDirUnchanged(f.root, before, "damaged factory state root");
 
@@ -503,4 +514,323 @@ test("pi-factory status surfaces damaged and uncertain records as such, and exit
 	} finally {
 		rmSync(corruptRoot, { recursive: true, force: true });
 	}
+});
+
+test("pi-factory status list and detail agree on damaged Direction request and node evidence", { timeout: 60000 }, async t => {
+	const f = serviceFixture(t, ["builder"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(statePath, f.service, { coordinationPath });
+	const draft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Damaged evidence parity",
+		agents: [{
+			node_id: "build",
+			persona: "builder",
+			sub_task: "Work",
+			intervention: {
+				choices: [{ choice_id: "ok", label: "Proceed" }],
+			},
+		}],
+	};
+	const published = ops({ action: "publish", name: "req-damaged", draft, sessionModel });
+	const auth = createManagerAuthority({ pi_session_id: "sess-req-dmg" });
+	ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+	ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "dmg-ref-1", brief: "Trigger request" });
+	const run = await ops({ action: "launch", factory_id: published.factory_id, authority: auth });
+
+	// Write a valid completion for build so node evidence is NOT the only source when we corrupt the request.
+	const buildEntry = run.manifest.pane_manifest.find(e => e.node_id === "build")!;
+	const buildConfig = readJson<WorkerConfig>(join(run.manifest.session_dir, `${buildEntry.instance_id}.config.json`));
+	atomicJson(
+		resultPath(run.manifest.session_dir, buildEntry.instance_id),
+		completionRecord(buildConfig, { agent_name: buildEntry.persona_name, node_id: "build", status: "success", summary: "Done", detail: "Finished" }, "not_required", "2026-01-01T00:00:01.000Z"),
+	);
+
+	// Now create a Direction request and corrupt its digest so request evidence is damaged.
+	const proc = directionProcess(process.pid);
+	const reqDb = openRequestDatabase(statePath);
+	try {
+		inTransaction(reqDb, () => {
+			const created = createRequest(reqDb, {
+				factory_id: published.factory_id,
+				input_id: run.input_id,
+				attempt_id: run.attempt_id,
+				task_id: run.task_id,
+				node_id: "build",
+				node_attempt_id: `${buildConfig.instance_id}.1`,
+				question: "Damaged?",
+				reason: "Corrupt row test",
+				choices: ["ok"],
+			}, {
+				instance_id: buildEntry.instance_id,
+				run_token: run.manifest.token,
+				session_id: `sess-${buildEntry.instance_id}`,
+				incarnation: "inc-dmg",
+				pid: process.pid,
+				...proc,
+			});
+			reqDb.prepare("UPDATE factory_requests SET record_digest = ? WHERE request_id = ?").run("bad-digest", created.request_id);
+		});
+	} finally {
+		reqDb.close();
+	}
+
+	// Second factory on its own checkout directory: valid requests, but damaged/missing node evidence on a released run.
+	const f2 = serviceFixture(t, ["builder"]);
+	const ops2 = factoryOperations(statePath, f2.service, { coordinationPath });
+	const auth2 = createManagerAuthority({ pi_session_id: "sess-node-dmg" });
+	const published2 = ops2({
+		action: "publish",
+		name: "node-damaged-2",
+		draft: {
+			project_cwd: f2.cwd,
+			topology: "graph",
+			task: "Node dmg 2",
+			agents: [{ node_id: "build", persona: "builder", sub_task: "Work" }],
+		},
+		sessionModel,
+	});
+	ops2({ action: "resume", factory_id: published2.factory_id, authority: auth2 });
+	ops2({ action: "submit", factory_id: published2.factory_id, authority: auth2, reference: "nd-ref-1", brief: "Corrupt node result" });
+	const run2 = await ops2({ action: "launch", factory_id: published2.factory_id, authority: auth2 });
+	const build2 = run2.manifest.pane_manifest.find(e => e.node_id === "build")!;
+	writeFileSync(resultPath(run2.manifest.session_dir, build2.instance_id), "{not json");
+	revokeManagerAuthority(auth);
+	revokeManagerAuthority(auth2);
+
+	const env = makeEnv(f.root, {
+		HOME: f.home,
+		PI_BOOTSTRAP_STATE_DIR: join(f.home, ".pi", "agent", "bootstrap-sessions"),
+		PI_FACTORY_STATE_DIR: f.root,
+		PI_FACTORY_COORDINATION_DIR: f.root,
+	});
+
+	const listJson = JSON.parse(runCli(["status", "--json"], env).stdout) as {
+		factories: Array<{ name: string; uncertain: boolean; uncertainty: string[] }>;
+	};
+	const listText = runCli(["status"], env).stdout;
+
+	for (const name of ["req-damaged", "node-damaged-2"]) {
+		const row = listJson.factories.find(x => x.name === name)!;
+		const detailJson = JSON.parse(runCli(["status", name, "--json"], env).stdout) as {
+			uncertain: boolean;
+			uncertainty: string[];
+		};
+		const detailText = runCli(["status", name], env).stdout;
+		assert.equal(row.uncertain, true, `${name} list must report uncertain`);
+		assert.equal(detailJson.uncertain, true, `${name} detail must report uncertain`);
+		assert.deepEqual(row.uncertainty, detailJson.uncertainty, `${name} list and detail uncertainty must match`);
+		const line = listText.trim().split("\n").find(l => l.startsWith(`${name} `))!;
+		assert.match(line, /uncertain/i, `${name} list text must show uncertain`);
+		assert.match(detailText, /UNCERTAIN \/ DAMAGED EVIDENCE/i, `${name} detail text must show uncertain evidence`);
+	}
+	const reqRow = listJson.factories.find(x => x.name === "req-damaged")!;
+	assert.ok(reqRow.uncertainty.some(u => /request|digest/i.test(u)), `expected request error, got: ${reqRow.uncertainty.join("; ")}`);
+	const nodeRow = listJson.factories.find(x => x.name === "node-damaged-2")!;
+	assert.ok(nodeRow.uncertainty.some(u => /Node build/i.test(u)), `expected node error, got: ${nodeRow.uncertainty.join("; ")}`);
+});
+
+test("pi-factory status preserves known management when inspection throws instead of defaulting to unmanaged", { timeout: 60000 }, t => {
+	const f = serviceFixture(t, ["builder"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(statePath, f.service, { coordinationPath });
+	const draft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Inspect failure preserves management",
+		agents: [{ node_id: "build", persona: "builder", sub_task: "Work" }],
+	};
+	const published = ops({ action: "publish", name: "managed-broken", draft, sessionModel });
+	const auth = createManagerAuthority({ pi_session_id: "sess-mb" });
+	ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+	ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "mb-1", brief: "Input to corrupt" });
+	revokeManagerAuthority(auth);
+
+	// Corrupt factory_inputs.record_digest so list still knows management=managed while inspectLive throws.
+	const db = new DatabaseSync(statePath);
+	try {
+		db.prepare("UPDATE factory_inputs SET record_digest = ? WHERE factory_id = ?").run("bad-input-digest", published.factory_id);
+	} finally {
+		db.close();
+	}
+
+	const env = makeEnv(f.root, {
+		HOME: f.home,
+		PI_BOOTSTRAP_STATE_DIR: join(f.home, ".pi", "agent", "bootstrap-sessions"),
+		PI_FACTORY_STATE_DIR: f.root,
+		PI_FACTORY_COORDINATION_DIR: f.root,
+	});
+	const detailRes = runCli(["status", "managed-broken", "--json"], env);
+	assert.equal(detailRes.status, 0, `stderr: ${detailRes.stderr}`);
+	const parsed = JSON.parse(detailRes.stdout) as {
+		factory: { management: string | null };
+		uncertain: boolean;
+		damaged?: boolean;
+	};
+	assert.equal(parsed.factory.management, "managed");
+	assert.equal(parsed.uncertain, true);
+	assert.equal(parsed.damaged, true);
+});
+
+test("pi-factory status keeps local paths and routes intact while stripping terminal control chars", { timeout: 60000 }, async t => {
+	const f = serviceFixture(t, ["builder", "reviewer"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(statePath, f.service, { coordinationPath });
+	const draft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Path and route preservation",
+		agents: [
+			{ node_id: "build", persona: "builder", sub_task: "Build" },
+			{
+				node_id: "review",
+				persona: "reviewer",
+				sub_task: "Review",
+				depends_on: ["build"],
+				decision: { field: "verdict", approve: "approve", reject: "reject", on_reject: "build", max_revisions: 2, on_exhausted: "needs_attention" },
+				intervention: {
+					choices: [
+						{ choice_id: "ship", label: `Approve ${f.cwd}/src/main.ts`, route: "approve" },
+						{ choice_id: "fix", label: `Reject ${f.cwd}/src/main.ts`, route: "reject" },
+					],
+				},
+			},
+		],
+	};
+	const published = ops({ action: "publish", name: "path-factory", draft, sessionModel });
+	const auth = createManagerAuthority({ pi_session_id: "sess-path" });
+	ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+	ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "path-ref-1", brief: "Keep local facts" });
+	const run = await ops({ action: "launch", factory_id: published.factory_id, authority: auth });
+
+	const revEntry = run.manifest.pane_manifest.find(e => e.node_id === "review")!;
+	const revConfig = readJson<WorkerConfig>(join(run.manifest.session_dir, `${revEntry.instance_id}.config.json`));
+	const proc = directionProcess(process.pid);
+	const rawQuestion = `Inspect ${f.cwd}/src/main.ts\x1b[31m\u202e now?`;
+	const rawReason = `Log at ${f.home}/logs/check.log\nfailed line 12`;
+	const rawEvidence = `Evidence file ${f.cwd}/out/report.txt\x07`;
+	const rawRationale = `See ${f.home}/notes/decision.md`;
+	const reqDb = openRequestDatabase(statePath);
+	try {
+		inTransaction(reqDb, () => {
+			createRequest(reqDb, {
+				factory_id: published.factory_id,
+				input_id: run.input_id,
+				attempt_id: run.attempt_id,
+				task_id: run.task_id,
+				node_id: "review",
+				node_attempt_id: `${revConfig.instance_id}.1`,
+				question: rawQuestion,
+				reason: rawReason,
+				evidence: [rawEvidence],
+				choices: ["ship", "fix"],
+				recommendation: { choice_id: "ship", rationale: rawRationale },
+			}, {
+				instance_id: revEntry.instance_id,
+				run_token: run.manifest.token,
+				session_id: `sess-${revEntry.instance_id}`,
+				incarnation: "inc-path",
+				pid: process.pid,
+				...proc,
+			});
+		});
+	} finally {
+		reqDb.close();
+	}
+	revokeManagerAuthority(auth);
+
+	const env = makeEnv(f.root, {
+		HOME: f.home,
+		PI_BOOTSTRAP_STATE_DIR: join(f.home, ".pi", "agent", "bootstrap-sessions"),
+		PI_FACTORY_STATE_DIR: f.root,
+		PI_FACTORY_COORDINATION_DIR: f.root,
+	});
+
+	const jsonRes = runCli(["status", "path-factory", "--json"], env);
+	assert.equal(jsonRes.status, 0, `stderr: ${jsonRes.stderr}`);
+	const parsed = JSON.parse(jsonRes.stdout) as {
+		pending_requests: Array<{
+			question: string;
+			reason: string;
+			evidence: string[];
+			choices: Array<{ choice_id: string; label: string; route?: string }>;
+			recommendation?: { choice_id: string; rationale?: string };
+		}>;
+	};
+	const req = parsed.pending_requests[0]!;
+	assert.equal(req.question, rawQuestion);
+	assert.equal(req.reason, rawReason);
+	assert.deepEqual(req.evidence, [rawEvidence]);
+	assert.deepEqual(req.choices, [
+		{ choice_id: "ship", label: `Approve ${f.cwd}/src/main.ts`, route: "approve" },
+		{ choice_id: "fix", label: `Reject ${f.cwd}/src/main.ts`, route: "reject" },
+	]);
+	assert.deepEqual(req.recommendation, { choice_id: "ship", rationale: rawRationale });
+
+	const textRes = runCli(["status", "path-factory"], env);
+	assert.equal(textRes.status, 0, `stderr: ${textRes.stderr}`);
+	assert.ok(textRes.stdout.includes(`${f.cwd}/src/main.ts`), "text must keep local cwd path");
+	assert.ok(textRes.stdout.includes(`${f.home}/logs/check.log`), "text must keep local home path");
+	assert.ok(textRes.stdout.includes(`${f.cwd}/out/report.txt`), "text must keep local evidence path");
+	assert.ok(textRes.stdout.includes(`${f.home}/notes/decision.md`), "text must keep local rationale path");
+	assert.match(textRes.stdout, /ship:.*-> approve/);
+	assert.match(textRes.stdout, /fix:.*-> reject/);
+	assert.equal(textRes.stdout.includes("\x1b"), false, "text must strip ANSI escape");
+	assert.equal(textRes.stdout.includes("\u202e"), false, "text must strip bidi override");
+	assert.equal(textRes.stdout.includes("\x07"), false, "text must strip BEL control char");
+});
+
+test("pi-factory status detail prints attention summaries counted by the list", { timeout: 60000 }, async t => {
+	const f = serviceFixture(t, ["builder"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(statePath, f.service, { coordinationPath });
+	const draft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Attention summary test",
+		agents: [{ node_id: "build", persona: "builder", sub_task: "Work" }],
+	};
+	const published = ops({ action: "publish", name: "attn-factory", draft, sessionModel });
+	const auth = createManagerAuthority({ pi_session_id: "sess-attn" });
+	ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+	ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "attn-ref-1", brief: "Fail once" });
+	const run = await ops({ action: "launch", factory_id: published.factory_id, authority: auth });
+	const buildEntry = run.manifest.pane_manifest[0]!;
+	const buildConfig = readJson<WorkerConfig>(join(run.manifest.session_dir, `${buildEntry.instance_id}.config.json`));
+	atomicJson(
+		resultPath(run.manifest.session_dir, buildEntry.instance_id),
+		completionRecord(buildConfig, { agent_name: buildEntry.persona_name, node_id: "build", status: "failure", summary: "Boom", detail: "Failed" }, "not_required", "2026-01-01T00:00:01.000Z"),
+	);
+	await ops({ action: "settle_run", factory_id: published.factory_id, authority: auth });
+	revokeManagerAuthority(auth);
+
+	const env = makeEnv(f.root, {
+		HOME: f.home,
+		PI_BOOTSTRAP_STATE_DIR: join(f.home, ".pi", "agent", "bootstrap-sessions"),
+		PI_FACTORY_STATE_DIR: f.root,
+		PI_FACTORY_COORDINATION_DIR: f.root,
+	});
+
+	const listJson = JSON.parse(runCli(["status", "--json"], env).stdout) as {
+		factories: Array<{ name: string; summary: { evidence: string; attention_count: number } }>;
+	};
+	const row = listJson.factories.find(x => x.name === "attn-factory")!;
+	assert.ok(row.summary.evidence === "available" && row.summary.attention_count >= 1);
+
+	const detailJson = JSON.parse(runCli(["status", "attn-factory", "--json"], env).stdout) as {
+		summary: { evidence: string; attention_count: number };
+		attention: { count: number; items: Array<{ kind: string; label: string; explanation: string }> } | null;
+	};
+	assert.equal(detailJson.summary.attention_count, row.summary.attention_count);
+	assert.ok(detailJson.attention && detailJson.attention.count >= 1);
+	assert.ok(detailJson.attention.items.some(item => item.kind === "failed_run"));
+
+	const detailText = runCli(["status", "attn-factory"], env).stdout;
+	assert.match(detailText, /Attention \(/);
+	assert.match(detailText, /Failed run/i);
 });

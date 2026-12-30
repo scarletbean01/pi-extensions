@@ -10,8 +10,8 @@ import { defaultFactoryStorePath, type Inspection, type ReleasedFactoryRun } fro
 import { validateToken } from "./storage.ts";
 import { buildQueueView, formatQueueTable, type QueueView } from "./queue.ts";
 import { liveSnapshot } from "./viewer/live.ts";
-import { collectRequestBlockedPaths } from "./viewer/requests.ts";
-import { projectViewerDeletion, sanitizeOperatorText, type ViewerDeletionSummary } from "./viewer/sanitize.ts";
+import { queueSnapshot } from "./viewer/queue.ts";
+import { projectViewerDeletion, type ViewerDeletionSummary } from "./viewer/sanitize.ts";
 import { createViewerReader } from "./viewer/server.ts";
 import { factorySummary, unavailableSummary, type FactorySummary } from "./viewer/summary.ts";
 
@@ -21,14 +21,17 @@ export type ViewerReader = ReturnType<typeof createViewerReader>;
 export type LiveSnapshotResult = ReturnType<typeof liveSnapshot>;
 export type LiveGraphResult = LiveSnapshotResult["graph"];
 export type LiveGraphNode = Extract<LiveGraphResult, { evidence: "available" }>["nodes"][number];
+export type AttentionSummary = ReturnType<typeof queueSnapshot>["attention"];
+export type FactoryManagement = "managed" | "unmanaged" | null;
 
 export interface StatusFactoryRow {
 	factory_id: string;
 	name: string;
 	current_version: string;
-	management: "managed" | "unmanaged";
+	management: FactoryManagement;
 	stopped: boolean | null;
 	uncertain: boolean;
+	uncertainty: string[];
 	control_error: string | null;
 	current_error: string | null;
 	summary: FactorySummary;
@@ -82,7 +85,7 @@ export interface StatusDetailResult {
 		factory_id: string;
 		name: string;
 		current_version: string;
-		management: "managed" | "unmanaged";
+		management: FactoryManagement;
 		stopped: boolean | null;
 		deleted: boolean;
 		deletion: ViewerDeletionSummary | null;
@@ -97,12 +100,14 @@ export interface StatusDetailResult {
 	uncertain: boolean;
 	uncertainty: string[];
 	summary: FactorySummary | null;
+	attention: AttentionSummary | null;
 	queue: QueueView | null;
 	live: LiveSnapshotResult | null;
 	graph: LiveGraphResult;
 	nodes: LiveGraphNode[];
 	pending_requests: StatusPendingRequest[];
 	request_errors: string[];
+	node_errors: string[];
 }
 
 export class FactoryStatusNotFoundError extends Error {
@@ -122,8 +127,164 @@ export function resolveFactoryStatePath(env: NodeJS.ProcessEnv = process.env): s
 	return defaultFactoryStorePath(env);
 }
 
-function sanitizeLine(value: string, blockedPaths: readonly string[], maxLen = 256): string {
-	return sanitizeOperatorText(value, maxLen, blockedPaths);
+/**
+ * Strip terminal control, bidi, and zero-width characters for safe local display
+ * while preserving local filesystem paths, routes, and full text content.
+ */
+function stripTerminalControl(value: string): string {
+	return value
+		.toWellFormed()
+		.replace(/[\r\n\t\u2028\u2029]+/g, " ")
+		.replace(/[\x00-\x1f\x7f-\x9f]/g, "")
+		.replace(/[\u202a-\u202e\u2066-\u2069\p{Cf}]/gu, "")
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
+function isAbsentValue(value: unknown): value is { absence: string; explanation: string } {
+	return Boolean(value && typeof value === "object" && "absence" in value && "explanation" in value);
+}
+
+function collectNodeEvidenceErrors(live: LiveSnapshotResult): string[] {
+	if (live.graph.evidence !== "available") return [];
+	const errors: string[] = [];
+	for (const node of live.graph.nodes) {
+		const missingAttemptId = isAbsentValue(node.current_attempt.attempt_id);
+		const markedUncertain = node.status_text === "Uncertain" || node.current_attempt.status_text === "Uncertain";
+		if (missingAttemptId || markedUncertain) {
+			const detail = node.reason
+				?? (isAbsentValue(node.current_attempt.attempt_id)
+					? node.current_attempt.attempt_id.explanation
+					: "Node evidence is missing, damaged or contradictory.");
+			errors.push(`Node ${node.id}: ${detail}`);
+		}
+	}
+	return errors;
+}
+
+function readFactoryRequestsEvidence(
+	reader: ViewerReader,
+	factoryId: string,
+	inspection: Inspection,
+): { pendingRequests: StatusPendingRequest[]; requestErrors: string[] } {
+	const pendingRequests: StatusPendingRequest[] = [];
+	const requestErrors: string[] = [];
+	if (inspection.request_evidence_error) {
+		requestErrors.push(inspection.request_evidence_error);
+	}
+	try {
+		const requests = reader.op({ action: "requests", factory_id: factoryId });
+		for (const item of requests) {
+			if (item.state === "unknown") {
+				requestErrors.push(`Direction request ${item.request_id || "(unknown id)"} is damaged or unreadable.`);
+				continue;
+			}
+			const damagedFields: string[] = [];
+			if (item.consumption === "unknown") damagedFields.push("consumption unknown");
+			if (item.reconciliation === "uncertain") damagedFields.push("reconciliation uncertain");
+			if (item.response_recorded === null) damagedFields.push("response state unknown");
+			if (item.routing_error) damagedFields.push(`routing error: ${item.routing_error}`);
+			if (item.verdict?.state === "unknown") damagedFields.push("verdict unknown");
+			if (item.admissions === "unknown") damagedFields.push("admissions unknown");
+			if (damagedFields.length > 0) {
+				requestErrors.push(`Direction request ${item.request_id} has uncertain evidence (${damagedFields.join(", ")}).`);
+			}
+			if (item.state !== "pending") continue;
+			pendingRequests.push({
+				request_id: item.request_id,
+				node_id: item.node_id,
+				node_attempt_id: item.node_attempt_id,
+				input_id: item.input_id,
+				attempt_id: item.attempt_id,
+				task_id: item.task_id,
+				question: item.question,
+				reason: item.reason,
+				evidence: [...item.evidence],
+				choices: item.choices.map(c => ({
+					choice_id: c.choice_id,
+					label: c.label,
+					...(c.route ? { route: c.route } : {}),
+				})),
+				...(item.recommendation ? {
+					recommendation: {
+						choice_id: item.recommendation.choice_id,
+						...(item.recommendation.rationale ? { rationale: item.recommendation.rationale } : {}),
+					},
+				} : {}),
+				...(item.exhaustion ? { exhaustion: item.exhaustion } : {}),
+				created_at: item.created_at,
+				...(item.reconciliation ? { reconciliation: item.reconciliation } : {}),
+				...(item.risk_lane ? {
+					risk_lane: {
+						lane: item.risk_lane.lane,
+						requirement: item.risk_lane.requirement,
+						...(item.risk_lane.unknown_scope ? { unknown_scope: true } : {}),
+					},
+				} : {}),
+			});
+		}
+	} catch (error) {
+		requestErrors.push(error instanceof Error ? error.message : String(error));
+	}
+	return { pendingRequests, requestErrors };
+}
+
+interface SharedFactoryEvidence {
+	inspection: Inspection;
+	releases: ReleasedFactoryRun[];
+	queue: QueueView;
+	live: LiveSnapshotResult;
+	summary: FactorySummary | null;
+	attention: AttentionSummary;
+	pendingRequests: StatusPendingRequest[];
+	requestErrors: string[];
+	nodeErrors: string[];
+	uncertainty: string[];
+	uncertain: boolean;
+}
+
+function collectFactoryEvidence(reader: ViewerReader, factoryId: string): SharedFactoryEvidence {
+	const { blockedPaths } = reader;
+	const { inspection, releases } = reader.inspectLive(factoryId);
+	const queue = buildQueueView(inspection, false);
+	const live = liveSnapshot(inspection, releases, blockedPaths);
+	const viewerQueue = queueSnapshot(inspection, factoryId, "all", blockedPaths);
+	const attention = viewerQueue.attention;
+	let summary: FactorySummary | null = null;
+	if (!inspection.deleted) {
+		try {
+			summary = factorySummary(inspection, releases, factoryId, blockedPaths);
+		} catch (error) {
+			const msg = error instanceof Error ? error.message : String(error);
+			summary = unavailableSummary(`This factory's summary could not be read: ${msg}`);
+		}
+	}
+	const { pendingRequests, requestErrors } = readFactoryRequestsEvidence(reader, factoryId, inspection);
+	const nodeErrors = collectNodeEvidenceErrors(live);
+	const uncertainty = [...new Set([
+		...queue.uncertainty,
+		...(live.state === "uncertain" ? [live.reason] : []),
+		...(summary?.evidence === "unavailable" ? [summary.explanation] : []),
+		...nodeErrors,
+		...requestErrors,
+	])];
+	const uncertain = live.state === "uncertain"
+		|| uncertainty.length > 0
+		|| summary?.evidence === "unavailable"
+		|| summary?.state === "uncertain";
+	return {
+		inspection,
+		releases,
+		queue,
+		live,
+		summary,
+		attention,
+		pendingRequests,
+		requestErrors,
+		nodeErrors,
+		uncertainty,
+		uncertain,
+	};
 }
 
 function resolveFactoryTarget(reader: ViewerReader, rawToken: string): { factoryId: string; factoryName: string } {
@@ -151,6 +312,26 @@ function resolveFactoryTarget(reader: ViewerReader, rawToken: string): { factory
 	throw new FactoryStatusNotFoundError(`Factory not found: ${token} (tried factory_id and exact name). ${available}`);
 }
 
+function lookupKnownManagement(reader: ViewerReader, factoryId: string): FactoryManagement {
+	try {
+		const target = reader.op({ action: "publication_target", factory_id: factoryId });
+		if (target.management === "managed" || target.management === "unmanaged") return target.management;
+	} catch {
+		// Fall through to listing summary.
+	}
+	try {
+		const entry = reader
+			.op({ action: "list", all: true, include_damaged: true })
+			.find(row => row.factory_id === factoryId);
+		if (entry && (entry.management === "managed" || entry.management === "unmanaged")) {
+			return entry.management;
+		}
+	} catch {
+		// Management cannot be confirmed.
+	}
+	return null;
+}
+
 export function readFactoryStatusList(reader: ViewerReader): StatusListResult {
 	const all = reader.op({ action: "list", all: true, include_damaged: true });
 	const { blockedPaths } = reader;
@@ -162,12 +343,12 @@ export function readFactoryStatusList(reader: ViewerReader): StatusListResult {
 		if (entry.deletion_error) {
 			damaged.push({
 				factory_id: entry.factory_id,
-				name: sanitizeLine(entry.name, blockedPaths, 128),
+				name: entry.name,
 				current_version: entry.current_version,
 				evidence: "unavailable",
 				status: "uncertain",
 				damaged: true,
-				explanation: sanitizeLine(entry.deletion_error, blockedPaths, 256),
+				explanation: entry.deletion_error,
 			});
 			continue;
 		}
@@ -175,7 +356,7 @@ export function readFactoryStatusList(reader: ViewerReader): StatusListResult {
 			const deletion = projectViewerDeletion(entry.deletion, blockedPaths);
 			deleted.push({
 				factory_id: entry.factory_id,
-				name: sanitizeLine(entry.name, blockedPaths, 128),
+				name: entry.name,
 				current_version: entry.current_version,
 				management: entry.management,
 				deleted: true,
@@ -183,50 +364,53 @@ export function readFactoryStatusList(reader: ViewerReader): StatusListResult {
 			});
 			continue;
 		}
-		let inspection: Inspection | undefined;
-		let releases: ReleasedFactoryRun[] = [];
-		let summary: FactorySummary;
 		try {
-			({ inspection, releases } = reader.inspectLive(entry.factory_id));
-			summary = factorySummary(inspection, releases, entry.factory_id, blockedPaths);
+			const ev = collectFactoryEvidence(reader, entry.factory_id);
+			const controlError = ev.inspection.control_error ?? null;
+			const currentError = ev.inspection.current_error ?? null;
+			const summary = ev.summary ?? unavailableSummary("This factory's summary could not be read.");
+			factories.push({
+				factory_id: entry.factory_id,
+				name: entry.name,
+				current_version: currentError ? "version uncertain" : entry.current_version,
+				management: ev.inspection.factory.management,
+				stopped: ev.inspection.stopped ?? null,
+				uncertain: ev.uncertain,
+				uncertainty: ev.uncertainty,
+				control_error: controlError,
+				current_error: currentError,
+				summary,
+			});
 		} catch (error) {
-			const msg = sanitizeLine(error instanceof Error ? error.message : String(error), blockedPaths, 256);
-			summary = unavailableSummary(`This factory's summary could not be read: ${msg}`);
+			const msg = error instanceof Error ? error.message : String(error);
+			const explanation = `This factory's summary could not be read: ${msg}`;
+			factories.push({
+				factory_id: entry.factory_id,
+				name: entry.name,
+				current_version: entry.current_version,
+				management: entry.management,
+				stopped: null,
+				uncertain: true,
+				uncertainty: [explanation],
+				control_error: null,
+				current_error: null,
+				summary: unavailableSummary(explanation),
+			});
 		}
-		const controlError = inspection?.control_error
-			? sanitizeLine(inspection.control_error, blockedPaths, 256)
-			: null;
-		const currentError = inspection?.current_error
-			? sanitizeLine(inspection.current_error, blockedPaths, 256)
-			: null;
-		const uncertain = summary.evidence === "unavailable"
-			|| summary.state === "uncertain"
-			|| Boolean(inspection?.uncertainty.length || controlError || currentError);
-		factories.push({
-			factory_id: entry.factory_id,
-			name: sanitizeLine(entry.name, blockedPaths, 128),
-			current_version: currentError ? "version uncertain" : entry.current_version,
-			management: entry.management,
-			stopped: inspection?.stopped ?? null,
-			uncertain,
-			control_error: controlError,
-			current_error: currentError,
-			summary,
-		});
 	}
 
 	return { factories, damaged, deleted };
 }
 
 function damagedDetailResult(
-	entry: { factory_id: string; name: string; current_version: string; management?: "managed" | "unmanaged"; explanation: string },
+	entry: { factory_id: string; name: string; current_version: string; management: FactoryManagement; explanation: string },
 ): StatusDetailResult {
 	return {
 		factory: {
 			factory_id: entry.factory_id,
 			name: entry.name,
 			current_version: entry.current_version,
-			management: entry.management ?? "unmanaged",
+			management: entry.management,
 			stopped: null,
 			deleted: false,
 			deletion: null,
@@ -241,6 +425,7 @@ function damagedDetailResult(
 		uncertain: true,
 		uncertainty: [entry.explanation],
 		summary: null,
+		attention: null,
 		queue: null,
 		live: null,
 		graph: {
@@ -251,6 +436,7 @@ function damagedDetailResult(
 		nodes: [],
 		pending_requests: [],
 		request_errors: [],
+		node_errors: [],
 	};
 }
 
@@ -272,132 +458,61 @@ export function readFactoryStatusDetail(reader: ViewerReader, rawTarget: string)
 					return byName.length === 1 ? byName[0] : undefined;
 				})();
 			if (match?.deletion_error) {
+				// Orphan deletion rows have no row in `factories`; management is genuinely unknown.
 				return damagedDetailResult({
 					factory_id: match.factory_id,
-					name: sanitizeLine(match.name, blockedPaths, 128),
+					name: match.name,
 					current_version: match.current_version,
-					management: match.management,
-					explanation: sanitizeLine(match.deletion_error, blockedPaths, 256),
+					management: null,
+					explanation: match.deletion_error,
 				});
 			}
 		}
 		throw error;
 	}
-	let inspection: Inspection;
-	let releases: ReleasedFactoryRun[];
+	let ev: SharedFactoryEvidence;
 	try {
-		({ inspection, releases } = reader.inspectLive(factoryId));
+		ev = collectFactoryEvidence(reader, factoryId);
 	} catch (error) {
+		const management = lookupKnownManagement(reader, factoryId);
 		return damagedDetailResult({
 			factory_id: factoryId,
-			name: sanitizeLine(factoryName, blockedPaths, 128),
+			name: factoryName,
 			current_version: "unknown",
-			explanation: sanitizeLine(error instanceof Error ? error.message : String(error), blockedPaths, 256),
+			management,
+			explanation: error instanceof Error ? error.message : String(error),
 		});
 	}
-	const queue = buildQueueView(inspection, false);
-	const live = liveSnapshot(inspection, releases, blockedPaths);
-	let summary: FactorySummary | null = null;
-	if (!inspection.deleted) {
-		try {
-			summary = factorySummary(inspection, releases, factoryId, blockedPaths);
-		} catch (error) {
-			const msg = sanitizeLine(error instanceof Error ? error.message : String(error), blockedPaths, 256);
-			summary = unavailableSummary(`This factory's summary could not be read: ${msg}`);
-		}
-	}
-	const deletion = projectViewerDeletion(inspection.deletion ?? undefined, blockedPaths) ?? null;
-	const controlError = inspection.control_error ? sanitizeLine(inspection.control_error, blockedPaths, 256) : null;
-	const currentError = inspection.current_error ? sanitizeLine(inspection.current_error, blockedPaths, 256) : null;
-	const pendingRequests: StatusPendingRequest[] = [];
-	const requestErrors: string[] = [];
-	if (inspection.request_evidence_error) {
-		requestErrors.push(sanitizeLine(inspection.request_evidence_error, blockedPaths, 256));
-	}
-	try {
-		const requests = reader.op({ action: "requests", factory_id: factoryId });
-		const perAttemptBlocked = requests.length > 0
-			? collectRequestBlockedPaths(reader.statePath, reader.indexRoot, factoryId, requests)
-			: undefined;
-		for (const item of requests) {
-			const extra = perAttemptBlocked?.get(item.attempt_id || item.task_id) ?? [];
-			const itemBlocked = extra.length > 0 ? [...blockedPaths, ...extra] : blockedPaths;
-			if (item.state === "unknown") {
-				requestErrors.push(sanitizeLine(`Direction request ${item.request_id || "(unknown id)"} is damaged or unreadable.`, itemBlocked, 256));
-				continue;
-			}
-			if (item.state !== "pending") continue;
-			const recommendation = item.recommendation
-				? {
-					choice_id: sanitizeLine(item.recommendation.choice_id, itemBlocked, 128),
-					...(item.recommendation.rationale ? { rationale: sanitizeLine(item.recommendation.rationale, itemBlocked, 512) } : {}),
-				}
-				: undefined;
-			pendingRequests.push({
-				request_id: item.request_id,
-				node_id: item.node_id,
-				node_attempt_id: item.node_attempt_id,
-				input_id: item.input_id,
-				attempt_id: item.attempt_id,
-				task_id: item.task_id,
-				question: sanitizeLine(item.question, itemBlocked, 2000),
-				reason: sanitizeLine(item.reason, itemBlocked, 2000),
-				evidence: item.evidence.map(entry => sanitizeLine(entry, itemBlocked, 500)),
-				choices: item.choices.map(c => ({
-					choice_id: c.choice_id,
-					label: sanitizeLine(c.label, itemBlocked, 200),
-					...(c.route ? { route: c.route } : {}),
-				})),
-				...(recommendation ? { recommendation } : {}),
-				...(item.exhaustion ? { exhaustion: item.exhaustion } : {}),
-				created_at: item.created_at,
-				...(item.reconciliation ? { reconciliation: item.reconciliation } : {}),
-				...(item.risk_lane ? {
-					risk_lane: {
-						lane: item.risk_lane.lane,
-						requirement: item.risk_lane.requirement,
-						...(item.risk_lane.unknown_scope ? { unknown_scope: true } : {}),
-					},
-				} : {}),
-			});
-		}
-	} catch (error) {
-		requestErrors.push(sanitizeLine(error instanceof Error ? error.message : String(error), blockedPaths, 256));
-	}
-
-	const uncertainty = [...new Set([
-		...queue.uncertainty.map(u => sanitizeLine(u, blockedPaths, 256)),
-		...(live.state === "uncertain" ? [sanitizeLine(live.reason, blockedPaths, 256)] : []),
-		...requestErrors,
-	])];
-	const uncertain = live.state === "uncertain"
-		|| uncertainty.length > 0
-		|| summary?.evidence === "unavailable";
-	const graph = live.graph;
+	const deletion = projectViewerDeletion(ev.inspection.deletion ?? undefined, blockedPaths) ?? null;
+	const controlError = ev.inspection.control_error ?? null;
+	const currentError = ev.inspection.current_error ?? null;
+	const graph = ev.live.graph;
 	const nodes = graph.evidence === "available" ? graph.nodes : [];
 	return {
 		factory: {
-			factory_id: inspection.factory.factory_id,
-			name: sanitizeLine(inspection.factory.name, blockedPaths, 128),
-			current_version: currentError ? "version uncertain" : inspection.factory.current_version,
-			management: inspection.factory.management,
-			stopped: inspection.stopped ?? null,
-			deleted: Boolean(inspection.deleted),
+			factory_id: ev.inspection.factory.factory_id,
+			name: ev.inspection.factory.name,
+			current_version: currentError ? "version uncertain" : ev.inspection.factory.current_version,
+			management: ev.inspection.factory.management,
+			stopped: ev.inspection.stopped ?? null,
+			deleted: Boolean(ev.inspection.deleted),
 			deletion,
 			control_error: controlError,
 			current_error: currentError,
 		},
-		state: live.state,
-		reason: sanitizeLine(live.reason, blockedPaths, 256),
-		uncertain,
-		uncertainty,
-		summary,
-		queue,
-		live,
+		state: ev.live.state,
+		reason: ev.live.reason,
+		uncertain: ev.uncertain,
+		uncertainty: ev.uncertainty,
+		summary: ev.summary,
+		attention: ev.attention,
+		queue: ev.queue,
+		live: ev.live,
 		graph,
 		nodes,
-		pending_requests: pendingRequests,
-		request_errors: requestErrors,
+		pending_requests: ev.pendingRequests,
+		request_errors: ev.requestErrors,
+		node_errors: ev.nodeErrors,
 	};
 }
 
@@ -481,29 +596,33 @@ export function liveGraphToViewModel(live: LiveSnapshotResult): GraphViewModel |
 	};
 }
 
+function formatManagementLabel(management: FactoryManagement): string {
+	return management ?? "unknown";
+}
+
 function formatNodeLine(node: LiveGraphNode): string {
 	const state = node.parked ? "parked" : node.status;
 	const extras: string[] = [];
 	if (node.kind && node.kind !== "agent") extras.push(node.kind);
 	if (node.ladder) {
-		extras.push(`${node.ladder.model} rung ${node.ladder.rung}/${node.ladder.total_rungs} try ${node.ladder.try_in_rung}/${node.ladder.rung_tries}`);
+		extras.push(`${stripTerminalControl(node.ladder.model)} rung ${node.ladder.rung}/${node.ladder.total_rungs} try ${node.ladder.try_in_rung}/${node.ladder.rung_tries}`);
 	} else if (node.model) {
-		extras.push(node.model);
+		extras.push(stripTerminalControl(node.model));
 	}
 	if (node.current_attempt.loop) {
 		const loop = node.current_attempt.loop;
-		extras.push(`loop ${loop.attempt}/${loop.max_attempts}${loop.last_verdict ? ` (${loop.last_verdict})` : ""}`);
+		extras.push(`loop ${loop.attempt}/${loop.max_attempts}${loop.last_verdict ? ` (${stripTerminalControl(loop.last_verdict)})` : ""}`);
 	}
 	if (node.current_attempt.waiting_on?.length) {
-		extras.push(`waiting on ${node.current_attempt.waiting_on.join(", ")}`);
+		extras.push(`waiting on ${node.current_attempt.waiting_on.map(stripTerminalControl).join(", ")}`);
 	}
 	const meta = extras.length > 0 ? ` [${extras.join(", ")}]` : "";
-	const reason = node.reason ? ` — ${node.reason}` : "";
-	return `  ${node.id}  ${state}${meta}${reason}`;
+	const reason = node.reason ? ` — ${stripTerminalControl(node.reason)}` : "";
+	return `  ${stripTerminalControl(node.id)}  ${state}${meta}${reason}`;
 }
 
 function formatFactoryStateLabel(row: StatusFactoryRow): string {
-	if (row.summary.evidence === "unavailable") return "uncertain";
+	if (row.uncertain || row.summary.evidence === "unavailable") return "uncertain";
 	const { state, outcome, settlement, progress } = row.summary;
 	if (state === "running" && progress) return `running (${progress.finished}/${progress.total})`;
 	if (state === "ended" && (outcome || settlement)) {
@@ -524,29 +643,65 @@ export function formatStatusList(result: StatusListResult, options: { all?: bool
 	}
 	const lines: string[] = [];
 	for (const row of result.factories) {
+		const baseMgmt = formatManagementLabel(row.management);
 		const mgmt = row.control_error
 			? "control uncertain"
 			: row.stopped === true
-				? `${row.management} [stopped]`
-				: row.management;
+				? `${baseMgmt} [stopped]`
+				: baseMgmt;
 		const stateLabel = formatFactoryStateLabel(row);
 		const queueLabel = row.summary.evidence === "available" ? `queue=${row.summary.queue_depth}` : "queue=?";
 		const attnLabel = row.summary.evidence === "available" ? `attention=${row.summary.attention_count}` : "attention=?";
-		const note = row.summary.evidence === "unavailable"
-			? ` — ${row.summary.explanation}`
-			: row.summary.reason
-				? ` — ${row.summary.reason}`
-				: "";
-		lines.push(`${row.name} (${row.factory_id})  ${row.current_version}  ${mgmt}  ${stateLabel}  ${queueLabel}  ${attnLabel}${note}`);
+		const noteText = row.uncertainty.length > 0
+			? row.uncertainty.join("; ")
+			: row.summary.evidence === "unavailable"
+				? row.summary.explanation
+				: row.summary.reason ?? "";
+		const note = noteText ? ` — ${stripTerminalControl(noteText)}` : "";
+		lines.push(`${stripTerminalControl(row.name)} (${row.factory_id})  ${stripTerminalControl(row.current_version)}  ${mgmt}  ${stateLabel}  ${queueLabel}  ${attnLabel}${note}`);
 	}
 	for (const row of result.damaged) {
-		lines.push(`${row.name} (${row.factory_id})  ${row.current_version}  damaged/uncertain — ${row.explanation}`);
+		lines.push(`${stripTerminalControl(row.name)} (${row.factory_id})  ${stripTerminalControl(row.current_version)}  damaged/uncertain — ${stripTerminalControl(row.explanation)}`);
 	}
 	for (const row of visibleDeleted) {
-		const when = row.deletion?.deleted_at ? ` — deleted at ${row.deletion.deleted_at}` : "";
-		lines.push(`${row.name} (${row.factory_id})  ${row.current_version}  deleted${when}`);
+		const when = row.deletion?.deleted_at ? ` — deleted at ${stripTerminalControl(row.deletion.deleted_at)}` : "";
+		lines.push(`${stripTerminalControl(row.name)} (${row.factory_id})  ${stripTerminalControl(row.current_version)}  deleted${when}`);
 	}
 	return lines.join("\n");
+}
+
+function formatAttentionLines(detail: StatusDetailResult): string[] {
+	const items = detail.attention?.items ?? [];
+	const head = detail.queue?.head_status;
+	const blockedHead = Boolean(
+		head?.input_id
+		&& !head.eligible
+		&& head.blocking_kind
+		&& head.blocking_kind !== "empty",
+	);
+	const listCount = detail.summary?.evidence === "available" ? detail.summary.attention_count : items.length;
+	if (items.length === 0 && !blockedHead && listCount === 0) return [];
+	const lines: string[] = [`Attention (${listCount}):`];
+	if (blockedHead && head) {
+		const ref = stripTerminalControl(head.reference ?? head.input_id ?? "");
+		const kind = stripTerminalControl(head.blocking_kind ?? "blocked");
+		const reason = head.reason ? `: ${stripTerminalControl(head.reason)}` : "";
+		lines.push(`  - Blocked head: ${ref} (${kind}${reason})`);
+	}
+	for (const item of items) {
+		const refs: string[] = [];
+		if ("request_id" in item && item.request_id) refs.push(`request=${stripTerminalControl(String(item.request_id))}`);
+		if ("proposal_id" in item && item.proposal_id) refs.push(`proposal=${stripTerminalControl(String(item.proposal_id))}`);
+		if ("input_id" in item && item.input_id) refs.push(`input=${stripTerminalControl(String(item.input_id))}`);
+		if ("attempt_id" in item && item.attempt_id) refs.push(`attempt=${stripTerminalControl(String(item.attempt_id))}`);
+		if ("task_id" in item && item.task_id) refs.push(`run=${stripTerminalControl(String(item.task_id))}`);
+		const suffix = refs.length > 0 ? ` [${refs.join(", ")}]` : "";
+		lines.push(`  - ${stripTerminalControl(item.label)}: ${stripTerminalControl(item.explanation)}${suffix}`);
+	}
+	if (items.length === 0 && !blockedHead && listCount > 0 && detail.uncertainty.length > 0) {
+		lines.push(`  - Unconfirmed evidence: ${stripTerminalControl(detail.uncertainty.join("; "))}`);
+	}
+	return lines;
 }
 
 export function formatStatusDetail(detail: StatusDetailResult, width = 100): string {
@@ -554,16 +709,20 @@ export function formatStatusDetail(detail: StatusDetailResult, width = 100): str
 	const mgmt = f.control_error
 		? "control uncertain"
 		: f.deleted
-			? (f.deletion?.deleted_at ? `deleted at ${f.deletion.deleted_at}` : "deleted")
-			: f.management;
+			? (f.deletion?.deleted_at ? `deleted at ${stripTerminalControl(f.deletion.deleted_at)}` : "deleted")
+			: formatManagementLabel(f.management);
 	const stopped = f.stopped === true ? "stopped" : f.stopped === false ? "active" : "unknown";
 	const lines: string[] = [
-		`Factory: ${f.name} (${f.factory_id})`,
-		`Version: ${f.current_version}  Management: ${mgmt}  Stopped: ${stopped}  State: ${detail.state}`,
-		`Reason: ${detail.reason}`,
+		`Factory: ${stripTerminalControl(f.name)} (${f.factory_id})`,
+		`Version: ${stripTerminalControl(f.current_version)}  Management: ${mgmt}  Stopped: ${stopped}  State: ${stripTerminalControl(detail.state)}`,
+		`Reason: ${stripTerminalControl(detail.reason)}`,
 	];
 	if (detail.uncertainty.length > 0) {
-		lines.push("", `UNCERTAIN / DAMAGED EVIDENCE: ${detail.uncertainty.join("; ")}`);
+		lines.push("", `UNCERTAIN / DAMAGED EVIDENCE: ${detail.uncertainty.map(stripTerminalControl).join("; ")}`);
+	}
+	const attentionLines = formatAttentionLines(detail);
+	if (attentionLines.length > 0) {
+		lines.push("", ...attentionLines);
 	}
 	if (detail.queue) {
 		lines.push("", "Queue:", formatQueueTable(detail.queue));
@@ -580,26 +739,26 @@ export function formatStatusDetail(detail: StatusDetailResult, width = 100): str
 		}
 	} else {
 		const label = detail.graph.evidence === "unavailable" ? "evidence unavailable" : "not applicable";
-		lines.push("", `Run graph: ${label} — ${detail.graph.explanation}`);
+		lines.push("", `Run graph: ${label} — ${stripTerminalControl(detail.graph.explanation)}`);
 	}
 	if (detail.pending_requests.length > 0) {
 		lines.push("", "Pending direction requests:");
 		for (const req of detail.pending_requests) {
-			lines.push(`  ${req.request_id} (node ${req.node_id}, attempt ${req.node_attempt_id})`);
-			lines.push(`    Question: ${req.question}`);
-			if (req.reason) lines.push(`    Reason: ${req.reason}`);
+			lines.push(`  ${stripTerminalControl(req.request_id)} (node ${stripTerminalControl(req.node_id)}, attempt ${stripTerminalControl(req.node_attempt_id)})`);
+			lines.push(`    Question: ${stripTerminalControl(req.question)}`);
+			if (req.reason) lines.push(`    Reason: ${stripTerminalControl(req.reason)}`);
 			if (req.evidence.length > 0) {
 				lines.push("    Evidence:");
-				for (const entry of req.evidence) lines.push(`      - ${entry}`);
+				for (const entry of req.evidence) lines.push(`      - ${stripTerminalControl(entry)}`);
 			}
 			lines.push("    Choices:");
 			for (const choice of req.choices) {
 				const route = choice.route ? ` -> ${choice.route}` : "";
-				lines.push(`      - ${choice.choice_id}: ${choice.label}${route}`);
+				lines.push(`      - ${stripTerminalControl(choice.choice_id)}: ${stripTerminalControl(choice.label)}${route}`);
 			}
 			if (req.recommendation) {
-				const why = req.recommendation.rationale ? ` — ${req.recommendation.rationale}` : "";
-				lines.push(`    Recommended: ${req.recommendation.choice_id}${why}`);
+				const why = req.recommendation.rationale ? ` — ${stripTerminalControl(req.recommendation.rationale)}` : "";
+				lines.push(`    Recommended: ${stripTerminalControl(req.recommendation.choice_id)}${why}`);
 			}
 			if (req.exhaustion) {
 				lines.push(`    Exhaustion: blocked_by=${JSON.stringify(req.exhaustion.blocked_by)} on_exhausted=${req.exhaustion.on_exhausted}`);
@@ -607,7 +766,7 @@ export function formatStatusDetail(detail: StatusDetailResult, width = 100): str
 		}
 	}
 	if (detail.request_errors.length > 0) {
-		lines.push("", `Direction request evidence errors: ${detail.request_errors.join("; ")}`);
+		lines.push("", `Direction request evidence errors: ${detail.request_errors.map(stripTerminalControl).join("; ")}`);
 	}
 	return lines.join("\n");
 }
