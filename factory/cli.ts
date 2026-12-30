@@ -405,6 +405,9 @@ async function runSubmit(rest: string[]): Promise<number> {
 	if (!res.ok) {
 		writeMessages(res.messages, process.stderr);
 		process.stderr.write(`${res.error}\n`);
+		if (/is unmanaged|has no active managing session|management authority mismatch/i.test(res.error)) {
+			process.stderr.write(`Hint: hand this factory to the daemon with \`pi-factory add ${stripTerminalControl(target)}\` and retry.\n`);
+		}
 		return DAEMON_EXIT_CODES.error;
 	}
 	if (asJson) {

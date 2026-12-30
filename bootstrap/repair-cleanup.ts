@@ -63,7 +63,7 @@ import { contradictoryAdmissionReason, currentAttempt, handoffClaimPath, handoff
 import { inspectFactoryReleaseState } from "./factory-evidence.ts";
 import { verifyManagedBoundReviewPlan } from "./factory-requests.ts";
 import { effectiveDependencyPolicy, decideAdmission, executionFromResult } from "./outcomes.ts";
-import { hasNoProcessIdUncertainHold, hasUncertainCheckoutHoldForInstances, readyProcessStopped, recordFactoryTerminalsClosed, releaseCheckoutObservationRun, type KeptCheckoutHold } from "./checkout-observation.ts";
+import { FACTORY_TERMINALS_CLOSED_FILE, hasNoProcessIdUncertainHold, hasUncertainCheckoutHoldForInstances, readyProcessStopped, recordFactoryTerminalsClosed, releaseCheckoutObservationRun, type KeptCheckoutHold } from "./checkout-observation.ts";
 import { resolveRunnerCapabilities } from "./node-runner-capabilities.ts";
 
 import { executionState, stopExecution } from "./node-runner-scope.ts";
@@ -2572,11 +2572,25 @@ export async function closeFactoryRunTerminals(
 			return { closed: 0, errors: ["Factory attempt is not settled"] };
 		}
 		const errors: string[] = [];
+		const instanceIds = new Set<string>(manifest.pane_manifest.map(e => e.instance_id));
 		let succRecords: ReturnType<typeof readNodeSuccessions> = [];
 		try {
 			succRecords = readNodeSuccessions(manifest.session_dir, manifest.task_id);
+			for (const succ of succRecords) {
+				instanceIds.add(succ.predecessor_instance_id);
+				instanceIds.add(succ.successor_instance_id);
+			}
 		} catch (error) {
 			errors.push(`Node successions unreadable: ${errorMessage(error)}`);
+		}
+		if (manifest.review_plan) {
+			for (const loop of manifest.review_plan.loops) {
+				if (loop.fallback?.instance_id) instanceIds.add(loop.fallback.instance_id);
+			}
+		}
+		const allPanesClosed = manifest.pane_manifest.every(entry => entry.status === "closed" || entry.status === "planned");
+		if (errors.length === 0 && allPanesClosed && hasValidFactoryTerminalsClosedMarker(manifest, instanceIds)) {
+			return { closed: 0, errors: [] };
 		}
 		const host = deps.hostForManifest(manifest);
 		const discoveryContext = host.createDiscoveryContext?.();
@@ -2607,8 +2621,46 @@ export async function closeFactoryRunTerminals(
 			if (res.error) errors.push(res.error);
 		}
 		if (manifestChanged) deps.store.save(manifest);
+		if (errors.length === 0) {
+			recordFactoryTerminalsClosed({
+				sessionDir: manifest.session_dir,
+				runId: manifest.task_id,
+				token: manifest.token,
+				instanceIds: [...instanceIds],
+			});
+		}
 		return { closed, errors };
 	});
+}
+
+function hasValidFactoryTerminalsClosedMarker(
+	manifest: BootstrapManifest,
+	requiredInstanceIds: ReadonlySet<string>,
+): boolean {
+	try {
+		const markerPath = join(manifest.session_dir, FACTORY_TERMINALS_CLOSED_FILE);
+		if (!pathEntryExists(markerPath)) return false;
+		const marker = readRegularJsonNoSymlink<unknown>(markerPath, "factory terminals closed marker");
+		if (!marker || typeof marker !== "object" || Array.isArray(marker)) return false;
+		const m = marker as Record<string, unknown>;
+		if (
+			m.version !== 1
+			|| m.run_id !== manifest.task_id
+			|| m.token !== manifest.token
+			|| typeof m.verified_at !== "string"
+			|| !Array.isArray(m.instance_ids)
+			|| !m.instance_ids.every(id => typeof id === "string")
+		) {
+			return false;
+		}
+		const closedSet = new Set(m.instance_ids as string[]);
+		for (const id of requiredInstanceIds) {
+			if (!closedSet.has(id)) return false;
+		}
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 /**

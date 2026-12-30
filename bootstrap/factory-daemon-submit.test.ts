@@ -15,7 +15,11 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { sendDaemonRequest } from "../factory/daemon.ts";
 import { createManagerAuthority, factoryOperations, revokeManagerAuthority } from "../factory/operations.ts";
+import { createFactoryQueueScheduler } from "../factory/scheduler.ts";
+import { FACTORY_TERMINALS_CLOSED_FILE } from "./checkout-observation.ts";
 import { BootstrapService, type GenerateRequest } from "./lifecycle.ts";
+import { commitEscalationLocked, updateEscalation } from "./review-loop.ts";
+import { commitNodeSuccession, updateNodeSuccession } from "./succession-store.ts";
 import { serviceFixture } from "./test-support/chain-fixture.ts";
 import { setupFakeHcOnPath } from "./test-support/fake-hc-path.ts";
 import { gate, probeCommand } from "./test-harness.ts";
@@ -286,6 +290,36 @@ test("fake hc executable on PATH answers HcHost contract and runs background pro
 	assert.equal((JSON.parse(killRes.stdout) as { state: string }).state, "finished");
 	const rmSleep = spawnSync("hc", ["rm", "--json", sleepAddr], { encoding: "utf8", env });
 	assert.equal(rmSleep.status, 0, rmSleep.stderr);
+
+	// Crashed wrapper (dead wrapper_pid, exit_code: null) reports nonzero exit_code (1), not 0.
+	const crashedAddr = "t999";
+	writeFileSync(
+		join(fakeHc.stateDir, "terminals", `${crashedAddr}.json`),
+		JSON.stringify({
+			address: crashedAddr,
+			name: "crashed-1",
+			cwd: root,
+			argv: ["/bin/sh"],
+			labels: {},
+			state: "live",
+			parent: null,
+			notify: false,
+			pid: null,
+			wrapper_pid: 2_000_000_001,
+			exit_code: null,
+			created_ms: Date.now() - 1000,
+			finished_ms: null,
+			screen: "exact",
+			cols: 200,
+			rows: 120,
+		}),
+		"utf8",
+	);
+	const crashedGet = spawnSync("hc", ["get", "--json", crashedAddr], { encoding: "utf8", env });
+	assert.equal(crashedGet.status, 0, crashedGet.stderr);
+	const crashed = JSON.parse(crashedGet.stdout) as { state: string; exit_code: number | null };
+	assert.equal(crashed.state, "finished");
+	assert.equal(crashed.exit_code, 1, "crashed wrapper without recorded exit code must report nonzero exit");
 });
 
 test("pi-factory submit accepts file or stdin unchanged, handles references idempotently, and rejects bad inputs", { timeout: 90_000 }, async t => {
@@ -383,6 +417,18 @@ test("pi-factory submit accepts file or stdin unchanged, handles references idem
 	const badUtf8Res = runCli(["submit", "submit-fac", "--file", badUtf8File], setup.env);
 	assert.notEqual(badUtf8Res.status, 0);
 	assert.match(badUtf8Res.stderr, /utf-8/i);
+
+	// Submitting to an unmanaged factory fails non-zero and hints `pi-factory add <factory>`.
+	setup.ops({
+		action: "publish",
+		name: "unmanaged-sub",
+		draft: commandDraft(setup.f.cwd, "console.log('never')"),
+		sessionModel,
+	});
+	const unmanagedRes = runCli(["submit", "unmanaged-sub", "u-1"], setup.env, { input: "nope\n" });
+	assert.notEqual(unmanagedRes.status, 0);
+	assert.match(unmanagedRes.stderr, /is unmanaged/i);
+	assert.match(unmanagedRes.stderr, /pi-factory add unmanaged-sub/);
 
 	// Verify lost connection after sending with an omitted reference prints the client-generated sub-<uuid> for safe retry.
 	const lostSocket = join(setup.stateDir, "lost.sock");
@@ -528,8 +574,10 @@ test("command node factory launches and settles unattended via fake hc, status s
 	assert.equal(setup.fakeHc.readTerminals().length, 0, "settled runs must leave zero fake hc terminals open");
 	const inspected = await sendDaemonRequest(daemon.socketPath, { action: "inspect", args: ["unattended-cmd"] });
 	assert.equal(inspected.ok, true);
-	const attempt = (inspected.data as { attempts: Array<{ settlement?: { capacity_release: string } }> }).attempts[0];
+	const attempt = (inspected.data as { attempts: Array<{ settlement?: { capacity_release: string; resource_closure: { state: string; not_recorded_closed: string[] } } }> }).attempts[0];
 	assert.equal(attempt?.settlement?.capacity_release, "released");
+	assert.equal(attempt?.settlement?.resource_closure.state, "closed", "inspect must report live resource closure after post-settlement cleanup");
+	assert.deepEqual(attempt?.settlement?.resource_closure.not_recorded_closed, []);
 
 	// Also verify watcher alert goes to daemon log when a command node fails (without leaking into control requests).
 	const failFac = setup.ops({
@@ -645,7 +693,7 @@ test("post-settlement terminal cleanup closes hc terminals, keeps manifest appli
 	const auth = createManagerAuthority({ pi_session_id: "cleanup-regression" });
 	t.after(() => revokeManagerAuthority(auth));
 
-	// Success case: settled run removes its fake hc terminal, marks pane closed, and keeps manifest.status === "applied".
+	// Success case: settled run removes its fake hc terminal, marks pane closed, writes marker, and inspect reports closed.
 	const okFac = ops({ action: "publish", name: "cleanup-ok", draft: commandDraft(f.cwd, "process.exit(0)"), sessionModel });
 	ops({ action: "resume", factory_id: okFac.factory_id, authority: auth });
 	ops({ action: "submit", factory_id: okFac.factory_id, reference: "ok-1", brief: "Clean up ok", authority: auth });
@@ -658,8 +706,14 @@ test("post-settlement terminal cleanup closes hc terminals, keeps manifest appli
 	const okManifest = hcService.status(launchedOk.task_id, f.cwd).manifest;
 	assert.equal(okManifest.status, "applied", "manifest.status must remain applied");
 	assert.equal(okManifest.pane_manifest[0]?.status, "closed", "pane entry must be marked closed");
+	assert.equal(existsSync(join(okManifest.session_dir, FACTORY_TERMINALS_CLOSED_FILE)), true);
+	assert.equal(
+		ops({ action: "inspect", factory_id: okFac.factory_id }).attempts[0]?.settlement?.resource_closure.state,
+		"closed",
+	);
 
-	// Failure case: close failure surfaces in retirement_diagnostics without rolling back settlement.
+	// Transient failure case: close failure surfaces in retirement_diagnostics without rolling back settlement,
+	// inspect stays `unknown`, and retrying `settle_run` after hc recovers closes the terminal and flips inspect to `closed`.
 	failRm = true;
 	const failFac = ops({ action: "publish", name: "cleanup-err", draft: commandDraft(f.cwd, "process.exit(0)"), sessionModel });
 	ops({ action: "resume", factory_id: failFac.factory_id, authority: auth });
@@ -675,7 +729,323 @@ test("post-settlement terminal cleanup closes hc terminals, keeps manifest appli
 	const errManifest = hcService.status(launchedErr.task_id, f.cwd).manifest;
 	assert.equal(errManifest.status, "applied");
 	assert.notEqual(errManifest.pane_manifest[0]?.status, "closed");
+	assert.equal(existsSync(join(errManifest.session_dir, FACTORY_TERMINALS_CLOSED_FILE)), false);
 	const afterErr = ops({ action: "inspect", factory_id: failFac.factory_id });
 	assert.equal(afterErr.capacity.factory_slot, "free");
 	assert.equal(afterErr.capacity.checkout_slot, "free");
+	assert.equal(afterErr.attempts[0]?.settlement?.resource_closure.state, "unknown");
+	assert.deepEqual(afterErr.attempts[0]?.settlement?.resource_closure.not_recorded_closed, ["check"]);
+
+	failRm = false;
+	const retriedErr = await ops({ action: "settle_run", factory_id: failFac.factory_id, authority: auth });
+	assert.equal(retriedErr.settled, false);
+	assert.equal(retriedErr.retirement_diagnostics, undefined, `unexpected retry diagnostics: ${JSON.stringify(retriedErr.retirement_diagnostics)}`);
+	assert.equal(fakeHc.readTerminals().length, 0, "retry settle_run must remove remaining terminal");
+	assert.equal(hcService.status(launchedErr.task_id, f.cwd).manifest.pane_manifest[0]?.status, "closed");
+	assert.equal(existsSync(join(errManifest.session_dir, FACTORY_TERMINALS_CLOSED_FILE)), true);
+	assert.equal(
+		ops({ action: "inspect", factory_id: failFac.factory_id }).attempts[0]?.settlement?.resource_closure.state,
+		"closed",
+	);
+
+	// Kill-between-commit-and-close case: simulate crash immediately after settlement commit before close runs;
+	// scheduler retries automatically on next advance() and stops retrying once resource_closure is closed.
+	const crashProxyService = new Proxy(hcService, {
+		get(target, prop, receiver) {
+			if (prop === "closeFactoryRunTerminals") return async () => ({ closed: 0, errors: [] });
+			return Reflect.get(target, prop, receiver);
+		},
+	});
+	const crashOps = factoryOperations(join(f.root, "factories.sqlite"), crashProxyService, { coordinationPath: join(f.root, "coord.sqlite") });
+	const crashFac = ops({ action: "publish", name: "cleanup-crash", draft: commandDraft(f.cwd, "process.exit(0)"), sessionModel });
+	ops({ action: "resume", factory_id: crashFac.factory_id, authority: auth });
+	ops({ action: "submit", factory_id: crashFac.factory_id, reference: "crash-1", brief: "Crash between commit and close", authority: auth });
+	const launchedCrash = await crashOps({ action: "launch", factory_id: crashFac.factory_id, authority: auth });
+	await waitFor(() => hcService.status(launchedCrash.task_id, f.cwd).outcome.terminal, "crash command did not finish");
+	const settledCrash = await crashOps({ action: "settle_run", factory_id: crashFac.factory_id, authority: auth });
+	assert.equal(settledCrash.settled, true);
+	assert.equal(fakeHc.readTerminals().length, 1, "terminal stays open to simulate crash between commit and close");
+	assert.equal(ops({ action: "inspect", factory_id: crashFac.factory_id }).attempts[0]?.settlement?.resource_closure.state, "unknown");
+
+	let settleCalls = 0;
+	const countedOps = new Proxy(ops, {
+		apply(fn, thisArg, args) {
+			if ((args[0] as { action?: string })?.action === "settle_run") settleCalls++;
+			return Reflect.apply(fn, thisArg, args);
+		},
+	});
+	const scheduler = createFactoryQueueScheduler({ factory: countedOps, factoryId: crashFac.factory_id, authority: auth });
+	await scheduler.advance();
+	assert.equal(settleCalls, 1, "scheduler must retry settle_run for unclosed settled attempt");
+	assert.equal(fakeHc.readTerminals().length, 0, "scheduler retry must close leaked terminal");
+	assert.equal(ops({ action: "inspect", factory_id: crashFac.factory_id }).attempts[0]?.settlement?.resource_closure.state, "closed");
+	await scheduler.advance();
+	assert.equal(settleCalls, 1, "scheduler must stop retrying once resource_closure is closed");
+});
+
+test("closeFactoryRunTerminals closes fallback and succession terminals and retries only unclosed ones", { timeout: 60_000 }, async t => {
+	const f = serviceFixture(t, ["builder"]);
+	const fakeHc = setupFakeHcOnPath(f.root);
+	t.after(() => fakeHc.cleanup());
+	const hcEnv: NodeJS.ProcessEnv = {
+		PATH: `${fakeHc.binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+		HOME: f.home,
+		PI_BOOTSTRAP_HOST: "hc",
+	};
+	let failSuccRm = true;
+	const closedAddresses: string[] = [];
+	const hcService = new BootstrapService({
+		extensionDir: REPO_ROOT,
+		stateDir: f.stateDir,
+		home: f.home,
+		env: hcEnv,
+		exec: async (cmd, args, opts) => {
+			if (cmd === "hc" && args[0] === "rm") {
+				const addr = args.find((a, i) => i > 0 && !a.startsWith("-"));
+				if (addr) closedAddresses.push(addr);
+				if (failSuccRm && addr === succAddr) {
+					return { code: 1, stdout: "", stderr: JSON.stringify({ error: { kind: "unavailable", message: "succession rm failed" } }) };
+				}
+			}
+			return new Promise(resolveExec => {
+				const child = spawn(cmd, args, { env: opts?.env ?? hcEnv, stdio: ["ignore", "pipe", "pipe"] });
+				let stdout = "";
+				let stderr = "";
+				child.stdout.on("data", c => { stdout += c.toString(); });
+				child.stderr.on("data", c => { stderr += c.toString(); });
+				child.once("close", code => resolveExec({ code, stdout, stderr }));
+			});
+		},
+	});
+	const ops = factoryOperations(join(f.root, "factories.sqlite"), hcService, { coordinationPath: join(f.root, "coord.sqlite") });
+	const auth = createManagerAuthority({ pi_session_id: "fb-succ-cleanup" });
+	t.after(() => revokeManagerAuthority(auth));
+	const fac = ops({ action: "publish", name: "fb-succ-fac", draft: commandDraft(f.cwd, "process.exit(0)"), sessionModel });
+	ops({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	ops({ action: "submit", factory_id: fac.factory_id, reference: "fs-1", brief: "Fallback and succession", authority: auth });
+	const launched = await ops({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	await waitFor(() => hcService.status(launched.task_id, f.cwd).outcome.terminal, "command did not finish");
+
+	// First settle the command run without running closeFactoryRunTerminals (simulates crash before close).
+	const noCloseProxy = new Proxy(hcService, {
+		get(target, prop, receiver) {
+			if (prop === "closeFactoryRunTerminals") return async () => ({ closed: 0, errors: [] });
+			return Reflect.get(target, prop, receiver);
+		},
+	});
+	const noCloseOps = factoryOperations(join(f.root, "factories.sqlite"), noCloseProxy, { coordinationPath: join(f.root, "coord.sqlite") });
+	const settled = await noCloseOps({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+	assert.equal(settled.settled, true, `expected settled, got: ${settled.reason}`);
+
+	const manifest = hcService.store.load(launched.task_id, f.cwd, true);
+	const rootEntry = manifest.pane_manifest[0]!;
+	const spawnFakeTerm = (instanceId: string, name: string): { address: string; name: string } => {
+		const res = spawnSync("hc", [
+			"run", "--json", "--bg", "--name", name, "--cwd", f.cwd,
+			"--label", `bootstrap_run=${manifest.task_id}`,
+			"--label", `bootstrap_node=${instanceId}`,
+			"--no-parent", "--no-notify",
+			"/bin/sh", "-c", "exit 0",
+		], { encoding: "utf8", env: hcEnv });
+		assert.equal(res.status, 0, res.stderr);
+		const parsed = JSON.parse(res.stdout) as { address: string; name: string };
+		return { address: parsed.address, name: parsed.name };
+	};
+	const fbRef = spawnFakeTerm("a9-fallback", "fb-term-1");
+	const succRef = spawnFakeTerm("a2-succ", "succ-term-1");
+	const succAddr = succRef.address;
+	await waitFor(() => fakeHc.readTerminals().filter(x => x.state === "live").length === 0, "fake fallback/succ terminals did not finish");
+
+	// Attach a valid persisted review_plan, fallback escalation record, and succession record pointing to those fake hc terminals.
+	const loop = {
+		reviewer: "a2-review",
+		on_reject: rootEntry.node_id,
+		target: rootEntry.instance_id,
+		members: [rootEntry.instance_id, "a2-review"],
+		max_revisions: 1,
+		field: "verdict",
+		approve: "approve",
+		reject: "changes_requested",
+		on_exhausted: "needs_attention" as const,
+		structured_review: true,
+		fallback: { persona: "builder", instance_id: "a9-fallback" },
+	};
+	const plan = {
+		max_total_attempts: 10,
+		max_total_attempts_source: "built-in" as const,
+		node_count: 2,
+		loops: [loop],
+	};
+	manifest.review_plan = plan;
+	hcService.store.save(manifest);
+	const esc = commitEscalationLocked(manifest.session_dir, manifest.task_id, plan, loop, 2, "handoff-fb-1");
+	assert.ok(esc.record, `expected escalation record, got ${JSON.stringify(esc)}`);
+	updateEscalation(manifest.session_dir, manifest.task_id, loop, () => ({
+		phase: "completed",
+		host_ref: fbRef,
+		terminal_id: fbRef.address,
+	}));
+	commitNodeSuccession({
+		dir: manifest.session_dir,
+		run_id: manifest.task_id,
+		node_id: rootEntry.node_id,
+		root_instance_id: rootEntry.instance_id,
+		sequence: 1,
+		predecessor_instance_id: rootEntry.instance_id,
+		predecessor_attempt_id: `${rootEntry.instance_id}.1`,
+		predecessor_persona: rootEntry.persona_name,
+		successor_instance_id: "a2-succ",
+		successor_attempt_id: "a2-succ.1",
+		successor_persona: "builder",
+		trigger_reason: "test",
+	});
+	updateNodeSuccession(manifest.session_dir, manifest.task_id, rootEntry.instance_id, 1, () => ({
+		phase: "admitted",
+		host_ref: succRef,
+		terminal_id: succRef.address,
+	}));
+	updateNodeSuccession(manifest.session_dir, manifest.task_id, rootEntry.instance_id, 1, () => ({
+		phase: "completed",
+	}));
+
+	const rootAddr = (rootEntry.host_ref as { address: string }).address;
+	const firstCloseAttempt = await ops({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+	assert.equal(firstCloseAttempt.settled, false);
+	assert.ok(firstCloseAttempt.retirement_diagnostics?.some(d => /succession rm failed/i.test(d.reason)), `got diagnostics: ${JSON.stringify(firstCloseAttempt.retirement_diagnostics)}`);
+	assert.equal(hcService.store.load(launched.task_id, f.cwd, true).pane_manifest[0]?.status, "closed", "root pane saved closed even when succession fails");
+	assert.equal(existsSync(join(manifest.session_dir, FACTORY_TERMINALS_CLOSED_FILE)), false, "closed marker must not be written while succession failed");
+	assert.equal(ops({ action: "inspect", factory_id: fac.factory_id }).attempts[0]?.settlement?.resource_closure.state, "unknown");
+
+	// Retry after succession rm recovers: root must NOT be rm'd again, fallback + succession complete, marker written, inspect reports closed.
+	const rootRmCountBefore = closedAddresses.filter(a => a === rootAddr).length;
+	failSuccRm = false;
+	const retrySettle = await ops({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+	assert.equal(retrySettle.settled, false);
+	assert.equal(retrySettle.retirement_diagnostics, undefined);
+	assert.equal(closedAddresses.filter(a => a === rootAddr).length, rootRmCountBefore, "already-closed root terminal must not be rm'd again");
+	assert.equal(fakeHc.readTerminals().length, 0, "root, fallback, and succession terminals must all be removed");
+	assert.equal(existsSync(join(manifest.session_dir, FACTORY_TERMINALS_CLOSED_FILE)), true);
+	assert.equal(ops({ action: "inspect", factory_id: fac.factory_id }).attempts[0]?.settlement?.resource_closure.state, "closed");
+});
+
+test("daemon watchRequests guard prevents a short-lived control context from replacing daemonWatchCtx even without watchCtx option", { timeout: 60_000 }, async t => {
+	const setup = setupFactoryEnv(t);
+	const published = setup.ops({
+		action: "publish",
+		name: "guard-watch-fac",
+		draft: commandDraft(setup.f.cwd, "process.exit(0)"),
+		sessionModel,
+	});
+	const savedEnv: Record<string, string | undefined> = {};
+	const socketPath = join(setup.stateDir, "inproc-daemon.sock");
+	const envOverrides: Record<string, string | undefined> = {
+		PATH: setup.env.PATH,
+		HOME: setup.env.HOME,
+		XDG_DATA_HOME: setup.env.XDG_DATA_HOME,
+		PI_CODING_AGENT_DIR: setup.env.PI_CODING_AGENT_DIR,
+		PI_FACTORY_STATE_DIR: setup.env.PI_FACTORY_STATE_DIR,
+		PI_BOOTSTRAP_STATE_DIR: setup.env.PI_BOOTSTRAP_STATE_DIR,
+		PI_FACTORY_COORDINATION_DIR: setup.env.PI_FACTORY_COORDINATION_DIR,
+		PI_BOOTSTRAP_HOST: "hc",
+		PI_FACTORY_DAEMON: "1",
+		PI_FACTORY_DAEMON_SOCKET: socketPath,
+		PI_FACTORY_DAEMON_PID: String(process.pid),
+		PI_BOOTSTRAP_WORKER: undefined,
+		BOOTSTRAP_ATTEMPT_ID: undefined,
+	};
+	for (const [k, v] of Object.entries(envOverrides)) {
+		savedEnv[k] = process.env[k];
+		if (v === undefined) delete process.env[k];
+		else process.env[k] = v;
+	}
+	t.after(() => {
+		for (const [k, v] of Object.entries(savedEnv)) {
+			if (v === undefined) delete process.env[k];
+			else process.env[k] = v;
+		}
+	});
+
+	const { default: registerBootstrap } = await import("../bootstrap.ts");
+	const handlers = new Map<string, (...args: unknown[]) => unknown>();
+	const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
+	registerBootstrap({
+		on(event: string, fn: (...args: unknown[]) => unknown) { handlers.set(event, fn); },
+		registerTool() {},
+		registerCommand(name: string, def: { handler: (args: string, ctx: unknown) => Promise<void> }) { commands.set(name, def); },
+		getAllTools() { return []; },
+		getActiveTools() { return []; },
+		setActiveTools() {},
+		async exec(cmd: string, args: string[], opts?: { cwd?: string; env?: NodeJS.ProcessEnv }) {
+			return new Promise<{ code: number | null; stdout: string; stderr: string; killed: boolean }>(resolveExec => {
+				const child = spawn(cmd, args, {
+					cwd: opts?.cwd,
+					env: opts?.env ?? process.env,
+					stdio: ["ignore", "pipe", "pipe"],
+				});
+				let stdout = "";
+				let stderr = "";
+				child.stdout.on("data", c => { stdout += c.toString(); });
+				child.stderr.on("data", c => { stderr += c.toString(); });
+				child.once("close", code => resolveExec({ code, stdout, stderr, killed: false }));
+				child.once("error", err => resolveExec({ code: null, stdout, stderr: err.message, killed: false }));
+			});
+		},
+	} as never);
+
+	const baseSession = { getSessionId: () => "daemon-guard-session", getSessionFile: () => undefined };
+	const baseCtx = {
+		cwd: setup.daemonCwd,
+		hasUI: false,
+		isProjectTrusted: () => true,
+		sessionManager: baseSession,
+		ui: { notify() {}, setStatus() {}, async confirm() { return false; }, async input() { return undefined; }, async select() { return undefined; }, async editor() { return undefined; } },
+	};
+	await handlers.get("session_start")!({}, baseCtx);
+	t.after(async () => { await handlers.get("session_shutdown")?.({}, baseCtx); });
+
+	// Add factory via control socket first (registers watcher with daemonWatchCtx).
+	const pre = await sendDaemonRequest(socketPath, { action: "add", args: ["guard-watch-fac"], confirmed: false });
+	assert.equal(pre.ok, false);
+	assert.ok(pre.confirmation_required?.digest);
+	const added = await sendDaemonRequest(socketPath, { action: "add", args: ["guard-watch-fac"], confirmed: true, confirmation_digest: pre.confirmation_required.digest });
+	assert.equal(added.ok, true, added.ok ? "" : added.error);
+
+	// Invoke /factory resume directly with a short-lived spy ctx (NO watchCtx option!).
+	const spyNotices: string[] = [];
+	const spyCtx = {
+		cwd: setup.daemonCwd,
+		hasUI: true,
+		isProjectTrusted: () => true,
+		sessionManager: baseSession,
+		ui: {
+			notify(msg: string) { spyNotices.push(String(msg)); },
+			setStatus() {},
+			async confirm() { return true; },
+			async input() { return undefined; },
+			async select() { return undefined; },
+			async editor() { return undefined; },
+		},
+	};
+	await commands.get("factory")!.handler(`resume ${published.name}`, spyCtx);
+	spyNotices.length = 0; // Ignore resume's own response message.
+
+	// Capture stderr while submitting and waiting for launch.
+	let stderrCapture = "";
+	const origWrite = process.stderr.write.bind(process.stderr);
+	process.stderr.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+		stderrCapture += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+		return origWrite(chunk, ...(rest as []));
+	}) as typeof process.stderr.write;
+	t.after(() => { process.stderr.write = origWrite; });
+
+	const submitted = await sendDaemonRequest(socketPath, { action: "submit", args: ["guard-watch-fac", "g-1"], answers: { brief: "Check watcher guard\n" } });
+	assert.equal(submitted.ok, true, submitted.ok ? "" : submitted.error);
+	await waitFor(
+		() => new RegExp(`\\[factory-daemon\\] \\[info\\] Factory ${published.factory_id} launched FIFO input`).test(stderrCapture),
+		`expected launch notice on daemon stderr\nstderr: ${stderrCapture}\nspyNotices: ${JSON.stringify(spyNotices)}`,
+		15_000,
+	);
+	assert.equal(spyNotices.some(m => /launched FIFO input/.test(m)), false, "watcher launch notice must never route to short-lived command ctx");
+
+	await waitFor(() => setup.ops({ action: "inspect", factory_id: published.factory_id }).attempts[0]?.settlement?.resource_closure.state === "closed", "guard-watch run did not settle and close");
 });

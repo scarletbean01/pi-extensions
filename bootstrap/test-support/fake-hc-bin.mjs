@@ -123,7 +123,7 @@ function refreshTerminalState(term) {
 		const updated = {
 			...term,
 			state: "finished",
-			exit_code: term.exit_code ?? 0,
+			exit_code: term.exit_code ?? 1,
 			finished_ms: term.finished_ms ?? Date.now(),
 		};
 		atomicWriteJson(terminalPath(term.address), updated);

@@ -2,6 +2,7 @@ import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { cancelPath, readRunCancelRecordSafe } from "../bootstrap/cancellation.ts";
+import { FACTORY_TERMINALS_CLOSED_FILE } from "../bootstrap/checkout-observation.ts";
 import { listProposalRows, proposalView } from "../bootstrap/constraint-proposals.ts";
 import {
 	evaluateDiscardedNonReleaseStructure,
@@ -36,7 +37,8 @@ import type { DirectionRequestView } from "../bootstrap/factory-requests.ts";
 import type { SettlementObservations } from "../bootstrap/factory-settlement.ts";
 import { currentAttempt } from "../bootstrap/handoff.ts";
 import type { SteeringProjection } from "../bootstrap/lifecycle.ts";
-import { attemptKey, finalizePath, reviewLoopFor } from "../bootstrap/review-loop.ts";
+import { attemptKey, finalizePath, readEscalation, reviewLoopFor } from "../bootstrap/review-loop.ts";
+import { readNodeSuccessions } from "../bootstrap/succession-store.ts";
 import {
 	coordAnchorPath,
 	coordMetaRecordDigest,
@@ -780,12 +782,96 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 		return res.matched && res.ok;
 	};
 	const terminallySupersededIds = new Set<string>();
+	const observeSettledResourceClosure = (
+		sessionDir: string,
+		taskId: string,
+		fallback: SettlementObservations["resource_closure"],
+	): SettlementObservations["resource_closure"] => {
+		const manifestPath = join(sessionDir, "manifest.json");
+		let manifest: BootstrapManifest;
+		try {
+			if (!pathEntryExists(manifestPath)) return fallback;
+			manifest = parseManifest(readRegularJsonNoSymlink<unknown>(manifestPath, "settled run manifest"), taskId);
+		} catch {
+			return fallback;
+		}
+		if (manifest.task_id !== taskId || manifest.session_dir_removed) return fallback;
+		const recorded_closed: string[] = [];
+		const not_recorded_closed: string[] = [];
+		for (const entry of manifest.pane_manifest) {
+			if (entry.status === "closed" || entry.status === "planned") {
+				recorded_closed.push(entry.node_id);
+			} else {
+				not_recorded_closed.push(entry.node_id);
+			}
+		}
+		const extraHandles: Array<{ label: string; instance_id: string }> = [];
+		if (manifest.review_plan) {
+			for (const loop of manifest.review_plan.loops) {
+				if (!loop.fallback?.instance_id) continue;
+				try {
+					const esc = readEscalation(sessionDir, taskId, loop);
+					if (esc && (esc.host_ref || esc.tab_id || esc.pane_id || esc.terminal_id)) {
+						extraHandles.push({ label: `${loop.on_reject} (${esc.fallback_persona})`, instance_id: esc.fallback_instance_id });
+					}
+				} catch {
+					return fallback;
+				}
+			}
+		}
+		try {
+			const succs = readNodeSuccessions(sessionDir, taskId);
+			for (const succ of succs) {
+				if (succ.host_ref || succ.tab_id || succ.pane_id || succ.terminal_id) {
+					extraHandles.push({ label: `${succ.node_id} (${succ.successor_instance_id})`, instance_id: succ.successor_instance_id });
+				}
+			}
+		} catch {
+			return fallback;
+		}
+		if (extraHandles.length > 0) {
+			let closedSet: Set<string> | undefined;
+			try {
+				const markerPath = join(sessionDir, FACTORY_TERMINALS_CLOSED_FILE);
+				if (pathEntryExists(markerPath)) {
+					const marker = readRegularJsonNoSymlink<unknown>(markerPath, "factory terminals closed marker");
+					if (
+						marker && typeof marker === "object" && !Array.isArray(marker)
+						&& (marker as Record<string, unknown>).version === 1
+						&& (marker as Record<string, unknown>).run_id === taskId
+						&& (marker as Record<string, unknown>).token === manifest.token
+						&& typeof (marker as Record<string, unknown>).verified_at === "string"
+						&& Array.isArray((marker as Record<string, unknown>).instance_ids)
+						&& ((marker as Record<string, unknown>).instance_ids as unknown[]).every(id => typeof id === "string")
+					) {
+						closedSet = new Set((marker as Record<string, unknown>).instance_ids as string[]);
+					}
+				}
+			} catch {
+				closedSet = undefined;
+			}
+			for (const extra of extraHandles) {
+				if (closedSet?.has(extra.instance_id)) recorded_closed.push(extra.label);
+				else not_recorded_closed.push(extra.label);
+			}
+		}
+		const allClosed = manifest.pane_manifest.length > 0 && not_recorded_closed.length === 0;
+		return {
+			state: allClosed ? "closed" : "unknown",
+			recorded_closed,
+			not_recorded_closed,
+		};
+	};
 	const enrichedAttempts = attempts.map(attempt => {
 		if (attempt.state === "settled") {
 			const { error: _persisted, ...rest } = attempt;
-			const settlement = attempt.settlement ?? decodeSettlement(attempt.error ?? null);
-			const bad = !settlement || !attempt.release_authorized ? [`Settled attempt ${attempt.attempt_id} has no readable settlement record`] : [];
-			const counts = deriveAttemptNodeCounts({ taskId: attempt.task_id, sessionDir: join(attempt.canonical_checkout, ".pi", "agent-sessions", attempt.task_id), requirePresent: true });
+			const rawSettlement = attempt.settlement ?? decodeSettlement(attempt.error ?? null);
+			const bad = !rawSettlement || !attempt.release_authorized ? [`Settled attempt ${attempt.attempt_id} has no readable settlement record`] : [];
+			const sessionDir = join(attempt.canonical_checkout, ".pi", "agent-sessions", attempt.task_id);
+			const settlement = rawSettlement
+				? { ...rawSettlement, resource_closure: observeSettledResourceClosure(sessionDir, attempt.task_id, rawSettlement.resource_closure) }
+				: undefined;
+			const counts = deriveAttemptNodeCounts({ taskId: attempt.task_id, sessionDir, requirePresent: true });
 			for (const item of bad) uncertainty.push(item);
 			return { ...rest, historical: true, ...(settlement ? { settlement } : {}), ...(counts.node_counts ? { node_counts: counts.node_counts } : {}), ...(counts.node_counts_error ? { node_counts_error: counts.node_counts_error } : {}), ...(bad.length ? { uncertainty: bad } : {}) };
 		}

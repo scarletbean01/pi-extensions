@@ -1128,6 +1128,21 @@ async function closeSettledAttemptTerminals(
 	}
 }
 
+async function retryPriorSettledTerminals(
+	bootstrap: FactoryBootstrapService,
+	view: { attempts: ReadonlyArray<{ attempt_id: string; task_id: string; canonical_checkout: string; release_authorized: boolean; state: string; settlement?: { resource_closure: { state: string } } }> },
+	keptDiagnostics: RetirementDiagnostic[],
+	skipTaskId?: string,
+): Promise<void> {
+	if (!bootstrap.closeFactoryRunTerminals) return;
+	for (const item of view.attempts) {
+		if (!item.release_authorized || item.state !== "settled") continue;
+		if (skipTaskId && item.task_id === skipTaskId) continue;
+		if (item.settlement?.resource_closure.state === "closed") continue;
+		await closeSettledAttemptTerminals(bootstrap, item, keptDiagnostics);
+	}
+}
+
 async function retireAttemptCheckoutHolds(
 	bootstrap: FactoryBootstrapService,
 	target: { attempt_id: string; task_id: string; canonical_checkout: string },
@@ -1297,8 +1312,9 @@ export async function settleRun(ctx: SettlementContext, request: SettleRun): Pro
 					throw error;
 				} finally { db.close(); }
 			}
-			// Repeatable retry of checkout-hold retirement for every already cleared/settled attempt.
+			// Repeatable retry of checkout-hold retirement and post-settlement terminal cleanup for every already cleared/settled attempt.
 			await retryPriorReleasedCheckoutHolds(bootstrap, view, keptDiagnostics);
+			await retryPriorSettledTerminals(bootstrap, view, keptDiagnostics);
 			return {
 				settled: false,
 				reason: keptDiagnostics.length > 0
@@ -1432,6 +1448,7 @@ export async function settleRun(ctx: SettlementContext, request: SettleRun): Pro
 			inTx = false;
 			const keptDiagnostics: RetirementDiagnostic[] = [];
 			await retryPriorReleasedCheckoutHolds(bootstrap, view, keptDiagnostics);
+			await retryPriorSettledTerminals(bootstrap, view, keptDiagnostics);
 			return {
 				settled: false,
 				reason: `Execution is ${observed.execution_settlement.state}: ${observed.execution_settlement.reason}`,
@@ -1662,6 +1679,7 @@ export async function settleRun(ctx: SettlementContext, request: SettleRun): Pro
 		await retireAttemptCheckoutHolds(bootstrap, attempt, keptDiagnostics);
 		await closeSettledAttemptTerminals(bootstrap, attempt, keptDiagnostics);
 		await retryPriorReleasedCheckoutHolds(bootstrap, view, keptDiagnostics, attempt.task_id);
+		await retryPriorSettledTerminals(bootstrap, view, keptDiagnostics, attempt.task_id);
 		return {
 			settled: true,
 			reason: observed.execution_settlement.reason,
