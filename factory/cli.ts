@@ -1028,7 +1028,7 @@ async function runDecision(action: "respond" | "clear", args: string[]): Promise
 		if (!target || positionals.length !== 1) return invalid("Clear requires exactly one factory target.");
 		if (typeof values.reason !== "string" || !values.reason.trim() || typeof values.evidence !== "string" || !values.evidence.trim()) return invalid("Clear requires both --reason and --evidence.");
 		if (!values["acknowledge-unknown-effects"]) return invalid("Clear requires --acknowledge-unknown-effects; --yes does not acknowledge unknown past effects.");
-		return runConfirmedDaemonCommand(action, [target], values.yes === true, {
+		return runConfirmedDaemonCommand(action, [target], values.yes === true, undefined, {
 			reason: values.reason, evidence: values.evidence, acknowledged_unknown_effects: true,
 		});
 	}
@@ -1042,7 +1042,7 @@ async function runDecision(action: "respond" | "clear", args: string[]): Promise
 		return DAEMON_EXIT_CODES.error;
 	}
 	const brief = typeof values.file === "string" ? await readSubmitBrief(values.file) : undefined;
-	return runConfirmedDaemonCommand(action, [target, requestId], values.yes === true, {
+	return runConfirmedDaemonCommand(action, [target, requestId], values.yes === true, undefined, {
 		choice_id: choiceId, decline: values.decline, guidance: values.guidance, brief,
 	});
 }
