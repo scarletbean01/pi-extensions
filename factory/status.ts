@@ -738,7 +738,7 @@ function formatAttentionItem(item: SharedAttentionItem): string {
 	}
 }
 
-function formatAttentionLines(detail: StatusDetailResult): string[] {
+export function formatAttentionLines(detail: StatusDetailResult): string[] {
 	const attention = detail.attention;
 	if (!attention || attention.deleted || !attention.readable || attention.total === 0) return [];
 	const lines: string[] = [`Attention (${attention.total}):`];

@@ -22,6 +22,7 @@ import {
 } from "./daemon.ts";
 import {
 	FactoryStatusNotFoundError,
+	formatAttentionLines,
 	formatDaemonStatusLine,
 	formatFactoryStateLabel,
 	formatNodeLine,
@@ -336,16 +337,40 @@ function fitMonitorLine(line: string, width: number): string {
 	for (const word of line.trim().split(/\s+/u)) {
 		const separator = fitted ? " " : "";
 		const candidate = `${fitted}${separator}${word}`;
-		if (clipGraphText(candidate, width) === candidate) {
+		if (clipGraphText(candidate, width - 1) === candidate) {
 			fitted = candidate;
 			continue;
 		}
 		const remaining = Math.max(0, width - monitorCellWidth(fitted) - (fitted ? 1 : 0));
-		const clipped = clipMonitorWord(word, remaining);
-		if (clipped) fitted = `${fitted}${separator}${clipped}`;
+		const clipped = clipMonitorWord(`${word}…`, remaining);
+		if (clipped && clipped !== "…") return `${fitted}${separator}${clipped}`;
 		break;
 	}
-	return fitted || clipGraphText("…", width);
+	return clipGraphText(`${fitted}…`, width);
+}
+
+function wrapMonitorText(text: string, width: number): string[] {
+	const lines: string[] = [];
+	let line = "";
+	for (let word of text.trim().split(/\s+/u)) {
+		if (line) {
+			const joined = `${line} ${word}`;
+			if (clipGraphText(joined, width) === joined) {
+				line = joined;
+				continue;
+			}
+			lines.push(line);
+			line = "";
+		}
+		// Prefer word boundaries, but do not discard single tokens wider than the screen.
+		for (let prefix = clipGraphText(word, width); prefix && prefix !== word; prefix = clipGraphText(word, width)) {
+			lines.push(prefix);
+			word = word.slice(prefix.length);
+		}
+		line = word;
+	}
+	if (line) lines.push(line);
+	return lines;
 }
 
 function stoppedLabel(stopped: boolean | null): string {
@@ -483,46 +508,40 @@ function nodePriority(node: StatusDetailResult["nodes"][number]): number {
 	return 3;
 }
 
-function nodeMonitorLines(detail: StatusDetailResult, width: number): string[] {
-	const nodes = [...detail.nodes].sort((left, right) => nodePriority(left) - nodePriority(right));
-	return [
-		`Nodes: ${nodes.length}`,
-		...nodes.map(node => {
-			const state = node.parked ? "parked" : node.status;
-			const name = cleanMonitorText(node.id);
-			const full = `Node: ${formatNodeLine(node).trim()}`;
-			const core = `Node: ${name}  ${state}`;
-			return clipGraphText(core, width) === core ? fitMonitorLine(full, width)
-				: fitMonitorLine(`Node: ${state} ${name}`, width);
-		}),
-	];
+function nodeMonitorLines(node: StatusDetailResult["nodes"][number], width: number): string[] {
+	const state = node.parked ? "parked" : node.status;
+	const name = cleanMonitorText(node.id);
+	const core = `Node: ${name}  ${state}`;
+	const full = `Node: ${formatNodeLine(node).trim()}`;
+	if (clipGraphText(core, width) === core) return wrapMonitorText(full, width);
+	return [fitMonitorLine(`Node: ${state} ${name}`, width), ...wrapMonitorText(full.slice(core.length), width)];
 }
 
-function requestChoiceLines(detail: StatusDetailResult, width: number): string[] {
+function requestChoiceLines(detail: StatusDetailResult): string[] {
 	if (detail.pending_requests.length === 0) return [];
 	const lines: string[] = [`Requests: ${detail.pending_requests.length} pending`];
 	for (const request of detail.pending_requests) {
-		lines.push(fitMonitorLine(`Question: ${cleanMonitorText(request.question)}`, width));
+		lines.push(`Question: ${cleanMonitorText(request.question)}`);
 		for (const choice of request.choices) {
 			const route = choice.route ? ` → ${choice.route}` : "";
-			lines.push(fitMonitorLine(`Choice: ${cleanMonitorText(choice.choice_id)} — ${cleanMonitorText(choice.label)}${route}`, width));
+			lines.push(`Choice: ${cleanMonitorText(choice.choice_id)} — ${cleanMonitorText(choice.label)}${route}`);
 		}
 	}
 	return lines;
 }
 
-function requestExplanationLines(detail: StatusDetailResult, width: number): string[] {
+function requestExplanationLines(detail: StatusDetailResult): string[] {
 	const lines: string[] = [];
 	for (const request of detail.pending_requests) {
-		lines.push(fitMonitorLine(`Request: ${cleanMonitorText(request.node_id)} · ${cleanMonitorText(request.request_id)}`, width));
-		if (request.reason) lines.push(fitMonitorLine(`Request reason: ${cleanMonitorText(request.reason)}`, width));
-		for (const evidence of request.evidence) lines.push(fitMonitorLine(`Request evidence: ${cleanMonitorText(evidence)}`, width));
+		lines.push(`Request: ${cleanMonitorText(request.node_id)} · ${cleanMonitorText(request.request_id)}`);
+		if (request.reason) lines.push(`Request reason: ${cleanMonitorText(request.reason)}`);
+		for (const evidence of request.evidence) lines.push(`Request evidence: ${cleanMonitorText(evidence)}`);
 		if (request.recommendation) {
 			const rationale = request.recommendation.rationale ? ` — ${cleanMonitorText(request.recommendation.rationale)}` : "";
-			lines.push(fitMonitorLine(`Recommended: ${cleanMonitorText(request.recommendation.choice_id)}${rationale}`, width));
+			lines.push(`Recommended: ${cleanMonitorText(request.recommendation.choice_id)}${rationale}`);
 		}
 		if (request.exhaustion) {
-			lines.push(fitMonitorLine(`Exhaustion: ${request.exhaustion.on_exhausted} · ${JSON.stringify(request.exhaustion.blocked_by)}`, width));
+			lines.push(`Exhaustion: ${request.exhaustion.on_exhausted} · ${JSON.stringify(request.exhaustion.blocked_by)}`);
 		}
 	}
 	return lines;
@@ -530,41 +549,65 @@ function requestExplanationLines(detail: StatusDetailResult, width: number): str
 
 function detailMonitorLines(detail: StatusDetailResult, width: number, height: number): string[] {
 	const f = detail.factory;
-	const lines = [
-		monitorDaemonLine(detail.daemon),
-		fitMonitorLine(`Factory: ${cleanMonitorText(f.name)} · Version: ${cleanMonitorText(f.current_version)}`, width),
-		...packMonitorFields([`Mgmt: ${f.control_error ? "control uncertain" : f.deleted ? "deleted" : f.management ?? "unknown"}`, `Stopped: ${stoppedLabel(f.stopped)}`], width),
-		fitMonitorLine(`State: ${cleanMonitorText(detail.state)}${detail.uncertain && detail.state !== "uncertain" ? " uncertain" : ""}`, width),
-		fitMonitorLine(`Reason: ${cleanMonitorText(detail.reason)}`, width),
-	];
+	// Keep document order separate from admission order. Wrapped prose can grow only
+	// after summary rows compete for space, and a graph heading needs a body.
+	const blocks: Array<{ rows: string[]; priority: number; minimum: number; prose: boolean; shown: number }> = [];
+	const add = (rows: string[], priority: number, minimum = 1, prose = false) => {
+		if (rows.length) blocks.push({ rows, priority, minimum, prose, shown: 0 });
+	};
+	const prose = (text: string, priority: number) => add(wrapMonitorText(text, width), priority, 1, true);
+	add([monitorDaemonLine(detail.daemon)], 0);
+	add([`Factory: ${cleanMonitorText(f.name)} · Version: ${cleanMonitorText(f.current_version)}`], 1);
+	add([`State: ${cleanMonitorText(detail.state)}${detail.uncertain && detail.state !== "uncertain" ? " uncertain" : ""}`], 2);
+	for (const field of packMonitorFields([`Mgmt: ${f.control_error ? "control uncertain" : f.deleted ? "deleted" : f.management ?? "unknown"}`, `Stopped: ${stoppedLabel(f.stopped)}`], width)) add([field], 10);
 	if (detail.damaged || detail.evidence === "unavailable" || detail.uncertain || detail.uncertainty.length > 0) {
-		lines.push(detail.damaged ? "Evidence: damaged/uncertain" : "Evidence: uncertain");
+		add([detail.damaged ? "Evidence: damaged/uncertain" : "Evidence: uncertain"], 9);
 	}
+	prose(`Reason: ${cleanMonitorText(detail.reason)}`, 18);
+	for (const reason of detail.uncertainty) prose(`Uncertainty: ${cleanMonitorText(reason)}`, 21);
 	const attentionCount = detail.attention && detail.attention.readable && !detail.attention.deleted
 		? detail.attention.total
 		: detail.uncertain ? "unknown" : 0;
-	lines.push(`Attention: ${attentionCount}`);
-	const queue = queueMonitorLines(detail, width);
+	add([`Attention: ${attentionCount}`], 8);
+	for (const item of formatAttentionLines(detail).slice(1)) prose(cleanMonitorText(item), 19);
+	for (const [index, row] of queueMonitorLines(detail, width).entries()) add([row], index < 2 ? 4 + index : 12);
 	const graph = graphMonitorLines(detail, width);
-	const nodes = nodeMonitorLines(detail, width);
-	const requests = requestChoiceLines(detail, width);
-	const explanations = [...detail.uncertainty.map(reason => `Uncertainty: ${cleanMonitorText(reason)}`), ...requestExplanationLines(detail, width)];
-	const sections = [lines, queue, graph, nodes, requests, explanations];
-	const budget = height - 1;
-	if (sections.flat().length <= budget) return sections.flat();
-	// Reserve headings and the highest-priority node before spending rows on graph art or prose.
-	const counts = [lines.length, queue.length, Math.min(2, graph.length), Math.min(2, nodes.length), Math.min(2, requests.length), 0];
-	let remaining = budget - 1 - counts.reduce((sum, count) => sum + count, 0);
-	if (remaining < 0) {
-		const essentials = [lines[0]!, lines[1]!, ...nodes.slice(0, 2), queue[0]!, graph[0]!, ...requests.slice(0, 2), ...lines.slice(2)];
-		return [...essentials.slice(0, Math.max(0, budget - 1)), "… output truncated; use status …"];
+	if (graph.length === 1) prose(graph[0]!, 13);
+	else add(graph, 13, Math.min(3, graph.length));
+	const nodes = [...detail.nodes].sort((left, right) => nodePriority(left) - nodePriority(right));
+	if (!nodes.length) add(["Nodes: 0"], 20);
+	for (const [index, node] of nodes.entries()) {
+		const rows = nodeMonitorLines(node, width);
+		if (index === 0) add([`Nodes: ${nodes.length}`, ...rows], 3, 2, true);
+		else add(rows, 14, 1, true);
 	}
-	for (const index of [3, 4, 2, 5]) {
-		const extra = Math.min(remaining, sections[index]!.length - counts[index]!);
-		counts[index]! += extra;
+	const [requestCount, firstQuestion, ...choices] = requestChoiceLines(detail);
+	if (requestCount && firstQuestion) add([requestCount, ...wrapMonitorText(firstQuestion, width)], 11, 2, true);
+	for (const choice of choices) prose(choice, 16);
+	for (const explanation of requestExplanationLines(detail)) prose(explanation, 22);
+
+	const budget = height - 1;
+	const full = blocks.flatMap(block => block.rows);
+	if (full.length <= budget) return full;
+	let remaining = Math.max(0, budget - 1);
+	const ordered = [...blocks].sort((a, b) => a.priority - b.priority);
+	for (const block of ordered) {
+		if (block.minimum > remaining) continue;
+		block.shown = block.minimum;
+		remaining -= block.minimum;
+	}
+	for (const block of ordered) {
+		if (!block.shown) continue;
+		const extra = Math.min(remaining, block.rows.length - block.shown);
+		block.shown += extra;
 		remaining -= extra;
 	}
-	return [...sections.flatMap((section, index) => section.slice(0, counts[index])), "… output truncated; use status …"];
+	const visible = blocks.flatMap(({ rows, shown, prose: wrap }) => {
+		const selected = rows.slice(0, shown);
+		if (wrap && shown > 0 && shown < rows.length) selected[shown - 1] = fitMonitorLine(`${selected[shown - 1]} …`, width);
+		return selected;
+	});
+	return [...visible, "… output truncated; use status …"];
 }
 
 function readMonitorStatusText(statePath: string, options: MonitorOptions, width: number, height: number, daemon: DaemonStatusInfo): string {

@@ -478,6 +478,10 @@ test("pi-factory monitor preserves five-node Run graph, late failure, explanatio
 	const statePath = join(f.root, "factories.sqlite");
 	const ops = factoryOperations(statePath, f.service, { coordinationPath: join(f.root, "factory-coordination.sqlite") });
 	const nodeIds = ["start-build", "review-api", "test-change", "package-release", "late-failure"];
+	const question = "Should the existing API remain stable for downstream clients that cannot upgrade immediately during this release cycle without extra support?";
+	const keep = "Keep the current API and continue, but require a compatibility test for all legacy clients before the staged rollout can be approved";
+	const reason = "Downstream callers rely on the public request shape, and several clients cannot change until the next release window.";
+	const failure = "The final node failed after prior stages succeeded because the staged rollout check rejected the legacy client configuration.";
 	const draft: GenerateRequest = {
 		project_cwd: f.cwd,
 		topology: "graph",
@@ -488,7 +492,7 @@ test("pi-factory monitor preserves five-node Run graph, late failure, explanatio
 			sub_task: `Complete ${nodeId}`,
 			...(index > 0 ? { depends_on: [nodeIds[index - 1]!] } : {}),
 			...(index === 0 ? { intervention: { choices: [
-				{ choice_id: "keep", label: "Keep the current API and continue" },
+				{ choice_id: "keep", label: keep },
 				{ choice_id: "rework", label: "Rework the API before continuing" },
 			] } } : {}),
 		})),
@@ -529,8 +533,8 @@ test("pi-factory monitor preserves five-node Run graph, late failure, explanatio
 				task_id: run.task_id,
 				node_id: nodeIds[0]!,
 				node_attempt_id: firstEntry.instance_id,
-				question: "Should the existing API remain stable?",
-				reason: "Downstream callers rely on the public request shape.",
+				question,
+				reason,
 				evidence: ["Several clients currently use this endpoint."],
 				choices: ["keep", "rework"],
 				recommendation: { choice_id: "keep", rationale: "Avoid an unnecessary breaking change." },
@@ -553,7 +557,7 @@ test("pi-factory monitor preserves five-node Run graph, late failure, explanatio
 			agent_name: entry.persona_name,
 			node_id: entry.node_id,
 			status: failed ? "failure" : "success",
-			summary: failed ? "The final node failed after prior stages succeeded." : `${entry.node_id} completed successfully.`,
+			summary: failed ? failure : `${entry.node_id} completed successfully.`,
 			detail: failed ? "Final release verification failed; earlier nodes completed." : `Completed ${entry.node_id}.`,
 		}, "not_required", `2026-01-01T00:00:0${run.manifest.pane_manifest.indexOf(entry) + 1}.000Z`));
 	}
@@ -564,7 +568,7 @@ test("pi-factory monitor preserves five-node Run graph, late failure, explanatio
 	env.PI_BOOTSTRAP_STATE_DIR = join(f.home, ".pi", "agent", "bootstrap-sessions");
 	env.PI_FACTORY_COORDINATION_DIR = f.root;
 
-	const large = runInPty(["monitor", "five-node-monitor", "--interval", "0.1"], env, 0.1, 120, 50);
+	const large = runInPty(["monitor", "five-node-monitor", "--interval", "0.1"], env, 0.1, 120, 60);
 	assert.equal(large.status, 0, `stderr: ${large.stderr}`);
 	assertPtyRestored(large.stdout);
 	const largeFrame = firstScreenFrame(large.stdout);
@@ -576,20 +580,57 @@ test("pi-factory monitor preserves five-node Run graph, late failure, explanatio
 	assert.match(graph, /[┌┐└┘│─►→]/);
 	for (const nodeId of nodeIds) assert.ok(graph.includes(nodeId), `missing graph node ${nodeId}:\n${graph}`);
 	assert.match(largeFrame, /Reason: All nodes have recorded terminal outcomes/);
-	assert.match(largeFrame, /Should the existing API remain stable/);
-	assert.match(largeFrame, /Keep the current API and continue/);
-	assert.match(largeFrame, /Rework the API before continuing/);
-	assert.match(largeFrame, /Downstream callers rely on the public request shape/);
+	const wrapped = runInPty(["monitor", "five-node-monitor"], env, 0.1, 80, 60);
+	assert.equal(wrapped.status, 0, wrapped.stderr);
+	assertPtyRestored(wrapped.stdout);
+	const wrappedFrame = firstScreenFrame(wrapped.stdout);
+	assertLinesFit(wrappedFrame, 80);
+	assert.doesNotMatch(wrappedFrame, /output truncated/i);
+	const unwrapped = wrappedFrame.replace(/\s+/g, " ");
+	const status = runCli(["status", "five-node-monitor", "--json"], env);
+	assert.equal(status.status, 0, status.stderr);
+	const { uncertainty } = JSON.parse(status.stdout) as { uncertainty: string[] };
+	assert.ok(uncertainty.some(text => text.length > 80), "fixture must exercise a long uncertainty explanation");
+	for (const text of [question, keep, reason, failure, "Rework the API before continuing", ...uncertainty]) {
+		assert.ok(unwrapped.includes(text), `missing wrapped text: ${text}\n${wrappedFrame}`);
+	}
+	for (const frame of [largeFrame, wrappedFrame]) {
+		assert.match(frame, /Question: [^\n]*\n[^\n]*extra support\?/);
+		assert.match(frame, /Choice: keep [^\n]*\n[^\n]*can be approved/);
+	}
+	assert.match(largeFrame, /Direction request \(uncertain\)/);
 
 	const narrow = runInPty(["monitor", "five-node-monitor", "--interval", "0.1"], env, 0.1, 28, 24);
 	assert.equal(narrow.status, 0, `stderr: ${narrow.stderr}`);
 	const narrowFrame = firstScreenFrame(narrow.stdout);
 	assertLinesFit(narrowFrame, 28);
 	assert.match(narrowFrame, /Node: late-failure\s+failed/i);
-	const short = firstScreenFrame(runInPty(["monitor", "five-node-monitor"], env, 0.1, 28, 8).stdout);
-	assertLinesFit(short, 28);
-	assert.match(short, /Node: late-failure\s+failed/i);
-	assert.doesNotMatch(short, /Node: start-build/);
+	for (const [columns, rows] of [[28, 8], [28, 12], [80, 18]] as const) {
+		const result = runInPty(["monitor", "five-node-monitor"], env, 0.1, columns, rows);
+		assert.equal(result.status, 0, result.stderr);
+		assertPtyRestored(result.stdout);
+		const short = firstScreenFrame(result.stdout);
+		assertLinesFit(short, columns);
+		assert.equal(short.split("\n").length, rows, short);
+		assert.match(short, /Factory: [^\n]+\nState: ended uncertain/);
+		assert.match(short, /Node: late-failure\s+failed[^\n]*…$/im);
+		assert.doesNotMatch(short, /^Run graph:\n(?:Nodes:|…)/m);
+		if (rows === 8) assert.doesNotMatch(short, /Node: start-build/);
+		if (rows === 18) {
+			assert.match(short, /Head: /);
+			assert.ok((short.match(/^Node: /gm) ?? []).length > 1, short);
+		}
+	}
+	const crowded = runInPty(["monitor", "five-node-monitor"], env, 0.1, 28, 29);
+	assert.equal(crowded.status, 0, crowded.stderr);
+	assertPtyRestored(crowded.stdout);
+	const crowdedFrame = firstScreenFrame(crowded.stdout);
+	assertLinesFit(crowdedFrame, 28);
+	assert.match(crowdedFrame, /output truncated/);
+	for (const line of crowdedFrame.split("\n").filter(row => /^(Factory:|Question:|Choice: keep|Reason:)/.test(row))) {
+		assert.ok(line.endsWith("…"), `expected a marked cut: ${line}\n${crowdedFrame}`);
+	}
+	for (const prefix of ["Factory:", "Question:", "Choice: keep", "Reason:"]) assert.ok(crowdedFrame.includes(prefix), crowdedFrame);
 });
 
 test("pi-factory monitor shows every factory in a 24-row list and prioritizes damaged and attention records", { timeout: 60_000 }, async t => {
