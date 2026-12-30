@@ -6,6 +6,8 @@ This guide walks an operator through first use, definition publication, brief su
 
 For a standalone local, read-only dashboard, see the [Factory Web Viewer guide](factory-web-viewer.md). It runs without Pi or an active manager and is limited to loopback. The browser shows only recorded snapshot evidence; it has no factory controls and does not replace Pi operations.
 
+For read-only status from a terminal with no Pi session or daemon, run `./pi-factory status [<factory>] [--json] [--all]` from this repository (it prefers Pi-installed Node under `${XDG_DATA_HOME:-$HOME/.local/share}/pi-node/current/bin`, falls back to `node` on `PATH`, accepts a factory id or exact name, and honors `FACTORY_STATE_PATH` / `PI_FACTORY_STATE_DIR` / `PI_BOOTSTRAP_STATE_DIR` / `PI_FACTORY_COORDINATION_DIR`). With no target it prints one line per factory (plus damaged/uncertain records; pass `--all` to include deleted factories). With a target it shows version, management and stopped state, queue, Run graph, node statuses, and pending Direction requests (ids, questions, reason, evidence, and choices). Damaged or uncertain records are surfaced as such, unknown factories exit non-zero, and storage is never modified.
+
 For detailed design guarantees per slice, see:
 - [Publication & inspection](factory-publication.md)
 - [Submission, receipts & RawBriefEditor](factory-submission.md)

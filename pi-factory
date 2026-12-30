@@ -1,0 +1,36 @@
+#!/bin/sh
+set -eu
+
+case "$0" in
+  */*) cli_path="$0" ;;
+  *) cli_path=$(command -v "$0") || exit 127 ;;
+esac
+while [ -L "$cli_path" ]; do
+  cli_link=$(readlink "$cli_path") || exit 1
+  case "$cli_link" in
+    /*) cli_path="$cli_link" ;;
+    *) cli_path="${cli_path%/*}/$cli_link" ;;
+  esac
+done
+case "$cli_path" in
+  */*) cli_dir="${cli_path%/*}" ;;
+  *) cli_dir="." ;;
+esac
+cli_dir=$(CDPATH= cd -- "${cli_dir:-/}" && pwd -P)
+
+# Prefer the Node.js installed by Pi (same convention as ~/.pi/agent/bin/pi).
+pi_node_bin="${XDG_DATA_HOME:-$HOME/.local/share}/pi-node/current/bin"
+if [ -x "$pi_node_bin/node" ]; then
+  node_bin="$pi_node_bin/node"
+  PATH="$pi_node_bin:$PATH"
+  export PATH
+elif command -v node >/dev/null 2>&1; then
+  node_bin=$(command -v node)
+elif command -v nodejs >/dev/null 2>&1; then
+  node_bin=$(command -v nodejs)
+else
+  printf 'pi-factory: Node.js not found (checked %s/node and PATH).\n' "$pi_node_bin" >&2
+  exit 127
+fi
+
+exec "$node_bin" --disable-warning=ExperimentalWarning "$cli_dir/factory/cli.ts" "$@"
