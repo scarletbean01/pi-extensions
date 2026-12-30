@@ -42,6 +42,7 @@ import {
 	selectFactoryHold,
 	selectManagedRunByTaskId,
 	selectManager,
+	selectManagerRelease,
 	selectPendingRestartForInput,
 	selectPendingRestartInputIds,
 	selectRestartRowsForInput,
@@ -247,7 +248,7 @@ export function submitInput(ctx: AdmissionContext, request: Submit): InputReceip
 			selectManager(db, factoryId),
 			hasAcceptedInputs(db, factoryId),
 		);
-		if (!existingManager) {
+		if (!existingManager || selectManagerRelease(db, factoryId, existingManager, version)) {
 			throw unmanagedFactoryError(factoryRow);
 		}
 		if (!authorityMatches(existingManager, authRecord)) {

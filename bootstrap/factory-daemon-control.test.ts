@@ -14,9 +14,13 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { createManagerAuthority, factoryOperations, revokeManagerAuthority } from "../factory/operations.ts";
+import { buildDaemonMemberRow, FACTORY_STORAGE_VERSION } from "./factory-records.ts";
+import { createManagerAuthority, factoryOperations, listDaemonMembersForTakeover, revokeManagerAuthority } from "../factory/operations.ts";
+import { readFactoryStatusDetail, readFactoryStatusList } from "../factory/status.ts";
+import { createViewerReader } from "../factory/viewer/server.ts";
 import type { GenerateRequest } from "./lifecycle.ts";
 import { serviceFixture } from "./test-support/chain-fixture.ts";
+import { setupFakeHcOnPath } from "./test-support/fake-hc-path.ts";
 import { gate, probeCommand } from "./test-harness.ts";
 
 const REPO_ROOT = resolve(fileURLToPath(import.meta.url), "../..");
@@ -50,11 +54,12 @@ function makeDaemonEnv(root: string, extra: Record<string, string | undefined> =
 	return env;
 }
 
-function runCli(args: string[], env: NodeJS.ProcessEnv, options: { cwd?: string; timeout?: number } = {}) {
+function runCli(args: string[], env: NodeJS.ProcessEnv, options: { cwd?: string; input?: string | Buffer; timeout?: number } = {}) {
 	return spawnSync(PI_FACTORY_BIN, args, {
 		encoding: "utf8",
 		env,
 		cwd: options.cwd,
+		input: options.input,
 		timeout: options.timeout ?? 30_000,
 	});
 }
@@ -331,7 +336,7 @@ test("pi-factory add manages an unmanaged factory, persists membership, requires
 	const db = new DatabaseSync(statePath, { readOnly: true });
 	try {
 		const ver = Number((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
-		assert.equal(ver, 18);
+		assert.equal(ver, 19);
 		const member = db.prepare("SELECT factory_id FROM factory_daemon_members WHERE factory_id = ?").get(published.factory_id) as { factory_id: string } | undefined;
 		assert.equal(member?.factory_id, published.factory_id);
 	} finally {
@@ -987,4 +992,409 @@ test("empty FACTORY_STATE_PATH does not break non-daemon Pi loading and fails on
 	assert.equal(piProc.exitCode, null, `Pi must remain alive after failed /factory list\nstderr: ${stderr}`);
 	piProc.kill("SIGTERM");
 	await new Promise<void>(r => piProc.once("exit", () => r()));
+});
+
+function commandDraftForControl(cwd: string, script: string) {
+	return {
+		project_cwd: cwd,
+		topology: "graph",
+		task: "Run command",
+		agents: [
+			{
+				node_id: "cmd",
+				kind: "command",
+				sub_task: "Run command",
+				command: process.execPath,
+				args: ["-e", script],
+			},
+		],
+	};
+}
+
+function downgradeStoreToV18(dbPath: string): void {
+	const db = new DatabaseSync(dbPath);
+	try {
+		db.exec("DROP TABLE IF EXISTS factory_manager_releases; PRAGMA user_version = 18;");
+	} finally {
+		db.close();
+	}
+}
+
+test("release durably hands off management, enforces live authority, blocks old manager, and lets another session resume", { timeout: 30_000 }, async t => {
+	const f = serviceFixture(t);
+	const dbPath = join(f.stateDir, "factories.sqlite");
+	const coordPath = join(f.stateDir, "factory-coordination.sqlite");
+	const ops = factoryOperations(dbPath, f.service, { coordinationPath: coordPath });
+	const daemonAuth = createManagerAuthority({ pi_session_id: "daemon-s1" });
+	const otherAuth = createManagerAuthority({ pi_session_id: "other-s2" });
+	const piAuth = createManagerAuthority({ pi_session_id: "pi-s3" });
+	t.after(() => {
+		revokeManagerAuthority(daemonAuth);
+		revokeManagerAuthority(otherAuth);
+		revokeManagerAuthority(piAuth);
+	});
+
+	const published = ops({
+		action: "publish",
+		name: "handoff-unit",
+		draft: commandDraftForControl(f.cwd, "process.exit(0);"),
+		sessionModel,
+	});
+
+	// Unmanaged factory cannot be released.
+	assert.throws(
+		() => ops({ action: "release", factory_id: published.factory_id, authority: daemonAuth, remove_daemon_member: true }),
+		/unmanaged|current live managing session/i,
+	);
+
+	// Hand factory to daemon, enqueue one input, and stop it.
+	const added = ops({ action: "add", factory_id: published.factory_id, authority: daemonAuth });
+	assert.equal(added.added, true);
+	const receipt = ops({ action: "submit", factory_id: published.factory_id, reference: "req-1", brief: "keep me", authority: daemonAuth });
+	ops({ action: "stop", factory_id: published.factory_id, authority: daemonAuth });
+
+	// Another live session cannot release someone else's managed factory.
+	assert.throws(
+		() => ops({ action: "release", factory_id: published.factory_id, authority: otherAuth, remove_daemon_member: true }),
+		/current live managing session/i,
+	);
+
+	// Live manager durably releases management.
+	const released = ops({ action: "release", factory_id: published.factory_id, authority: daemonAuth, remove_daemon_member: true });
+	assert.equal(released.released, true);
+	assert.equal(released.factory.management, "unmanaged");
+	assert.equal(released.removed_from_daemon, true);
+	assert.equal(released.stopped, true);
+	assert.equal(released.queued_inputs, 1);
+	assert.equal(released.active_hold, false);
+
+	// Durable records preserved; nothing deleted.
+	const checkDb = new DatabaseSync(dbPath, { readOnly: true });
+	try {
+		assert.equal(checkDb.prepare("PRAGMA user_version").get()?.user_version, FACTORY_STORAGE_VERSION);
+		assert.equal(checkDb.prepare("SELECT COUNT(*) AS n FROM factory_deletions").get()?.n, 0);
+		assert.equal(checkDb.prepare("SELECT COUNT(*) AS n FROM factory_daemon_members WHERE factory_id = ?").get(published.factory_id)?.n, 0);
+		assert.equal(checkDb.prepare("SELECT COUNT(*) AS n FROM factory_manager_releases WHERE factory_id = ?").get(published.factory_id)?.n, 1);
+		assert.equal(checkDb.prepare("SELECT COUNT(*) AS n FROM factory_managers WHERE factory_id = ?").get(published.factory_id)?.n, 1);
+		assert.equal(checkDb.prepare("SELECT established, last_input_position FROM factory_state WHERE factory_id = ?").get(published.factory_id)?.last_input_position, 1);
+		assert.equal(checkDb.prepare("SELECT stopped FROM factory_controls WHERE factory_id = ?").get(published.factory_id)?.stopped, 1);
+	} finally {
+		checkDb.close();
+	}
+
+	// Read-only views report unmanaged while preserving queue and stop state.
+	assert.equal(ops({ action: "list" }).find(item => item.factory_id === published.factory_id)?.management, "unmanaged");
+	const target = ops({ action: "publication_target", factory_id: published.factory_id }) as { management: string; manager_incarnation_id?: string };
+	assert.equal(target.management, "unmanaged");
+	assert.equal(target.manager_incarnation_id, undefined);
+	const inspected = ops({ action: "inspect", factory_id: published.factory_id });
+	assert.equal(inspected.factory.management, "unmanaged");
+	assert.equal(inspected.stopped, true);
+	assert.equal(inspected.queue.length, 1);
+	assert.equal(inspected.queue[0]?.input_id, receipt.input_id);
+
+	// Old daemon authority cannot verify, submit, stop, or release again.
+	assert.throws(() => ops({ action: "verify_manager", factory_id: published.factory_id, authority: daemonAuth }), /unmanaged/i);
+	assert.throws(() => ops({ action: "submit", factory_id: published.factory_id, reference: "req-2", brief: "nope", authority: daemonAuth }), /unmanaged/i);
+	assert.throws(() => ops({ action: "stop", factory_id: published.factory_id, authority: daemonAuth }), /unmanaged|current managing session authority/i);
+	assert.throws(() => ops({ action: "release", factory_id: published.factory_id, authority: daemonAuth, remove_daemon_member: true }), /unmanaged|current live managing session/i);
+
+	// Takeover rejects a released factory and directs to resume.
+	assert.throws(
+		() => ops({ action: "takeover", factory_id: published.factory_id, authority: piAuth, confirmed_manager_incarnation_id: daemonAuth.incarnation_id }),
+		/released.*resume/i,
+	);
+
+	// A stale daemon member row must still not cause takeover of a released factory.
+	const staleDb = new DatabaseSync(dbPath);
+	try {
+		const row = buildDaemonMemberRow({ factory_id: published.factory_id, added_at: new Date().toISOString() });
+		staleDb.prepare("INSERT INTO factory_daemon_members (factory_id, added_at, record_digest) VALUES (?, ?, ?)").run(row.factory_id, row.added_at, row.record_digest);
+	} finally {
+		staleDb.close();
+	}
+	assert.equal(listDaemonMembersForTakeover(dbPath).members.length, 0);
+
+	// Remove the synthetic stale row, then resume from Pi session without resetting queue position.
+	const cleanDb = new DatabaseSync(dbPath);
+	try {
+		cleanDb.prepare("DELETE FROM factory_daemon_members WHERE factory_id = ?").run(published.factory_id);
+	} finally {
+		cleanDb.close();
+	}
+	const resumed = ops({ action: "resume", factory_id: published.factory_id, authority: piAuth });
+	assert.equal(resumed.resumed, true);
+	assert.equal(resumed.already_managed, false);
+	assert.equal(resumed.factory.management, "managed");
+	const afterResume = ops({ action: "inspect", factory_id: published.factory_id });
+	assert.equal(afterResume.queue.length, 1);
+	assert.equal(afterResume.queue[0]?.input_id, receipt.input_id);
+	assert.equal(afterResume.stopped, false);
+	assert.equal(listDaemonMembersForTakeover(dbPath).members.length, 0);
+
+	// Re-add cycle after release: Pi releases, daemon adds with its original authority and preserves stopped state.
+	ops({ action: "stop", factory_id: published.factory_id, authority: piAuth });
+	ops({ action: "release", factory_id: published.factory_id, authority: piAuth, remove_daemon_member: false });
+	const readded = ops({ action: "add", factory_id: published.factory_id, authority: daemonAuth });
+	assert.equal(readded.added, true);
+	assert.equal(readded.already_managed, false);
+	assert.equal(readded.stopped, true);
+	assert.equal(listDaemonMembersForTakeover(dbPath).members.some(m => m.factory_id === published.factory_id), true);
+});
+
+test("release with a running run preserves capacity holds and leaves evidence the next manager can settle", { timeout: 60_000 }, async t => {
+	const f = serviceFixture(t);
+	const fakeHc = setupFakeHcOnPath(f.root);
+	t.after(() => fakeHc.cleanup());
+	const dbPath = join(f.stateDir, "factories.sqlite");
+	const coordPath = join(f.stateDir, "factory-coordination.sqlite");
+	const markerFile = join(f.cwd, "run-release.txt");
+	const workerEnv: NodeJS.ProcessEnv = {
+		...process.env,
+		PATH: `${fakeHc.binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+		HOME: f.home,
+		PI_CODING_AGENT_DIR: join(f.home, ".pi", "agent"),
+		PI_BOOTSTRAP_HOST: "hc",
+	};
+	const hcServiceCtor = f.service.constructor as new (opts: Record<string, unknown>) => typeof f.service;
+	const launchService = new hcServiceCtor({
+		extensionDir: REPO_ROOT,
+		stateDir: f.stateDir,
+		home: f.home,
+		env: workerEnv,
+		exec: async (cmd: string, args: string[]) => new Promise(resolveExec => {
+			const child = spawn(cmd, args, { env: workerEnv, stdio: ["ignore", "pipe", "pipe"] });
+			let stdout = "";
+			let stderr = "";
+			child.stdout.on("data", chunk => { stdout += chunk.toString(); });
+			child.stderr.on("data", chunk => { stderr += chunk.toString(); });
+			child.once("error", err => resolveExec({ stdout, stderr: err.message, code: 1, killed: false }));
+			child.once("close", code => resolveExec({ stdout, stderr, code: code ?? 1, killed: false }));
+		}),
+	});
+	const ops = factoryOperations(dbPath, launchService, { coordinationPath: coordPath });
+	const daemonAuth = createManagerAuthority({ pi_session_id: "daemon-running" });
+	const piAuth = createManagerAuthority({ pi_session_id: "pi-settler" });
+	t.after(() => {
+		revokeManagerAuthority(daemonAuth);
+		revokeManagerAuthority(piAuth);
+	});
+
+	const published = ops({
+		action: "publish",
+		name: "running-release",
+		draft: commandDraftForControl(
+			f.cwd,
+			`const fs = require("node:fs"); const end = Date.now() + 5000; const wait = () => { if (fs.existsSync(${JSON.stringify(markerFile)}) || Date.now() > end) process.exit(0); setTimeout(wait, 25); }; wait();`,
+		),
+		sessionModel,
+	});
+	ops({ action: "add", factory_id: published.factory_id, authority: daemonAuth });
+	const first = ops({ action: "submit", factory_id: published.factory_id, reference: "run-1", brief: "first", authority: daemonAuth });
+	const second = ops({ action: "submit", factory_id: published.factory_id, reference: "run-2", brief: "second", authority: daemonAuth });
+	const launched = await ops({ action: "launch", factory_id: published.factory_id, authority: daemonAuth });
+
+	// Release management while the first run is released and holding both capacity holds.
+	const released = ops({ action: "release", factory_id: published.factory_id, authority: daemonAuth, remove_daemon_member: true });
+	assert.equal(released.released, true);
+	assert.equal(released.active_hold, true);
+	assert.equal(released.queued_inputs, 2);
+
+	const afterRelease = ops({ action: "inspect", factory_id: published.factory_id });
+	assert.equal(afterRelease.factory.management, "unmanaged");
+	assert.equal(afterRelease.capacity.blocking_hold?.attempt_id, launched.attempt_id);
+	assert.equal(afterRelease.queue.some(q => q.input_id === first.input_id), true);
+	assert.equal(afterRelease.queue.some(q => q.input_id === second.input_id), true);
+
+	// Old daemon authority cannot settle the run after releasing.
+	await assert.rejects(
+		() => ops({ action: "settle_run", factory_id: published.factory_id, authority: daemonAuth }),
+		/unmanaged|current managing session/i,
+	);
+
+	// Let the running command finish, resume from Pi session, and settle the run cleanly.
+	writeFileSync(markerFile, "finish\n");
+	await waitFor(() => fakeHc.readTerminals().length > 0 && fakeHc.readTerminals().every(term => term.state === "finished"), "released command run did not finish", 10_000);
+	ops({ action: "resume", factory_id: published.factory_id, authority: piAuth });
+	const settled = await ops({ action: "settle_run", factory_id: published.factory_id, authority: piAuth });
+	assert.equal(settled.settled, true);
+	const afterSettle = ops({ action: "inspect", factory_id: published.factory_id });
+	assert.equal(afterSettle.attempts.find(a => a.attempt_id === launched.attempt_id)?.state, "settled");
+	assert.equal(afterSettle.capacity.blocking_hold, undefined);
+	assert.equal(afterSettle.queue.find(q => q.input_id === first.input_id)?.disposition, "settled");
+	assert.equal(afterSettle.queue.find(q => q.input_id === second.input_id)?.disposition, "queued");
+});
+
+test("v18 stores remain readable without migration and migrate to v19 on explicit release; damaged v19 release evidence fails closed", { timeout: 30_000 }, async t => {
+	const f = serviceFixture(t);
+	const dbPath = join(f.stateDir, "factories.sqlite");
+	const coordPath = join(f.stateDir, "factory-coordination.sqlite");
+	const ops = factoryOperations(dbPath, f.service, { coordinationPath: coordPath });
+	const daemonAuth = createManagerAuthority({ pi_session_id: "v18-daemon" });
+	const wrongAuth = createManagerAuthority({ pi_session_id: "v18-wrong" });
+	t.after(() => {
+		revokeManagerAuthority(daemonAuth);
+		revokeManagerAuthority(wrongAuth);
+	});
+
+	const published = ops({
+		action: "publish",
+		name: "legacy-v18",
+		draft: commandDraftForControl(f.cwd, "process.exit(0);"),
+		sessionModel,
+	});
+	ops({ action: "add", factory_id: published.factory_id, authority: daemonAuth });
+	downgradeStoreToV18(dbPath);
+
+	// Read-only paths keep v18 unchanged.
+	assert.equal(ops({ action: "list" }).find(item => item.factory_id === published.factory_id)?.management, "managed");
+	assert.equal(ops({ action: "inspect", factory_id: published.factory_id }).factory.management, "managed");
+	assert.equal(listDaemonMembersForTakeover(dbPath).members.length, 1);
+	const reader = createViewerReader({ statePath: dbPath, env: { ...process.env, PI_FACTORY_STATE_DIR: f.stateDir, PI_FACTORY_COORDINATION_DIR: f.stateDir } });
+	assert.equal(readFactoryStatusList(reader).factories.find(row => row.factory_id === published.factory_id)?.management, "managed");
+	assert.equal(readFactoryStatusDetail(reader, published.factory_id).factory.management, "managed");
+
+	// Refused release must not migrate v18.
+	assert.throws(() => ops({ action: "release", factory_id: published.factory_id, authority: wrongAuth, remove_daemon_member: true }));
+	const roBefore = new DatabaseSync(dbPath, { readOnly: true });
+	try {
+		assert.equal(roBefore.prepare("PRAGMA user_version").get()?.user_version, 18);
+	} finally {
+		roBefore.close();
+	}
+
+	// Explicit valid release upgrades v18 -> v19.
+	const released = ops({ action: "release", factory_id: published.factory_id, authority: daemonAuth, remove_daemon_member: true });
+	assert.equal(released.released, true);
+	const roAfter = new DatabaseSync(dbPath, { readOnly: true });
+	try {
+		assert.equal(roAfter.prepare("PRAGMA user_version").get()?.user_version, 19);
+	} finally {
+		roAfter.close();
+	}
+
+	// Corrupt release digest fails closed on reads and takeover listing.
+	const corruptDb = new DatabaseSync(dbPath);
+	try {
+		const row = buildDaemonMemberRow({ factory_id: published.factory_id, added_at: new Date().toISOString() });
+		corruptDb.prepare("INSERT INTO factory_daemon_members (factory_id, added_at, record_digest) VALUES (?, ?, ?)").run(row.factory_id, row.added_at, row.record_digest);
+		corruptDb.prepare("UPDATE factory_manager_releases SET record_digest = ? WHERE factory_id = ?").run("0".repeat(64), published.factory_id);
+	} finally {
+		corruptDb.close();
+	}
+	assert.throws(() => ops({ action: "inspect", factory_id: published.factory_id }), /release evidence mismatch/i);
+	assert.equal(listDaemonMembersForTakeover(dbPath).corrupt.length, 1);
+
+	// Missing factory_manager_releases table in v19 fails closed.
+	const dropDb = new DatabaseSync(dbPath);
+	try {
+		dropDb.exec("DROP TABLE factory_manager_releases");
+	} finally {
+		dropDb.close();
+	}
+	assert.throws(() => ops({ action: "list" }), /manager release table is missing/i);
+});
+
+test("pi-factory remove hands a factory back while the daemon keeps running and survives restart without reclaiming", { timeout: 90_000 }, async t => {
+	const root = mkdtempSync(join(tmpdir(), "pi-fd-remove-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const env = makeDaemonEnv(root);
+	if (!gate(t, await probeCommand("pi", ["--version"], env))) return;
+
+	const checkout = join(root, "checkout");
+	mkdirSync(checkout, { recursive: true });
+	const statePath = join(env.PI_FACTORY_STATE_DIR!, "factories.sqlite");
+	const coordPath = join(env.PI_FACTORY_COORDINATION_DIR!, "factory-coordination.sqlite");
+
+	const fake = serviceFixture(t);
+	const ops = factoryOperations(statePath, fake.service, { coordinationPath: coordPath });
+	const published = ops({
+		action: "publish",
+		name: "remove-me",
+		draft: commandDraftForControl(checkout, "process.exit(0);"),
+		sessionModel,
+	});
+	const livePiAuth = createManagerAuthority({ pi_session_id: "live-pi-owner" });
+	t.after(() => revokeManagerAuthority(livePiAuth));
+
+	// Worker session refusal.
+	const workerRes = runCli(["remove", "remove-me", "--yes"], { ...env, PI_BOOTSTRAP_WORKER: "1" });
+	assert.notEqual(workerRes.status, 0);
+	assert.match(workerRes.stderr, /Bootstrap worker session/i);
+
+	// Trust checkout in trust.json so daemon add/remove succeed.
+	writeFileSync(join(env.PI_CODING_AGENT_DIR!, "trust.json"), JSON.stringify({ [checkout]: true }), "utf8");
+	const daemon = await startDaemon(t, env, checkout);
+
+	// Refuse remove when a live Pi session manages the factory.
+	ops({ action: "resume", factory_id: published.factory_id, authority: livePiAuth });
+	const refusedRemove = runCli(["remove", "remove-me", "--yes"], env);
+	assert.notEqual(refusedRemove.status, 0);
+	assert.match(refusedRemove.stderr, /authority mismatch|unmanaged/i);
+	revokeManagerAuthority(livePiAuth);
+
+	// Hand over to daemon (via takeover-ready dead manager -> fresh piAuth no longer alive? Wait: use a second unmanaged factory for add + remove).
+	const removable = ops({
+		action: "publish",
+		name: "daemon-owned",
+		draft: commandDraftForControl(checkout, "process.exit(0);"),
+		sessionModel,
+	});
+	const preAuth = createManagerAuthority({ pi_session_id: "pre-stop" });
+	ops({ action: "resume", factory_id: removable.factory_id, authority: preAuth });
+	ops({ action: "submit", factory_id: removable.factory_id, reference: "q-1", brief: "preserved brief", authority: preAuth });
+	ops({ action: "stop", factory_id: removable.factory_id, authority: preAuth });
+	ops({ action: "release", factory_id: removable.factory_id, authority: preAuth });
+	revokeManagerAuthority(preAuth);
+
+	const addRes = runCli(["add", "daemon-owned", "--yes"], env);
+	assert.equal(addRes.status, 0, `add stderr: ${addRes.stderr}`);
+
+	// Without --yes in non-interactive mode, remove exits 2 with confirmation facts.
+	const noYesRes = runCli(["remove", "daemon-owned"], env);
+	assert.equal(noYesRes.status, 2);
+	assert.match(noYesRes.stderr, /Nothing is deleted/i);
+	assert.match(noYesRes.stderr, /1 queued input/i);
+	assert.match(noYesRes.stderr, /stopped/i);
+
+	// Confirm remove; daemon keeps running.
+	const removeRes = runCli(["remove", "daemon-owned", "--yes"], env);
+	assert.equal(removeRes.status, 0, `remove stderr: ${removeRes.stderr}`);
+	const afterStatus = JSON.parse(runCli(["status", "daemon-owned", "--json"], env).stdout) as {
+		daemon: { running: boolean };
+		factory: { management: string; stopped: boolean };
+		queue: { total_inputs: number };
+	};
+	assert.equal(afterStatus.daemon.running, true);
+	assert.equal(afterStatus.factory.management, "unmanaged");
+	assert.equal(afterStatus.factory.stopped, true);
+	assert.equal(afterStatus.queue.total_inputs, 1);
+
+	// Daemon refuses submit after remove.
+	const submitAfter = runCli(["submit", "daemon-owned", "after-rm", "--json"], env, { input: "should fail" });
+	assert.notEqual(submitAfter.status, 0);
+	assert.match(submitAfter.stderr, /unmanaged/i);
+
+	// Restart daemon: it must not take back the removed factory.
+	await daemon.stop();
+	const restarted = await startDaemon(t, env, checkout);
+	const afterRestart = JSON.parse(runCli(["status", "daemon-owned", "--json"], env).stdout) as {
+		daemon: { running: boolean; takeover_failures?: unknown[] };
+		factory: { management: string; stopped: boolean };
+		queue: { total_inputs: number };
+	};
+	assert.equal(afterRestart.daemon.running, true);
+	assert.equal(afterRestart.daemon.takeover_failures, undefined);
+	assert.equal(afterRestart.factory.management, "unmanaged");
+	assert.equal(afterRestart.factory.stopped, true);
+	assert.equal(afterRestart.queue.total_inputs, 1);
+
+	// A Pi session can now resume and manage the factory while daemon stays running.
+	const nextPiAuth = createManagerAuthority({ pi_session_id: "next-pi" });
+	t.after(() => revokeManagerAuthority(nextPiAuth));
+	const resumed = ops({ action: "resume", factory_id: removable.factory_id, authority: nextPiAuth });
+	assert.equal(resumed.resumed, true);
+	assert.equal(resumed.factory.management, "managed");
+
+	await restarted.stop();
 });

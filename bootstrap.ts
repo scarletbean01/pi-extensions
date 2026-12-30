@@ -357,7 +357,7 @@ export default function (pi: ExtensionAPI) {
 
 	const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 	const FACTORY_SUBCOMMANDS = [
-		"list", "inspect", "queue", "metrics", "outcome", "receipt", "viewer", "publish", "update", "restore", "add", "resume", "takeover",
+		"list", "inspect", "queue", "metrics", "outcome", "receipt", "viewer", "publish", "update", "restore", "add", "remove", "resume", "takeover",
 		"stop", "discard", "delete", "submit", "launch", "retry", "cancel", "settle", "clear", "recover-node", "redeliver",
 		"requests", "respond", "wake", "proposals", "review-proposal", "retire-constraint", "resolve-conflict",
 	] as const;
@@ -908,6 +908,43 @@ export default function (pi: ExtensionAPI) {
 			watchRequests(options.watchCtx ?? ctx, factoryId, authority);
 			ctx.ui.notify(JSON.stringify(added, null, 2), "info");
 			return added;
+		}
+		if (action === "remove") {
+			if (rest.length !== 1) throw new Error("Usage: /factory remove <factory>");
+			if (inAgentSession()) throw new Error("Factory management cannot run from a Bootstrap worker session");
+			const { factoryId, factoryName } = resolveFactoryTarget(rest[0]);
+			assertNotDeleted(factoryId);
+			if (!daemonMode) throw new Error("Removing a factory from daemon management requires running inside the factory daemon; use `pi-factory remove <factory>`");
+			if (!ctx.hasUI) throw new Error("Factory remove requires a UI or daemon control confirmation");
+			const capturedBinding = currentBinding(ctx);
+			const authority = ensureAuthority(ctx);
+			factory({ action: "verify_manager", factory_id: factoryId, authority });
+			const view = factory({ action: "inspect", factory_id: factoryId });
+			const checkout = view.definition?.project_cwd ?? "unknown";
+			const queuedCount = view.capacity.queue_used;
+			const hold = view.capacity.blocking_hold;
+			const holdNote = hold
+				? `Active capacity hold for ${hold.task_id} (input ${hold.input_id}, state ${hold.state}) will stay held so the next manager can settle it. `
+				: "No active capacity hold. ";
+			const stopNote = view.stopped
+				? "This factory is currently stopped and will remain stopped. "
+				: "";
+			const confirmed = await ctx.ui.confirm(
+				"Remove factory from daemon?",
+				`Remove ${factoryName} (${factoryId}) at ${view.factory.current_version} (checkout ${checkout}) from daemon management. ${queuedCount} queued input${queuedCount === 1 ? "" : "s"} will be preserved. ${holdNote}${stopNote}Nothing is deleted. The daemon will stop scheduling this factory and will not take it back after a restart; a Pi session can run /factory resume ${factoryId} to manage it again.`,
+			);
+			if (!confirmed) return undefined;
+			assertLiveAuthority(ctx, authority, capturedBinding);
+			const removed = factory({
+				action: "release",
+				factory_id: factoryId,
+				authority,
+				remove_daemon_member: true,
+			});
+			clearDaemonTakeoverFailure(factoryId);
+			unwatchFactory(factoryId);
+			ctx.ui.notify(JSON.stringify(removed, null, 2), "info");
+			return removed;
 		}
 		return executeLegacyFactoryCommand(tokens, ctx, options);
 	};

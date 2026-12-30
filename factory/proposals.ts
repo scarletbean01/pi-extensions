@@ -50,6 +50,7 @@ import {
 	requireVerifiedManager,
 	schemaVersion,
 	selectManager,
+	selectManagerRelease,
 	selectState,
 	validateToken,
 	verifyEstablishedState,
@@ -661,7 +662,7 @@ export function proposeConstraint(ctx: ProposalsContext, request: ProposeConstra
 			selectManager(db, factoryId),
 			hasAcceptedInputs(db, factoryId),
 		);
-		if (!manager || !authorityMatches(manager, authRecord)) {
+		if (!manager || selectManagerRelease(db, factoryId, manager, schemaVersion(db)) || !authorityMatches(manager, authRecord)) {
 			throw new Error(`Constraint proposal requires the current managing session authority for factory "${factoryRow.name}" (${factoryId})`);
 		}
 		request.assertAuthority?.();
@@ -782,11 +783,12 @@ export async function confirmConstraint(
 	const db = openWritableDb(path, false);
 	if (!db) throw new Error(`Factory not found: ${factoryId}`);
 	try {
-		if (schemaVersion(db) < 12) throw new Error(`Factory storage version cannot hold constraint proposals; resume management to migrate`);
+		const proposalSchema = schemaVersion(db);
+		if (proposalSchema < 12) throw new Error(`Factory storage version cannot hold constraint proposals; resume management to migrate`);
 		const factoryRow = db.prepare("SELECT factory_id, name, definition, digest FROM factories WHERE factory_id = ?").get(factoryId) as StoredFactory | undefined;
 		if (!factoryRow) throw new Error(`Factory not found: ${factoryId}`);
 		const existingManager = selectManager(db, factoryId);
-		if (!existingManager || !authorityMatches(existingManager, authRecord)) {
+		if (!existingManager || selectManagerRelease(db, factoryId, existingManager, proposalSchema) || !authorityMatches(existingManager, authRecord)) {
 			throw new Error("Confirming a constraint requires the current managing session authority");
 		}
 		const initialRow = readProposalRow(db, proposalId);
@@ -993,11 +995,12 @@ export async function rejectConstraint(
 	const db = openWritableDb(path, false);
 	if (!db) throw new Error(`Factory not found: ${factoryId}`);
 	try {
-		if (schemaVersion(db) < 12) throw new Error(`Factory storage version cannot hold constraint proposals; resume management to migrate`);
+		const rejectSchema = schemaVersion(db);
+		if (rejectSchema < 12) throw new Error(`Factory storage version cannot hold constraint proposals; resume management to migrate`);
 		const factoryRow = db.prepare("SELECT factory_id, name, definition, digest FROM factories WHERE factory_id = ?").get(factoryId) as StoredFactory | undefined;
 		if (!factoryRow) throw new Error(`Factory not found: ${factoryId}`);
 		const existingManager = selectManager(db, factoryId);
-		if (!existingManager || !authorityMatches(existingManager, authRecord)) {
+		if (!existingManager || selectManagerRelease(db, factoryId, existingManager, rejectSchema) || !authorityMatches(existingManager, authRecord)) {
 			throw new Error("Rejecting a constraint proposal requires the current managing session authority");
 		}
 		const initialRow = readProposalRow(db, proposalId);
@@ -1035,7 +1038,7 @@ export async function rejectConstraint(
 		return inTransaction(db, () => {
 			assertFactoryMutable(db, factoryId);
 			const manager = selectManager(db, factoryId);
-			if (!manager || !authorityMatches(manager, requireAuthority(request.authority))) {
+			if (!manager || selectManagerRelease(db, factoryId, manager, schemaVersion(db)) || !authorityMatches(manager, requireAuthority(request.authority))) {
 				throw new Error("Rejecting a constraint proposal requires the current managing session authority");
 			}
 			request.assertAuthority?.();
@@ -1092,7 +1095,7 @@ export async function retireConstraint(
 		if (!factoryRow) throw new Error(`Factory not found: ${factoryId}`);
 		const catalog = loadFactoryVersionCatalog(db, version, factoryRow, { strictHistory: false });
 		const existingManager = selectManager(db, factoryId);
-		if (!existingManager || !authorityMatches(existingManager, authRecord)) {
+		if (!existingManager || selectManagerRelease(db, factoryId, existingManager, version) || !authorityMatches(existingManager, authRecord)) {
 			throw new Error("Retiring a constraint requires the current managing session authority");
 		}
 		const canonicalCheckout = catalog.currentDefinition?.project_cwd ?? verifyStoredFactory(factoryRow).project_cwd;
@@ -1136,7 +1139,7 @@ export async function retireConstraint(
 				assertFactoryMutable(db, factoryId);
 				ensureCurrentSchema(db);
 				const manager = selectManager(db, factoryId);
-				if (!manager || !authorityMatches(manager, requireAuthority(request.authority))) {
+				if (!manager || selectManagerRelease(db, factoryId, manager, schemaVersion(db)) || !authorityMatches(manager, requireAuthority(request.authority))) {
 					throw new Error("Retiring a constraint requires the current managing session authority");
 				}
 				request.assertAuthority?.();
@@ -1230,11 +1233,12 @@ export async function resolveConstraintConflict(
 	const db = openWritableDb(path, false);
 	if (!db) throw new Error(`Factory not found: ${factoryId}`);
 	try {
-		if (schemaVersion(db) < 12) throw new Error("Factory storage version cannot hold constraint proposals; resume management to migrate");
+		const conflictSchema = schemaVersion(db);
+		if (conflictSchema < 12) throw new Error("Factory storage version cannot hold constraint proposals; resume management to migrate");
 		const factoryRow = db.prepare("SELECT factory_id, name, definition, digest FROM factories WHERE factory_id = ?").get(factoryId) as StoredFactory | undefined;
 		if (!factoryRow) throw new Error(`Factory not found: ${factoryId}`);
 		const existingManager = selectManager(db, factoryId);
-		if (!existingManager || !authorityMatches(existingManager, authRecord)) {
+		if (!existingManager || selectManagerRelease(db, factoryId, existingManager, conflictSchema) || !authorityMatches(existingManager, authRecord)) {
 			throw new Error("Resolving a constraint conflict requires the current managing session authority");
 		}
 		const initialRow = readProposalRow(db, proposalId);
@@ -1428,7 +1432,7 @@ export async function resolveConstraintConflict(
 				assertFactoryMutable(db, factoryId);
 				const liveAuth = requireAuthority(request.authority);
 				const manager = selectManager(db, factoryId);
-				if (!manager || !authorityMatches(manager, liveAuth)) {
+				if (!manager || selectManagerRelease(db, factoryId, manager, schemaVersion(db)) || !authorityMatches(manager, liveAuth)) {
 					throw new Error("Resolving a constraint conflict requires the current managing session authority");
 				}
 				request.assertAuthority?.();

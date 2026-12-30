@@ -43,6 +43,7 @@ export const MISSING_DELETION_TABLE_ERROR = "Factory deletion table is missing; 
 export const MISSING_OUTCOME_TABLE_ERROR = "Factory input outcome table is missing; restore the original evidence";
 export const MISSING_RESTART_TABLE_ERROR = "Factory restart table is missing; restore the original evidence";
 export const MISSING_DAEMON_MEMBERS_TABLE_ERROR = "Factory daemon membership table is missing; restore the original evidence";
+export const MISSING_MANAGER_RELEASES_TABLE_ERROR = "Factory manager release table is missing; restore the original evidence";
 export const RESTART_MIN_LIMIT = 1;
 export const RESTART_MAX_LIMIT = 3;
 export const RESTART_TRIGGERS = ["run_failed", "run_blocked", "launch_not_released"] as const;
@@ -52,12 +53,14 @@ export type RestartState = (typeof RESTART_STATES)[number];
 const VALID_RESTART_TRIGGERS = new Set<string>(RESTART_TRIGGERS);
 const VALID_RESTART_STATES = new Set<string>(RESTART_STATES);
 /**
- * Current factory SQLite storage version (v18): adds `factory_daemon_members` so the
- * **Factory daemon** durably remembers factories handed to it via `pi-factory add`.
- * v14, v15, v16, and v17 stores remain readable without migration on read-only paths and
- * migrate forward to v18 on the first explicit write.
+ * Current factory SQLite storage version (v19): adds `factory_manager_releases` so a
+ * live manager (such as the **Factory daemon** on `pi-factory remove`) can durably
+ * release management while preserving state, queued inputs, attempts, holds, and stop
+ * fences.
+ * v14 through v18 stores remain readable without migration on read-only paths and
+ * migrate forward to v19 on the first explicit write.
  */
-export const FACTORY_STORAGE_VERSION = 18 as const;
+export const FACTORY_STORAGE_VERSION = 19 as const;
 export const INPUT_OUTCOME_KINDS = ["merged", "reverted", "abandoned", "escaped-defect"] as const;
 export type InputOutcomeKind = (typeof INPUT_OUTCOME_KINDS)[number];
 
@@ -284,6 +287,56 @@ export function validateDaemonMemberRow(row: StoredDaemonMember): StoredDaemonMe
 		|| daemonMemberRecordDigest(row) !== row.record_digest
 	) {
 		throw new Error(`Factory storage corruption detected for ${row.factory_id}: daemon membership evidence mismatch`);
+	}
+	return row;
+}
+
+export interface StoredManagerRelease {
+	factory_id: string;
+	manager_digest: string;
+	incarnation_id: string;
+	released_at: string;
+	pi_session_id: string | null;
+	pi_session_file: string | null;
+	pid: number;
+	record_digest: string;
+}
+
+export function managerReleaseRecordDigest(row: Omit<StoredManagerRelease, "record_digest">): string {
+	return sha256Hex(JSON.stringify([
+		"factory-manager-release-v1",
+		row.factory_id,
+		row.manager_digest,
+		row.incarnation_id,
+		row.released_at,
+		row.pi_session_id,
+		row.pi_session_file,
+		row.pid,
+	]));
+}
+
+export function buildManagerReleaseRow(row: Omit<StoredManagerRelease, "record_digest">): StoredManagerRelease {
+	return { ...row, record_digest: managerReleaseRecordDigest(row) };
+}
+
+export function validateManagerReleaseRow(row: StoredManagerRelease): StoredManagerRelease {
+	if (
+		typeof row.factory_id !== "string"
+		|| row.factory_id.length === 0
+		|| !SHA256_HEX.test(row.manager_digest)
+		|| typeof row.incarnation_id !== "string"
+		|| row.incarnation_id.length === 0
+		|| typeof row.released_at !== "string"
+		|| row.released_at.length === 0
+		|| Number.isNaN(Date.parse(row.released_at))
+		|| (row.pi_session_id !== null && typeof row.pi_session_id !== "string")
+		|| (row.pi_session_file !== null && typeof row.pi_session_file !== "string")
+		|| !Number.isInteger(row.pid)
+		|| row.pid <= 0
+		|| !SHA256_HEX.test(row.record_digest)
+		|| managerReleaseRecordDigest(row) !== row.record_digest
+	) {
+		throw new Error(`Factory storage corruption detected for ${row.factory_id}: manager release evidence mismatch`);
 	}
 	return row;
 }

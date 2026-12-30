@@ -18,6 +18,7 @@ import {
 	schemaVersion,
 	selectDeletion,
 	selectManager,
+	selectManagerRelease,
 	selectPointer,
 	selectState,
 	summary,
@@ -160,16 +161,17 @@ export function updateOrRestoreFactory(ctx: PublicationContext, request: Update 
 		db.exec("BEGIN IMMEDIATE");
 		inTx = true;
 		const { factoryRow } = assertFactoryMutable(db, factoryId);
-		ensureV6Schema(db);
+		const pubSchema = ensureV6Schema(db);
 		const { manager: existingManager } = verifyEstablishedState(
 			factoryRow,
 			selectState(db, factoryId),
 			selectManager(db, factoryId),
 			hasAcceptedInputs(db, factoryId),
 		);
+		const existingManagerRelease = existingManager ? selectManagerRelease(db, factoryId, existingManager, pubSchema) : undefined;
 		// The manager row cannot change while this write transaction is open, so it is the authority evidence checked here and at commit.
 		const assertPublicationAuthority = (gate: string) => {
-			if (existingManager) {
+			if (existingManager && !existingManagerRelease) {
 				const live = requireAuthority(request.authority);
 				if (!authorityMatches(existingManager, live)) {
 					throw new Error(`Management authority mismatch for factory "${factoryRow.name}" (${factoryRow.factory_id}) at ${gate}; only the active managing session can ${request.action}`);

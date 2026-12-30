@@ -35,6 +35,7 @@ import {
 	deleteFactory,
 	inspectAddManagerConflict,
 	listDaemonMembersForTakeover,
+	releaseFactory,
 	resumeFactory,
 	stopFactory,
 	takeoverFactory,
@@ -44,6 +45,7 @@ import {
 	type DeleteFactory,
 	type ListedDaemonMember,
 	type ManagementContext,
+	type ReleaseFactory,
 	type Resume,
 	type StopFactory,
 	type Takeover,
@@ -151,6 +153,7 @@ import {
 	type ReceiptLookup,
 	type ReceiptRunView,
 	type ReleasedFactoryRun,
+	type ReleaseFactoryResult,
 	type RequestsListResult,
 	type RestartExhaustedInfo,
 	type RestartRecordView,
@@ -230,6 +233,7 @@ export type {
 	RecordOutcome,
 	RecordOutcomeResult,
 	ReleasedFactoryRun,
+	ReleaseFactoryResult,
 	RequestsListResult,
 	RestartExhaustedInfo,
 	RestartRecordView,
@@ -248,6 +252,7 @@ type AnyFactoryRequest =
 	| Update
 	| Restore
 	| AddFactory
+	| ReleaseFactory
 	| Resume
 	| StopFactory
 	| DiscardInput
@@ -288,6 +293,7 @@ const FACTORY_ACTION_KINDS: Record<AnyFactoryRequest["action"], FactoryActionKin
 	update: "sync_mutate",
 	restore: "sync_mutate",
 	add: "sync_mutate",
+	release: "sync_mutate",
 	resume: "sync_mutate",
 	takeover: "sync_mutate",
 	stop: "sync_mutate",
@@ -365,6 +371,7 @@ export function factoryOperations(
 		| ReturnType<typeof publishFactory>
 		| ReturnType<typeof updateOrRestoreFactory>
 		| ReturnType<typeof addFactory>
+		| ReturnType<typeof releaseFactory>
 		| ReturnType<typeof takeoverFactory>
 		| ReturnType<typeof resumeFactory>
 		| ReturnType<typeof stopFactory>
@@ -398,6 +405,7 @@ export function factoryOperations(
 	function operate(request: Restore): UpdateResult;
 	function operate(request: Binding): BindingView;
 	function operate(request: AddFactory): AddFactoryResult;
+	function operate(request: ReleaseFactory): ReleaseFactoryResult;
 	function operate(request: Resume): ResumeResult;
 	function operate(request: StopFactory): { stopped: boolean };
 	function operate(request: DiscardInput): Promise<InputReceipt | undefined>;
@@ -481,6 +489,7 @@ export function factoryOperations(
 		if (request.action === "update" || request.action === "restore") return updateOrRestoreFactory({ path, bootstrap, atCommit }, request);
 
 		if (request.action === "add") return addFactory(managementContext(), request);
+		if (request.action === "release") return releaseFactory(managementContext(), request);
 		if (request.action === "takeover") return takeoverFactory(managementContext(), request);
 		if (request.action === "resume") return resumeFactory(managementContext(), request);
 		if (request.action === "stop") return stopFactory({ path }, request);

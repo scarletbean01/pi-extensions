@@ -264,7 +264,7 @@ test("Slice 2: schema v12 migration, eligibility (revision/intervention vs first
 	// Schema v14 table created cleanly
 	const checkDb = new DatabaseSync(fx1.dbPath, { readOnly: true });
 	try {
-		assert.equal(checkDb.prepare("PRAGMA user_version").get()?.user_version, 18);
+		assert.equal(checkDb.prepare("PRAGMA user_version").get()?.user_version, 19);
 	} finally {
 		checkDb.close();
 	}
@@ -921,13 +921,13 @@ test("Slice 4: negative guards — schema v11/v12/v13, damaged rows/evidence, mi
 	const auth2 = createManagerAuthority({ pi_session_id: "s-mig-2" });
 	ops({ action: "resume", factory_id: fac.factory_id, authority: auth2 });
 	const check12 = new DatabaseSync(fx.dbPath);
-	assert.equal((check12.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, 18);
+	assert.equal((check12.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, 19);
 	check12.close();
 
-	// Version 19 rejected fail-closed
-	const v19 = new DatabaseSync(fx.dbPath);
-	v19.exec("PRAGMA user_version = 19;");
-	v19.close();
+	// Version 20 rejected fail-closed
+	const v20 = new DatabaseSync(fx.dbPath);
+	v20.exec("PRAGMA user_version = 20;");
+	v20.close();
 	assert.throws(() => fx.open()({ action: "inspect", factory_id: fac.factory_id }), /newer version|unsupported/i);
 
 	// Damaged proposal row fails closed on proposals, inspect, and confirm
@@ -2631,7 +2631,7 @@ test("ticket 06: a durably consumed steering note admits and confirms an interve
 		const row = db.prepare("SELECT eligibility_json FROM factory_constraint_proposals WHERE proposal_id = ?").get(proposal.proposal.proposal_id) as { eligibility_json: string };
 		assert.equal(JSON.parse(row.eligibility_json).kind, "intervention");
 		assert.equal(JSON.parse(row.eligibility_json).evidence_ref, `steering:${run.steeringNoteId}`);
-		assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 18, "steering evidence must not migrate the proposal schema");
+		assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 19, "steering evidence must not migrate the proposal schema");
 	} finally {
 		db.close();
 	}

@@ -48,6 +48,7 @@ function usage(): string {
 		"  pi-factory monitor [<factory>] [--interval <seconds>] [--all]",
 		"  pi-factory serve",
 		"  pi-factory add <factory> [--yes]",
+		"  pi-factory remove <factory> [--yes]",
 		"  pi-factory submit <factory> [reference] [--file <path>] [--reference <ref>] [--json]",
 	].join("\n");
 }
@@ -213,6 +214,14 @@ async function runConfirmedDaemonCommand(
 }
 
 async function runAdd(rest: string[]): Promise<number> {
+	return runTargetConfirmedCommand("add", rest);
+}
+
+async function runRemove(rest: string[]): Promise<number> {
+	return runTargetConfirmedCommand("remove", rest);
+}
+
+async function runTargetConfirmedCommand(action: "add" | "remove", rest: string[]): Promise<number> {
 	let yes = false;
 	let target: string | undefined;
 	let positionalOnly = false;
@@ -240,7 +249,7 @@ async function runAdd(rest: string[]): Promise<number> {
 		process.stderr.write(`Missing factory target\n${usage()}\n`);
 		return DAEMON_EXIT_CODES.usage;
 	}
-	return runConfirmedDaemonCommand("add", [target], yes);
+	return runConfirmedDaemonCommand(action, [target], yes);
 }
 
 async function runServe(rest: string[]): Promise<number> {
@@ -923,6 +932,7 @@ async function main(argv: string[]): Promise<number> {
 	if (subcommand === "status") return runStatus(rest);
 	if (subcommand === "serve") return runServe(rest);
 	if (subcommand === "add") return runAdd(rest);
+	if (subcommand === "remove") return runRemove(rest);
 	if (subcommand === "submit") return runSubmit(rest);
 	process.stderr.write(`Unknown subcommand: ${subcommand}\n${usage()}\n`);
 	return DAEMON_EXIT_CODES.usage;

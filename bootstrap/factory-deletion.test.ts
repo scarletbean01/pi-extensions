@@ -123,7 +123,7 @@ test("confirmed delete of an input-less factory writes deletion record, inspect 
 
 	const rawAfter = new DatabaseSync(f.dbPath, { readOnly: true });
 	try {
-		assert.equal(rawAfter.prepare("PRAGMA user_version").get()?.user_version, 18);
+		assert.equal(rawAfter.prepare("PRAGMA user_version").get()?.user_version, 19);
 		assert.deepEqual(rawAfter.prepare("SELECT * FROM factories WHERE factory_id = ?").all(fac.factory_id), beforeFactories);
 		assert.deepEqual(rawAfter.prepare("SELECT * FROM factory_versions WHERE factory_id = ? ORDER BY version_num").all(fac.factory_id), beforeVersions);
 		assert.deepEqual(rawAfter.prepare("SELECT * FROM factory_pointers WHERE factory_id = ?").all(fac.factory_id), beforePointers);
@@ -411,7 +411,7 @@ test("opening an older v12 database migrates to v13 only through the normal expl
 	assert.equal(confirmed.deleted, true);
 	const check14 = new DatabaseSync(f.dbPath, { readOnly: true });
 	try {
-		assert.equal(check14.prepare("PRAGMA user_version").get()?.user_version, 18);
+		assert.equal(check14.prepare("PRAGMA user_version").get()?.user_version, 19);
 	} finally {
 		check14.close();
 	}
@@ -424,11 +424,11 @@ test("opening an older v12 database migrates to v13 only through the normal expl
 	assert.throws(() => f.open()({ action: "inspect", factory_id: fac.factory_id }), /deletion table is missing/i);
 	await assert.rejects(() => f.open()({ action: "delete", factory_id: fac.factory_id, authority: auth, confirm: async () => true }), /deletion table is missing/i);
 
-	// Future version 19 fails closed
+	// Future version 20 fails closed
 	const future = new DatabaseSync(f.dbPath);
-	future.exec("PRAGMA user_version = 19;");
+	future.exec("PRAGMA user_version = 20;");
 	future.close();
-	assert.throws(() => f.open()({ action: "inspect", factory_id: fac.factory_id }), /unsupported.*19/i);
+	assert.throws(() => f.open()({ action: "inspect", factory_id: fac.factory_id }), /unsupported.*20/i);
 });
 
 test("queued, blocked, and retryable inputs refuse deletion even when stopped, while discarded inputs do not block", async t => {
@@ -1582,6 +1582,7 @@ test("every mutating factory operation is refused with a single-sentence 'this f
 		update: () => f.open()({ action: "update", factory_id: fac.factory_id, draft: f.draft("After delete"), authority: auth, sessionModel }),
 		restore: () => f.open()({ action: "restore", factory_id: fac.factory_id, from_version: "v1", authority: auth }),
 		add: () => f.open()({ action: "add", factory_id: fac.factory_id, authority: auth }),
+		release: () => f.open()({ action: "release", factory_id: fac.factory_id, authority: auth, remove_daemon_member: true }),
 		resume: () => f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth }),
 		takeover: () => f.open()({ action: "takeover", factory_id: fac.factory_id, authority: auth, confirmed_manager_incarnation_id: auth.incarnation_id }),
 		stop: () => f.open()({ action: "stop", factory_id: fac.factory_id, authority: auth }),
@@ -1726,6 +1727,7 @@ test("every mutating /factory command and factory_propose_constraint refuses a d
 		update: target => `update ${target}`,
 		restore: target => `restore ${target} v1`,
 		add: target => `add ${target}`,
+		remove: target => `remove ${target}`,
 		resume: target => `resume ${target}`,
 		takeover: target => `takeover ${target}`,
 		stop: target => `stop ${target}`,
@@ -2780,7 +2782,7 @@ test("migrating a multi-factory v12 database through the normal explicit path le
 
 	const check14Mig = new DatabaseSync(f.dbPath, { readOnly: true });
 	try {
-		assert.equal(check14Mig.prepare("PRAGMA user_version").get()?.user_version, 18);
+		assert.equal(check14Mig.prepare("PRAGMA user_version").get()?.user_version, 19);
 		assert.equal(check14Mig.prepare("SELECT COUNT(*) AS n FROM factory_deletions").get()?.n, 0);
 	} finally {
 		check14Mig.close();
@@ -2871,28 +2873,28 @@ test("older-build refusal: deleting upgrades v12 to v13 atomically and exact-all
 	} finally {
 		deletedDb.close();
 	}
-	assert.equal(storedVersion, 18);
+	assert.equal(storedVersion, 19);
 	assert.equal(deletionCount, 1);
 
-	// Prove the exact-allowlist version gates across all current readers refuse an unknown newer version (v19) instead of showing the factory as active
+	// Prove the exact-allowlist version gates across all current readers refuse an unknown newer version (v20) instead of showing the factory as active
 	const bumpFuture = new DatabaseSync(f.dbPath);
 	try {
-		bumpFuture.exec("PRAGMA user_version = 19;");
+		bumpFuture.exec("PRAGMA user_version = 20;");
 	} finally {
 		bumpFuture.close();
 	}
-	assert.throws(() => f.open()({ action: "list" }), /unsupported.*19/i);
-	assert.throws(() => f.open()({ action: "list", all: true }), /unsupported.*19/i);
-	assert.throws(() => f.open()({ action: "inspect", factory_id: fac.factory_id }), /unsupported.*19/i);
-	assert.throws(() => f.open()({ action: "receipt", factory_id: fac.factory_id, reference: "gate-ref" }), /unsupported.*19/i);
-	assert.throws(() => f.open()({ action: "requests", factory_id: fac.factory_id }), /unsupported.*19/i);
-	assert.throws(() => f.open()({ action: "proposals", factory_id: fac.factory_id }), /unsupported.*19/i);
-	assert.throws(() => f.open()({ action: "publication_target", factory_id: fac.factory_id }), /unsupported.*19/i);
-	assert.throws(() => f.open()({ action: "verify_manager", factory_id: fac.factory_id, authority: auth }), /unsupported.*19/i);
-	assert.throws(() => f.open()({ action: "binding", factory_id: fac.factory_id, bound_version: "v1" }), /unsupported.*19/i);
-	assert.throws(() => f.open()({ action: "submit", factory_id: fac.factory_id, reference: "x", brief: "y", authority: auth }), /unsupported.*19/i);
-	await assert.rejects(() => f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth }), /unsupported.*19/i);
-	await assert.rejects(() => f.open()({ action: "delete", factory_id: fac.factory_id, authority: auth, confirm: async () => true }), /unsupported.*19/i);
+	assert.throws(() => f.open()({ action: "list" }), /unsupported.*20/i);
+	assert.throws(() => f.open()({ action: "list", all: true }), /unsupported.*20/i);
+	assert.throws(() => f.open()({ action: "inspect", factory_id: fac.factory_id }), /unsupported.*20/i);
+	assert.throws(() => f.open()({ action: "receipt", factory_id: fac.factory_id, reference: "gate-ref" }), /unsupported.*20/i);
+	assert.throws(() => f.open()({ action: "requests", factory_id: fac.factory_id }), /unsupported.*20/i);
+	assert.throws(() => f.open()({ action: "proposals", factory_id: fac.factory_id }), /unsupported.*20/i);
+	assert.throws(() => f.open()({ action: "publication_target", factory_id: fac.factory_id }), /unsupported.*20/i);
+	assert.throws(() => f.open()({ action: "verify_manager", factory_id: fac.factory_id, authority: auth }), /unsupported.*20/i);
+	assert.throws(() => f.open()({ action: "binding", factory_id: fac.factory_id, bound_version: "v1" }), /unsupported.*20/i);
+	assert.throws(() => f.open()({ action: "submit", factory_id: fac.factory_id, reference: "x", brief: "y", authority: auth }), /unsupported.*20/i);
+	await assert.rejects(() => f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth }), /unsupported.*20/i);
+	await assert.rejects(() => f.open()({ action: "delete", factory_id: fac.factory_id, authority: auth, confirm: async () => true }), /unsupported.*20/i);
 	const relFuture = inspectFactoryReleaseState({
 		taskId: run.task_id,
 		token: manifest.token,
@@ -2901,8 +2903,8 @@ test("older-build refusal: deleting upgrades v12 to v13 atomically and exact-all
 		releaseMarker,
 	});
 	assert.equal(relFuture.kind, "uncertain");
-	assert.match(relFuture.reason, /unsupported.*19/i);
-	assert.throws(() => findOpenRequest(f.dbPath, run.attempt_id, "build", "build.1"), /version 19/i);
+	assert.match(relFuture.reason, /unsupported.*20/i);
+	assert.throws(() => findOpenRequest(f.dbPath, run.attempt_id, "build", "build.1"), /version 20/i);
 });
 
 test("requests, proposals, and publication_target report deletion markers, and list include_damaged isolates damaged deletion records per row", async t => {

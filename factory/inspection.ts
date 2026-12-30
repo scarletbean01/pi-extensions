@@ -118,6 +118,7 @@ import {
 	remainingRestartsFor,
 	restartTriggerLabel,
 	selectManager,
+	selectManagerRelease,
 	selectPendingRestartForInput,
 	selectPointer,
 	selectRestartRows,
@@ -1679,14 +1680,16 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 			let currentVersion = "v1";
 			if (version >= 2) {
 				const established = verifyEstablishedState(row, selectState(db, factoryId), selectManager(db, factoryId), hasAcceptedInputs(db, factoryId));
-				management = established.manager ? "managed" : "unmanaged";
+				const released = established.manager ? selectManagerRelease(db, factoryId, established.manager, version) : undefined;
+				management = established.manager && !released ? "managed" : "unmanaged";
 			}
 			if (version >= 5) currentVersion = verifyPointerRow(selectPointer(db, factoryId), row).current_version;
 			else verifyStoredFactory(row);
 			const manager = version >= 2 ? selectManager(db, factoryId) : undefined;
+			const managerReleased = manager ? selectManagerRelease(db, factoryId, manager, version) : undefined;
 			return {
 				...summary(row, management, currentVersion),
-				...(manager ? { manager_incarnation_id: manager.incarnation_id } : {}),
+				...(manager && !managerReleased ? { manager_incarnation_id: manager.incarnation_id } : {}),
 				...(deletionRow ? { deleted: true, deletion: toDeletionInfo(deletionRow) } : {}),
 			};
 		}
@@ -1763,6 +1766,8 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 				if (verifiedManager) {
 					verifyQueueSummary(identity, verifiedState.last_input_position, row.input_count, row.min_pos, row.max_pos);
 				}
+				const managerReleased = verifiedManager ? selectManagerRelease(connection, identity.factory_id, verifiedManager, version) : undefined;
+				const effectiveManagement: ManagementState = verifiedManager && !managerReleased ? "managed" : "unmanaged";
 				let currentVersion = "v1";
 				if (version >= 5) {
 					const ptr = verifyPointerRow(selectPointer(connection, identity.factory_id), identity);
@@ -1774,19 +1779,19 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 				} catch (error) {
 					if (!includeDamaged) throw error;
 					return [{
-						...summary(identity, verifiedManager ? "managed" : "unmanaged", currentVersion),
+						...summary(identity, effectiveManagement, currentVersion),
 						deletion_error: errorMessage(error),
 					}];
 				}
 				if (deletionRow) {
 					if (!includeDeleted) return [];
 					return [{
-						...summary(identity, verifiedManager ? "managed" : "unmanaged", currentVersion),
+						...summary(identity, effectiveManagement, currentVersion),
 						deleted: true,
 						deletion: toDeletionInfo(deletionRow),
 					}];
 				}
-				return [summary(identity, verifiedManager ? "managed" : "unmanaged", currentVersion)];
+				return [summary(identity, effectiveManagement, currentVersion)];
 			});
 			for (const orphan of orphanRows) {
 				listed.push({
@@ -1951,6 +1956,8 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 				"SELECT input_id, factory_id, reference, queue_position, bound_version, disposition, brief, brief_bytes, brief_digest, accepted_at, record_digest FROM factory_inputs WHERE factory_id = ? ORDER BY queue_position ASC",
 			).all(factoryId).map(decodeStoredInputRow);
 			const { state, manager } = verifyEstablishedState(row, selectState(db, factoryId), selectManager(db, factoryId), inputs.length > 0);
+			const managerReleased = manager ? selectManagerRelease(db, factoryId, manager, version) : undefined;
+			const isActivelyManaged = Boolean(manager && !managerReleased);
 			const { attempts, tokenDigests, nonceDigests, checkoutKeys } = version >= 4
 				? selectAttemptsWithTokens(db, factoryId, catalog.currentVersion)
 				: { attempts: [], tokenDigests: new Map<string, string | null>(), nonceDigests: new Map<string, string | null>(), checkoutKeys: new Map<string, string>() };
@@ -2039,7 +2046,7 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 				definition: launchTarget,
 				headVersionError: headBound?.error,
 				currentVersionError: catalog.currentError,
-				managed: true,
+				managed: isActivelyManaged,
 				inputs: verifiedQueue,
 				attempts,
 				attemptTokenDigests: tokenDigests,
@@ -2294,7 +2301,7 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 				if (retained) bound_policies[boundVersion] = summarizeNodePolicies(retained);
 			}
 			return {
-				factory: summary(row, "managed", currentVersion),
+				factory: summary(row, isActivelyManaged ? "managed" : "unmanaged", currentVersion),
 				inspected_version: requestedVersion,
 				...(definition ? { definition } : {}),
 				...currentFields,
@@ -2385,7 +2392,7 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 				throw unmanagedFactoryError(row);
 			}
 			const { manager } = verifyEstablishedState(row, selectState(db, factoryId), selectManager(db, factoryId), hasAcceptedInputs(db, factoryId));
-			if (!manager) {
+			if (!manager || selectManagerRelease(db, factoryId, manager, version)) {
 				throw unmanagedFactoryError(row);
 			}
 			if (!authorityMatches(manager, authRecord)) {

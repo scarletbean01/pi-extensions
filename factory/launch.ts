@@ -77,6 +77,7 @@ import {
 	selectManagedRunByTaskId,
 	selectManagedRunsForCheckout,
 	selectManager,
+	selectManagerRelease,
 	classifyRestartRows,
 	lookupRestartReportForAttemptLaunch,
 	selectPendingRestartForInput,
@@ -159,7 +160,7 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 				"SELECT input_id, factory_id, reference, queue_position, bound_version, disposition, brief, brief_bytes, brief_digest, accepted_at, record_digest FROM factory_inputs WHERE factory_id = ? ORDER BY queue_position ASC",
 			).all(factoryId).map(decodeStoredInputRow);
 			const { state, manager } = verifyEstablishedState(factoryRow, selectState(ro, factoryId), selectManager(ro, factoryId), inputs.length > 0);
-			if (!manager) {
+			if (!manager || selectManagerRelease(ro, factoryId, manager, version)) {
 				throw unmanagedFactoryError(factoryRow);
 			}
 			if (!authorityMatches(manager, authRecord)) {
@@ -351,7 +352,7 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 					"SELECT input_id, factory_id, reference, queue_position, bound_version, disposition, brief, brief_bytes, brief_digest, accepted_at, record_digest FROM factory_inputs WHERE factory_id = ? ORDER BY queue_position ASC",
 				).all(factoryId).map(decodeStoredInputRow);
 				const { state, manager } = verifyEstablishedState(factoryRow, selectState(db, factoryId), selectManager(db, factoryId), inputs.length > 0);
-				if (!manager) {
+				if (!manager || selectManagerRelease(db, factoryId, manager, FACTORY_STORAGE_VERSION)) {
 					throw unmanagedFactoryError(factoryRow);
 				}
 				if (!authorityMatches(manager, liveAuth)) {
@@ -882,7 +883,7 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 					throw new Error("Factory name mismatch in run metadata at release gate");
 				}
 				const { manager } = verifyEstablishedState(factoryRow, selectState(db, factoryId), selectManager(db, factoryId), hasAcceptedInputs(db, factoryId));
-				if (!manager || !authorityMatches(manager, liveAuth)) {
+				if (!manager || selectManagerRelease(db, factoryId, manager, releaseSchema) || !authorityMatches(manager, liveAuth)) {
 					throw new Error(`Management authority mismatch at release gate for factory "${factoryRow.name}" (${factoryRow.factory_id})`);
 				}
 				const attemptRow = db.prepare(
@@ -1174,13 +1175,13 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 				try {
 					db.exec("BEGIN IMMEDIATE");
 					inTx = true;
-					assertLaunchStorageSchema(db, "launch failure recording");
+					const failureSchema = assertLaunchStorageSchema(db, "launch failure recording");
 					verifyCoordSchemaForRelease(db, coordPath);
 					const liveAuthority = requireAuthority(request.authority);
 					const failureFactory = db.prepare("SELECT factory_id, name, definition, digest FROM factories WHERE factory_id = ?").get(factoryId) as StoredFactory | undefined;
 					if (!failureFactory) throw new Error("Factory disappeared while recording launch failure");
 					const { manager: failureManager } = verifyEstablishedState(failureFactory, selectState(db, factoryId), selectManager(db, factoryId), hasAcceptedInputs(db, factoryId));
-					if (!failureManager || !authorityMatches(failureManager, liveAuthority)) throw new Error("Stale manager cannot record launch failure after takeover");
+					if (!failureManager || selectManagerRelease(db, factoryId, failureManager, failureSchema) || !authorityMatches(failureManager, liveAuthority)) throw new Error("Stale manager cannot record launch failure after takeover");
 					const attemptRow = db.prepare(
 						`SELECT attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state,
 							release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest
