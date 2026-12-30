@@ -861,9 +861,12 @@ export default function (pi: ExtensionAPI) {
 				}
 			}
 			const checkout = view.definition?.project_cwd ?? "unknown";
+			const queuedCount = view.capacity.queue_used;
 			const stopNote = view.stopped
 				? "This factory is currently stopped and will remain stopped after being added."
-				: "Queued and running work is untouched; a stopped factory remains stopped.";
+				: queuedCount > 0
+					? `The daemon will begin launching the ${queuedCount} queued input${queuedCount === 1 ? "" : "s"} automatically.`
+					: "The factory is active; the daemon will launch queued inputs automatically when submitted.";
 			const confirmed = await ctx.ui.confirm(
 				"Add factory to daemon?",
 				`Add ${factoryName} (${factoryId}) at ${view.factory.current_version} (checkout ${checkout}) to daemon management. ${managerNote}${stopNote}`,

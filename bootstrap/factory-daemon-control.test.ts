@@ -455,6 +455,37 @@ stopFactory({ path: ${JSON.stringify(stoppedSetup.statePath)} }, { action: "stop
 	};
 	assert.equal(deadStoppedStatus.factory.management, "managed");
 	assert.equal(deadStoppedStatus.factory.stopped, true);
+
+	// Active dead-manager factory with a queued input warns that the daemon will begin launching
+	// the queued input (and never says "remains stopped").
+	const deadQueued = stoppedSetup.ops({ action: "publish", name: "dead-queued", draft: commandDraft(stoppedSetup.f.cwd), sessionModel });
+	const queuedHolderPath = join(stoppedSetup.f.root, "dead-queued-holder.ts");
+	writeFileSync(queuedHolderPath, `
+import { createManagerAuthority } from ${JSON.stringify(join(REPO_ROOT, "factory/authority.ts"))};
+import { resumeFactory } from ${JSON.stringify(join(REPO_ROOT, "factory/management.ts"))};
+import { submitInput } from ${JSON.stringify(join(REPO_ROOT, "factory/admission.ts"))};
+const auth = createManagerAuthority({ pi_session_id: "dead-queued-session" });
+resumeFactory({
+  path: ${JSON.stringify(stoppedSetup.statePath)},
+  coordPath: ${JSON.stringify(stoppedSetup.coordinationPath)},
+  bootstrap: { prepareDefinition: () => { throw new Error("unused"); } },
+}, { action: "resume", factory_id: ${JSON.stringify(deadQueued.factory_id)}, authority: auth });
+submitInput({ path: ${JSON.stringify(stoppedSetup.statePath)} }, {
+  action: "submit",
+  factory_id: ${JSON.stringify(deadQueued.factory_id)},
+  reference: "queued-ref-1",
+  brief: "Run queued work",
+  authority: auth,
+});
+`);
+	const queuedHolder = spawnSync(process.execPath, [queuedHolderPath], { encoding: "utf8", timeout: 15_000 });
+	assert.equal(queuedHolder.status, 0, `queuedHolder stderr: ${queuedHolder.stderr}`);
+
+	const preDeadQueued = runCli(["add", "dead-queued"], stoppedSetup.env);
+	assert.equal(preDeadQueued.status, 2, `stderr: ${preDeadQueued.stderr}`);
+	assert.match(preDeadQueued.stderr, /replaces the dead previous manager/i);
+	assert.match(preDeadQueued.stderr, /will begin launching the 1 queued input automatically/i);
+	assert.doesNotMatch(preDeadQueued.stderr, /remains stopped/i);
 	await daemon.stop();
 });
 
