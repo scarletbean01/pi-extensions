@@ -2,7 +2,7 @@
 
 **What to build:** `pi-factory monitor` shows what `status` shows and refreshes in place. See the [spec](../spec.md) (user stories 58-60) and ADR 0021.
 
-**Blocked by:** 01. The daemon-down indicator needs 02.
+**Blocked by:** 01 and 02 (both integrated).
 
 **Status:** ready-for-agent
 
