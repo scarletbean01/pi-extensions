@@ -2861,7 +2861,7 @@ test("older-build refusal: deleting upgrades v12 to v13 atomically and exact-all
 		checkRollback.close();
 	}
 
-	// Confirmed delete upgrades v12 -> v14 in the same transaction as writing the deletion row
+	// Confirmed delete upgrades v12 -> v20 in the same transaction as writing the deletion row
 	const delRes = await f.open()({ action: "delete", factory_id: fac.factory_id, authority: auth, confirm: async () => true });
 	assert.equal(delRes.deleted, true);
 	const deletedDb = new DatabaseSync(f.dbPath, { readOnly: true });
@@ -2873,7 +2873,7 @@ test("older-build refusal: deleting upgrades v12 to v13 atomically and exact-all
 	} finally {
 		deletedDb.close();
 	}
-	assert.equal(storedVersion, 19);
+	assert.equal(storedVersion, 20);
 	assert.equal(deletionCount, 1);
 
 	// Prove the exact-allowlist version gates across all current readers refuse an unknown newer version (v21) instead of showing the factory as active
