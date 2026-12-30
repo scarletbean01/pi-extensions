@@ -834,11 +834,11 @@ test("storage upgrades v14/v15/v16 -> v17/v18 on explicit write only; read-only 
 	corrupt.close();
 	assert.throws(() => f.open()({ action: "inspect", factory_id: fac.factory_id }), new RegExp(MISSING_RESTART_TABLE_ERROR.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 
-	// Unsupported future version 19 fails closed (older-build refusal pattern)
+	// Unsupported future version 20 fails closed (older-build refusal pattern)
 	const future = new DatabaseSync(f.dbPath);
-	future.exec("PRAGMA user_version = 19;");
+	future.exec("PRAGMA user_version = 20;");
 	future.close();
-	assert.throws(() => f.open()({ action: "inspect", factory_id: fac.factory_id }), /unsupported.*19/i);
+	assert.throws(() => f.open()({ action: "inspect", factory_id: fac.factory_id }), /unsupported.*20/i);
 });
 
 test("superseded proven_not_released attempt followed by settled run and automatic restart stays valid with zero uncertainty", async t => {
