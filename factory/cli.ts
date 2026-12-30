@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { clipGraphText } from "../bootstrap/graph-view.ts";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -18,6 +19,7 @@ import {
 	type DaemonStatusInfo,
 } from "./daemon.ts";
 import {
+	FactoryStatusNotFoundError,
 	formatStatusDetail,
 	formatStatusList,
 	readFactoryStatusDetail,
@@ -57,14 +59,19 @@ function parseMonitorOptions(args: string[]): MonitorOptions | { help: true } | 
 	let target: string | undefined;
 	let showAll = false;
 	let intervalSeconds = 3;
+	let positionalOnly = false;
 	for (let i = 0; i < args.length; i += 1) {
 		const arg = args[i]!;
-		if (arg === "--help" || arg === "-h") return { help: true };
-		if (arg === "--all") {
+		if (!positionalOnly && arg === "--") {
+			positionalOnly = true;
+			continue;
+		}
+		if (!positionalOnly && (arg === "--help" || arg === "-h")) return { help: true };
+		if (!positionalOnly && arg === "--all") {
 			showAll = true;
 			continue;
 		}
-		if (arg === "--interval") {
+		if (!positionalOnly && arg === "--interval") {
 			const raw = args[i + 1];
 			if (raw === undefined || raw.startsWith("-")) return { error: "--interval requires a positive number of seconds." };
 			const value = Number(raw);
@@ -75,10 +82,11 @@ function parseMonitorOptions(args: string[]): MonitorOptions | { help: true } | 
 			i += 1;
 			continue;
 		}
-		if (arg.startsWith("-")) return { error: `Unexpected flag: ${arg}` };
+		if (!positionalOnly && arg.startsWith("-")) return { error: `Unexpected flag: ${arg}` };
 		if (target === undefined) target = arg;
 		else return { error: `Unexpected argument: ${arg}` };
 	}
+	if (target !== undefined && showAll) return { error: "--all cannot be combined with a factory target" };
 	return { target, showAll, intervalMs: Math.max(1, intervalSeconds * 1000) };
 }
 
@@ -89,10 +97,37 @@ function readStatusText(statePath: string, target: string | undefined, showAll: 
 		: formatStatusList(readFactoryStatusList(reader), { all: showAll });
 }
 
+function fitMonitorFrame(header: string, statusText: string, width: number, height: number): string {
+	const lines = [header, ...statusText.split("\n")].map(line => {
+		const fitted = clipGraphText(line, width);
+		if (fitted === line) return line;
+		return `${clipGraphText(line, Math.max(0, width - 1))}…`;
+	});
+	if (lines.length <= height) return lines.join("\n");
+	const truncation = clipGraphText("… output truncated; use status for full view …", width);
+	if (height <= 1) return truncation;
+	return [...lines.slice(0, height - 1), truncation].join("\n");
+}
+
+function readStatusForMonitor(statePath: string, options: MonitorOptions): string {
+	const width = Number.isFinite(process.stdout.columns) ? Math.max(4, process.stdout.columns) : 100;
+	return readStatusText(statePath, options.target, options.showAll, width);
+}
+
 async function runMonitor(statePath: string, options: MonitorOptions): Promise<number> {
 	if (!process.stdin.isTTY || !process.stdout.isTTY) {
 		process.stderr.write("pi-factory monitor requires an interactive terminal; use pi-factory status instead.\n");
 		return 2;
+	}
+	let initialStatus: string;
+	try {
+		initialStatus = readStatusForMonitor(statePath, options);
+	} catch (error) {
+		if (error instanceof FactoryStatusNotFoundError) {
+			process.stderr.write(`${error.message}\n`);
+			return 1;
+		}
+		initialStatus = `Status unavailable: ${error instanceof Error ? error.message : String(error)}`;
 	}
 	let stopping = false;
 	let wakeWait: (() => void) | undefined;
@@ -103,19 +138,26 @@ async function runMonitor(statePath: string, options: MonitorOptions): Promise<n
 	process.on("SIGINT", onSignal);
 	process.on("SIGTERM", onSignal);
 	process.on("SIGHUP", onSignal);
-	process.stdout.write("\u001b[?25l");
+	let alternateScreenEntered = false;
 	try {
+		process.stdout.write("\u001b[?1049h\u001b[?25l");
+		alternateScreenEntered = true;
 		while (!stopping) {
-			const width = Number.isFinite(process.stdout.columns) ? Math.max(4, process.stdout.columns) : 100;
-			let statusText: string;
-			try {
-				statusText = readStatusText(statePath, options.target, options.showAll, width);
-			} catch (error) {
-				statusText = `Status unavailable: ${error instanceof Error ? error.message : String(error)}`;
+			let statusText = initialStatus;
+			initialStatus = "";
+			if (!statusText) {
+				try {
+					statusText = readStatusForMonitor(statePath, options);
+				} catch (error) {
+					statusText = `Status unavailable: ${error instanceof Error ? error.message : String(error)}`;
+				}
 			}
-			const targetSuffix = options.target === undefined ? "all factories" : options.target;
+			const width = Number.isFinite(process.stdout.columns) ? Math.max(1, process.stdout.columns) : 80;
+			const height = Number.isFinite(process.stdout.rows) ? Math.max(1, process.stdout.rows) : 24;
 			const seconds = options.intervalMs / 1000;
-			process.stdout.write(`\u001b[2J\u001b[Hpi-factory monitor — ${targetSuffix} — refresh ${seconds}s — Ctrl-C to exit\n${statusText}\n`);
+			const header = `monitor ${seconds}s · Ctrl-C`;
+			const frame = fitMonitorFrame(header, statusText, width, height);
+			process.stdout.write(`\u001b[2J\u001b[H${frame}`);
 			await new Promise<void>(resolve => {
 				const timer = setTimeout(() => {
 					wakeWait = undefined;
@@ -133,7 +175,7 @@ async function runMonitor(statePath: string, options: MonitorOptions): Promise<n
 		process.off("SIGINT", onSignal);
 		process.off("SIGTERM", onSignal);
 		process.off("SIGHUP", onSignal);
-		process.stdout.write("\u001b[?25h\u001b[0m\n");
+		if (alternateScreenEntered) process.stdout.write("\u001b[?25h\u001b[0m\u001b[?1049l");
 	}
 }
 
@@ -159,7 +201,7 @@ async function main(argv: string[]): Promise<number> {
 		}
 		return runMonitor(resolveFactoryStatePath(process.env), options);
 	}
->>>>>>> c66180b (feat(factory): add read-only live monitor CLI)
+}
 
 function formatCommandError(error: unknown): { code: number; message: string } {
 	if (error instanceof DaemonDownError) {

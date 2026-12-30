@@ -355,6 +355,7 @@ Folder: `bootstrap/`
 | [factory-daemon-status.test.ts](bootstrap/factory-daemon-status.test.ts) | Plain-Node `pi-factory status` CLI tests (wrapper, list, detail, graph, queue, requests, attention, damaged/uncertain) |
 | [factory-daemon-control.test.ts](bootstrap/factory-daemon-control.test.ts) | Real `pi-factory serve` / `add` daemon control socket tests (permissions, confirmations, stopped preservation, live-manager refusal, down vs lost connection, worker and trust refusals) |
 | [factory-daemon-submit.test.ts](bootstrap/factory-daemon-submit.test.ts) | Real `pi-factory submit` / daemon unattended execution tests with executable fake `hc` on `PATH` (file/stdin preservation, idempotent receipts, Command node launch/settlement, watcher context isolation, daemon logs, multi-checkout, terminal cleanup behavior) |
+| [factory-daemon-monitor.test.ts](bootstrap/factory-daemon-monitor.test.ts) | Plain-Node `pi-factory monitor` process tests (refresh cadence, terminal restoration, list/detail width and height, retry, arguments) |
 | [factory-web-viewer-cards.test.ts](bootstrap/factory-web-viewer-cards.test.ts) | Factory cards and sidebar status |
 | [factory-web-viewer-deletion.test.ts](bootstrap/factory-web-viewer-deletion.test.ts) | Deleted and damaged factories |
 | [factory-web-viewer-queue.test.ts](bootstrap/factory-web-viewer-queue.test.ts) | Queue and receipts |

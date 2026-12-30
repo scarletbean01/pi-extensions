@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createManagerAuthority, factoryOperations, revokeManagerAuthority } from "../factory/operations.ts";
+import { createRequest, directionProcess, inTransaction, openRequestDatabase } from "./factory-requests.ts";
 import type { GenerateRequest } from "./lifecycle.ts";
+import { atomicJson, readyPath } from "./session-store.ts";
 import { serviceFixture } from "./test-support/chain-fixture.ts";
 import { assertStateDirUnchanged, snapshotStateDir } from "./test-support/factory-viewer-fixture.ts";
 
@@ -32,52 +34,111 @@ function runCli(args: string[], env: NodeJS.ProcessEnv) {
 	return spawnSync(PI_FACTORY_BIN, args, { encoding: "utf8", env, timeout: 30_000 });
 }
 
-function runInPty(args: string[], env: NodeJS.ProcessEnv, seconds = 0.4, columns = 28) {
+function firstScreenFrame(output: string): string {
+	const marker = "\u001b[2J\u001b[H";
+	const start = output.indexOf(marker);
+	assert.notEqual(start, -1, "monitor must redraw its screen");
+	const contentStart = start + marker.length;
+	const nextFrame = output.indexOf(marker, contentStart);
+	const restore = output.indexOf("\u001b[?25h", contentStart);
+	const end = [nextFrame, restore].filter(value => value !== -1).reduce((left, right) => Math.min(left, right), output.length);
+	return output.slice(contentStart, end).replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "").replace(/\r/g, "");
+}
+
+function assertPtyRestored(output: string, exitCode = 0): void {
+	assert.match(output, new RegExp(`__PTY_EXIT__=${exitCode}(?:\\n|$)`), output);
+	assert.match(output, /__PTY_RESTORED__=True/);
+	assert.match(output, /__ALT_RESTORED__=True/);
+	assert.match(output, /__CURSOR_RESTORED__=True/);
+}
+
+function assertLinesFit(frame: string, columns: number): void {
+	for (const [index, line] of frame.split("\n").entries()) {
+		assert.ok([...line].length <= columns, `line ${index + 1} exceeds ${columns} columns (${[...line].length}): ${line}`);
+	}
+}
+
+function runInPty(args: string[], env: NodeJS.ProcessEnv, seconds = 0.4, columns = 28, rows = 24) {
 	const python = String.raw`
-import fcntl, os, select, struct, sys, termios, time
+import fcntl, json, os, select, signal, struct, sys, termios, time
 pid, fd = os.forkpty()
 if pid == 0:
-    os.execve(sys.argv[1], [sys.argv[1], *sys.argv[4:]], os.environ.copy())
-fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, int(sys.argv[3]), 0, 0))
+    os.execve(sys.argv[1], [sys.argv[1], *sys.argv[5:]], os.environ.copy())
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", int(sys.argv[4]), int(sys.argv[3]), 0, 0))
 before = termios.tcgetattr(fd)
 out = bytearray()
-startup_deadline = time.monotonic() + 5
-while b"\x1b[?25l" not in out and time.monotonic() < startup_deadline:
-    ready, _, _ = select.select([fd], [], [], 0.1)
-    if ready:
-        try: out.extend(os.read(fd, 65536))
-        except OSError: break
-deadline = time.monotonic() + float(os.environ.get("PI_FACTORY_TEST_PTY_SECONDS", "0.4"))
-while time.monotonic() < deadline:
-    ready, _, _ = select.select([fd], [], [], max(0, deadline - time.monotonic()))
-    if ready:
-        try: out.extend(os.read(fd, 65536))
-        except OSError: break
-os.write(fd, b"\x03")
-end = time.monotonic() + 2
+frame_times = []
 status = None
-while time.monotonic() < end:
+interrupt_at = None
+repaired = False
+repair_source = os.environ.get("PI_FACTORY_TEST_REPAIR_FROM")
+repair_target = os.environ.get("PI_FACTORY_TEST_REPAIR_TARGET")
+
+def receive(wait):
+    global repaired
+    ready, _, _ = select.select([fd], [], [], wait)
+    if not ready: return False
+    try: chunk = os.read(fd, 65536)
+    except OSError: return False
+    if not chunk: return False
+    out.extend(chunk)
+    count = out.count(b"\x1b[2J")
+    while len(frame_times) < count: frame_times.append(time.monotonic())
+    if not repaired and repair_source and repair_target and b"Status unavailable:" in out:
+        import shutil
+        shutil.copyfile(repair_source, repair_target)
+        repaired = True
+    return True
+
+def poll_exit():
+    global status
+    if status is not None: return
     try:
-        got, status = os.waitpid(pid, os.WNOHANG)
+        got, observed = os.waitpid(pid, os.WNOHANG)
+        if got: status = observed
     except ChildProcessError:
-        break
-    if got: break
-    ready, _, _ = select.select([fd], [], [], 0.05)
-    if ready:
-        try: out.extend(os.read(fd, 65536))
+        status = 0
+
+startup_deadline = time.monotonic() + 5
+while b"\x1b[?1049h" not in out and time.monotonic() < startup_deadline:
+    receive(0.05)
+    poll_exit()
+    if status is not None: break
+started = b"\x1b[?1049h" in out
+if started and status is None:
+    deadline = time.monotonic() + float(sys.argv[2])
+    while time.monotonic() < deadline and status is None:
+        receive(min(0.05, max(0, deadline - time.monotonic())))
+        poll_exit()
+    if status is None:
+        interrupt_at = time.monotonic()
+        try: os.killpg(pid, signal.SIGINT)
         except OSError: pass
+end = time.monotonic() + 3
+while status is None and time.monotonic() < end:
+    receive(0.05)
+    poll_exit()
 if status is None:
     os.kill(pid, 9)
     _, status = os.waitpid(pid, 0)
+quiet_deadline = time.monotonic() + 0.2
+while time.monotonic() < quiet_deadline:
+    if receive(0.05): quiet_deadline = time.monotonic() + 0.2
+    else: break
 after = termios.tcgetattr(fd)
 print(out.decode("utf-8", "replace"), end="")
 print("\n__PTY_EXIT__=" + str(os.waitstatus_to_exitcode(status)))
 print("__PTY_RESTORED__=" + str(before == after))
+print("__ALT_RESTORED__=" + str(b"\x1b[?1049l" in out))
+print("__CURSOR_RESTORED__=" + str(b"\x1b[?25h" in out))
+print("__FRAME_TIMES__=" + json.dumps(frame_times))
+print("__REPAIRED__=" + str(repaired))
+print("__PTY_INTERRUPT_MS__=" + (str(round((time.monotonic() - interrupt_at) * 1000)) if interrupt_at is not None else "not-sent"))
 `;
-	return spawnSync("python3", ["-c", python, PI_FACTORY_BIN, String(seconds), String(columns), ...args], {
+	return spawnSync("python3", ["-c", python, PI_FACTORY_BIN, String(seconds), String(columns), String(rows), ...args], {
 		encoding: "utf8",
-		env: { ...env, PI_FACTORY_TEST_PTY_SECONDS: String(seconds) },
-		timeout: 10_000,
+		env,
+		timeout: 15_000,
 	});
 }
 
@@ -101,12 +162,12 @@ test("pi-factory monitor refreshes status in place and restores the terminal on 
 		assert.equal(status.status, 0, `stderr: ${status.stderr}`);
 		const monitor = runInPty(["monitor", "--interval", "0.1"], env, 0.45);
 		assert.equal(monitor.status, 0, `stderr: ${monitor.stderr}`);
-		assert.match(monitor.stdout, /refresh 0\.1s/);
+		assert.match(monitor.stdout, /monitor 0\.1s/);
 		assert.ok((monitor.stdout.match(/No factories published\./g) ?? []).length >= 2, monitor.stdout);
-		assert.match(monitor.stdout, /__PTY_EXIT__=0/);
-		assert.match(monitor.stdout, /__PTY_RESTORED__=True/);
+		assertPtyRestored(monitor.stdout);
 		assert.ok(monitor.stdout.includes("\u001b[?25l"));
 		assert.ok(monitor.stdout.includes("\u001b[?25h"));
+		assert.ok((JSON.parse(/__FRAME_TIMES__=(\[[^\n]*\])/.exec(monitor.stdout)?.[1] ?? "[]") as number[]).length >= 2);
 		assertStateDirUnchanged(root, before, "monitor refresh");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
@@ -123,7 +184,12 @@ test("pi-factory monitor keeps status detail content and uses a narrow Run graph
 		topology: "graph",
 		task: "Narrow terminal monitor",
 		agents: [
-			{ node_id: "build", persona: "builder", sub_task: "Implement" },
+			{
+				node_id: "build",
+				persona: "builder",
+				sub_task: "Implement",
+				intervention: { choices: [{ choice_id: "keep", label: "Keep the current design and proceed with the implementation" }] },
+			},
 			{ node_id: "check", persona: "reviewer", sub_task: "Review", depends_on: ["build"] },
 		],
 	};
@@ -131,7 +197,55 @@ test("pi-factory monitor keeps status detail content and uses a narrow Run graph
 	const authority = createManagerAuthority({ pi_session_id: "monitor-detail-session" });
 	ops({ action: "resume", factory_id: published.factory_id, authority });
 	ops({ action: "submit", factory_id: published.factory_id, authority, reference: "mon-ref", brief: "Please implement and review." });
-	await ops({ action: "launch", factory_id: published.factory_id, authority });
+	const run = await ops({ action: "launch", factory_id: published.factory_id, authority });
+	const buildEntry = run.manifest.pane_manifest.find(entry => entry.node_id === "build")!;
+	const processIdentity = directionProcess(process.pid);
+	const readiness = {
+		version: 2 as const,
+		task_id: run.task_id,
+		token: run.manifest.token,
+		instance_id: buildEntry.instance_id,
+		session_id: `sess-${buildEntry.instance_id}`,
+		direction_incarnation: "inc-monitor-1",
+		pid: process.pid,
+		start_time: processIdentity.start,
+		recorded_at: new Date().toISOString(),
+	};
+	atomicJson(readyPath(run.manifest.session_dir, buildEntry.instance_id), readiness);
+	atomicJson(join(run.manifest.session_dir, `${buildEntry.instance_id}.progress.json`), {
+		token: run.manifest.token,
+		state: "working",
+		attempt_id: buildEntry.attempt_id,
+		updated_at: Date.now(),
+		started_at: Date.now(),
+	});
+	const requestDb = openRequestDatabase(statePath);
+	try {
+		inTransaction(requestDb, () => {
+			createRequest(requestDb, {
+				factory_id: published.factory_id,
+				input_id: run.input_id,
+				attempt_id: run.attempt_id,
+				task_id: run.task_id,
+				node_id: "build",
+				node_attempt_id: buildEntry.instance_id,
+				question: `Should we retain this proposed design? ${"Please review the important compatibility and migration details carefully. ".repeat(4)}`,
+				reason: "The external API could change for downstream callers.",
+				evidence: [`Evidence: ${"several existing callers depend on this API contract. ".repeat(4)}`],
+				choices: ["keep"],
+				recommendation: { choice_id: "keep", rationale: "Avoid a breaking change." },
+			}, {
+				instance_id: buildEntry.instance_id,
+				run_token: run.manifest.token,
+				session_id: readiness.session_id,
+				incarnation: readiness.direction_incarnation,
+				pid: readiness.pid,
+				...processIdentity,
+			});
+		});
+	} finally {
+		requestDb.close();
+	}
 	revokeManagerAuthority(authority);
 
 	const env = makeEnv(f.root);
@@ -142,40 +256,104 @@ test("pi-factory monitor keeps status detail content and uses a narrow Run graph
 	const before = snapshotStateDir(f.root);
 	const status = runCli(["status", "monitor-detail"], env);
 	assert.equal(status.status, 0, `stderr: ${status.stderr}`);
-	const monitor = runInPty(["monitor", "monitor-detail", "--interval", "0.1"], env, 0.1, 28);
+	const monitor = runInPty(["monitor", "monitor-detail", "--interval", "0.1"], env, 0.25, 28, 40);
 	assert.equal(monitor.status, 0, `stderr: ${monitor.stderr}`);
-	const normalized = monitor.stdout.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, "").replace(/\r/g, "");
-	const statusTextWithoutGraph = status.stdout.split("Run graph:")[0]!.trim();
-	assert.ok(normalized.includes(statusTextWithoutGraph), `monitor lost status detail:\n${normalized}`);
+	assertPtyRestored(monitor.stdout);
+	const detailFrame = firstScreenFrame(monitor.stdout);
+	assertLinesFit(detailFrame, 28);
+	assert.match(detailFrame, /Queue:/);
+	assert.match(detailFrame, /Run graph:/);
+	assert.match(detailFrame, /Nodes:/);
+	assert.match(detailFrame, /Pending direction requests:/);
+	assert.match(detailFrame, /Question: Should we ret/);
+	assert.match(detailFrame, /build/);
+	assert.match(detailFrame, /check/);
 	const listStatus = runCli(["status"], env);
 	assert.equal(listStatus.status, 0, `stderr: ${listStatus.stderr}`);
-	const listMonitor = runInPty(["monitor", "--interval", "0.1"], env, 0.1, 28);
+	const listMonitor = runInPty(["monitor", "--interval", "0.1"], env, 0.25, 28, 40);
 	assert.equal(listMonitor.status, 0, `stderr: ${listMonitor.stderr}`);
-	const normalizedListMonitor = listMonitor.stdout.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, "").replace(/\r/g, "");
-	assert.ok(normalizedListMonitor.includes(listStatus.stdout.trim()), `monitor list differs from status:\n${normalizedListMonitor}`);
-	assert.match(normalized, /Queue:/);
-	assert.match(normalized, /Run graph:/);
-	assert.match(normalized, /Nodes:/);
-	assert.match(normalized, /build/);
-	assert.match(normalized, /check/);
-	const graph = /Run graph:\n([\s\S]*?)\nNodes:/.exec(normalized)?.[1];
-	assert.ok(graph, normalized);
-	assert.ok(graph.split("\n").every(line => [...line].length <= 28), `graph exceeded 28 columns:\n${graph}`);
+	assertPtyRestored(listMonitor.stdout);
+	const listFrame = firstScreenFrame(listMonitor.stdout);
+	assertLinesFit(listFrame, 28);
+	assert.match(listFrame, /monitor-detail/);
+	const shortScreen = runInPty(["monitor", "monitor-detail", "--interval", "0.1"], env, 0.1, 28, 8);
+	assert.equal(shortScreen.status, 0, `stderr: ${shortScreen.stderr}`);
+	assertPtyRestored(shortScreen.stdout);
+	const shortFrame = firstScreenFrame(shortScreen.stdout);
+	assertLinesFit(shortFrame, 28);
+	assert.equal(shortFrame.split("\n").length, 8, shortFrame);
+	assert.match(shortFrame, /truncated/i);
 	assertStateDirUnchanged(f.root, before, "monitor detail refresh");
 });
 
-test("pi-factory monitor uses a 3-second default refresh", () => {
+test("pi-factory monitor refreshes at the actual 3-second default cadence and stops promptly on Ctrl-C", () => {
 	const root = mkdtempSync(join(tmpdir(), "pi-factory-monitor-default-"));
 	try {
-		const startedAt = Date.now();
-		const result = runInPty(["monitor"], makeEnv(root), 0.1);
-		assert.ok(Date.now() - startedAt < 2_000, `Ctrl-C did not stop promptly (${Date.now() - startedAt}ms)`);
+		const result = runInPty(["monitor"], makeEnv(root), 3.25, 40, 24);
 		assert.equal(result.status, 0, `stderr: ${result.stderr}`);
-		assert.match(result.stdout, /refresh 3s/);
-		assert.match(result.stdout, /__PTY_EXIT__=0/, result.stdout);
+		assertPtyRestored(result.stdout);
+		const frames = JSON.parse(/__FRAME_TIMES__=(\[[^\n]*\])/.exec(result.stdout)?.[1] ?? "[]") as number[];
+		assert.ok(frames.length >= 2, `expected two refresh frames, got ${frames.length}: ${result.stdout}`);
+		const cadenceSeconds = frames[1]! - frames[0]!;
+		assert.ok(cadenceSeconds >= 2.7 && cadenceSeconds <= 4.2, `expected ~3-second cadence, got ${cadenceSeconds}s`);
+		const interruptMs = Number(/__PTY_INTERRUPT_MS__=(\d+)/.exec(result.stdout)?.[1]);
+		assert.ok(Number.isFinite(interruptMs) && interruptMs < 500, `Ctrl-C exit took ${interruptMs}ms`);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
+});
+
+test("pi-factory monitor matches status --all and -- parsing and fails unknown factories on the initial read", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-factory-monitor-args-"));
+	try {
+		const env = makeEnv(root);
+		const allWithTarget = runCli(["monitor", "missing", "--all"], env);
+		assert.notEqual(allWithTarget.status, 0);
+		assert.match(allWithTarget.stderr, /--all cannot be combined with a factory target/);
+		const unknown = runInPty(["monitor", "not-published"], env, 0.1);
+		assert.equal(unknown.status, 0, `stderr: ${unknown.stderr}`);
+		assert.match(unknown.stdout, /Factory not found: not-published/);
+		assert.match(unknown.stdout, /__PTY_EXIT__=1/);
+		assert.match(unknown.stdout, /__PTY_RESTORED__=True/);
+		assert.match(unknown.stdout, /__ALT_RESTORED__=False/);
+		const positionalFlag = runInPty(["monitor", "--", "--all"], env, 0.1);
+		assert.match(positionalFlag.stdout, /Factory not found: --all/);
+		assert.match(positionalFlag.stdout, /__PTY_EXIT__=1/);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("pi-factory monitor retries a temporary stored-status read failure", { timeout: 60_000 }, t => {
+	const f = serviceFixture(t, ["builder"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const ops = factoryOperations(statePath, f.service, { coordinationPath: join(f.root, "factory-coordination.sqlite") });
+	ops({
+		action: "publish",
+		name: "temporary-recovery",
+		draft: {
+			project_cwd: f.cwd,
+			topology: "graph",
+			task: "Recover monitor reads",
+			agents: [{ node_id: "build", persona: "builder", sub_task: "Work" }],
+		},
+		sessionModel,
+	});
+	const goodStore = join(f.root, "good-factories.sqlite");
+	copyFileSync(statePath, goodStore);
+	const temporarilyBrokenStore = join(f.root, "temporarily-broken.sqlite");
+	writeFileSync(temporarilyBrokenStore, "temporarily unreadable store");
+	const env = makeEnv(f.root);
+	env.FACTORY_STATE_PATH = temporarilyBrokenStore;
+	env.PI_FACTORY_TEST_REPAIR_FROM = goodStore;
+	env.PI_FACTORY_TEST_REPAIR_TARGET = temporarilyBrokenStore;
+	const monitor = runInPty(["monitor", "--interval", "0.1"], env, 0.45, 40, 24);
+	assert.equal(monitor.status, 0, `stderr: ${monitor.stderr}`);
+	assertPtyRestored(monitor.stdout);
+	assert.match(monitor.stdout, /Status unavailable:/);
+	assert.match(monitor.stdout, /temporary-recovery/);
+	assert.match(monitor.stdout, /__REPAIRED__=True/);
+	assert.deepEqual(readFileSync(temporarilyBrokenStore), readFileSync(goodStore));
 });
 
 test("pi-factory monitor refuses non-terminal output and points to status without changing storage", () => {
