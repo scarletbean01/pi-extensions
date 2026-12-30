@@ -12,6 +12,8 @@ An admitted, released, still-working attempt gives a question, reason, optional 
 ## Answering (`/factory respond <factory-id> <request-id>`)
 The managing Pi session is alerted when a request appears, `/factory requests <factory-id>` lists every request with durable state, and `inspect` returns `requests` and lists pending ones under `attention`, so a missed alert hides nothing. A person selects one presented choice or explicitly declines, optionally adding guidance; guidance alone is not a response. A decline permits only work the assignment and plan already authorize. Only the current managing session's authority can respond; the agent has no tool to answer. The response is recorded once: an identical retry returns the saved outcome and a changed response is rejected. The responder is recorded as the manager session identity.
 
+For a daemon-managed factory, `pi-factory status <factory>` (or `status <factory> --json`) shows pending request IDs, questions, evidence and choice IDs. Answer with `pi-factory respond <factory> <request-id> <choice-id>` or replace the choice ID with `--decline` for an ordinary request. Use `--guidance <text>` to add optional guidance. Confirm in a terminal or pass `--yes` when scripting. `respond` and `/factory respond` both refuse requests that are no longer pending, including ones with a recorded response; use status to check whether it was consumed before retrying an unclear command outcome. The underlying record operation remains idempotent.
+
 ## Recorded versus consumed
 `response_recorded` is the manager's saved answer. The waiting attempt records its consumption claim before its tool call returns, so a duplicate wake cannot start a turn. `route_binding`, `verdict`, and `admissions` are separate: selecting a routing choice does not record a verdict, and a verdict doesn't prove that a destination started.
 
@@ -29,7 +31,9 @@ Answer with `/factory respond <factory-id> <request-id>`:
 - **Take over the work manually:** confirm the exact request. This records your intention to continue outside the run; it does not authorize work on an occupied checkout or take over factory management.
 - **Discard the escalation:** confirm the exact request to dismiss it. This does not discard the old input, change its recorded outcome, cancel any work, or free a hold.
 
-A repeated identical response returns the saved result. A changed choice or changed retry brief is rejected. Escalation answers have no worker consumption or wake-up stage.
+For a daemon-managed factory, use `pi-factory respond <factory> <request-id> retry --file <path>` or pipe the brief to `pi-factory respond <factory> <request-id> retry --file - --yes`. The brief is read as UTF-8 and retained unchanged. Use `takeover` or `discard` instead of `retry` to record either of the other decisions, without a file. Exhaustion does not offer `--decline` or accept `--guidance`.
+
+At the record-operation level, a repeated identical response returns the saved result and a changed choice or retry brief is rejected. The commands only accept pending requests. Escalation answers have no worker consumption or wake-up stage.
 
 ## Cancellation and failure
 A factory-managed loop with a dead parked agent and an unclaimed feedback edge is reported as needing attention. Read-only status does not finalize it on the dispatcher’s behalf. It stays pending until explicitly cancelled; inspection does not release its holds or revive its agents. Standalone Bootstrap status retains its existing reconciliation behaviour.

@@ -5,6 +5,7 @@ import { clipGraphText, renderGraph } from "../bootstrap/graph-view.ts";
 import { dirname, resolve } from "node:path";
 import { setTimeout as delay, setImmediate as yieldToSignals } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { parseArgs, type ParseArgsConfig } from "node:util";
 import {
 	DAEMON_EXIT_CODES,
 	DEFAULT_RETRY_REQUEST_TIMEOUT_MS,
@@ -18,6 +19,7 @@ import {
 	resolveFactoryStatePath,
 	runDaemonServe,
 	sendDaemonRequest,
+	type DaemonRequest,
 	type DaemonResponse,
 	type DaemonStatusInfo,
 } from "./daemon.ts";
@@ -55,6 +57,8 @@ function usage(): string {
 		"  pi-factory cancel <factory> [--yes]",
 		"  pi-factory retry <factory> <input-id> <previous-attempt-id> [--yes]",
 		"  pi-factory submit <factory> [reference] [--file <path>] [--reference <ref>] [--json]",
+		"  pi-factory respond <factory> <request-id> (<choice-id> | --decline) [--guidance <text>] [--file <path|->] [--yes]",
+		"  pi-factory clear <factory> --reason <text> --evidence <text> --acknowledge-unknown-effects [--yes]",
 	].join("\n");
 }
 
@@ -152,19 +156,22 @@ async function runConfirmedDaemonCommand(
 	args: string[],
 	yes: boolean,
 	confirmedTimeoutMs?: number,
+	answers?: DaemonRequest["answers"],
 ): Promise<number> {
 	if (isBootstrapWorkerSession(process.env)) {
 		process.stderr.write(`Refusing to run changing command "${action}" from inside a Bootstrap worker session.\n`);
 		return DAEMON_EXIT_CODES.error;
 	}
 	const socketPath = resolveDaemonSocketPath(process.env);
-	let res = await sendDaemonRequest(socketPath, {
-		action,
-		args,
-		confirmed: false,
-	});
+	const request = { action, args, answers };
+	let res = await sendDaemonRequest(socketPath, { ...request, confirmed: false });
 	for (let attempt = 0; !res.ok && res.confirmation_required; attempt++) {
-		const prompt = res.confirmation_required;
+		const rawPrompt = res.confirmation_required;
+		const prompt = {
+			...rawPrompt,
+			title: stripTerminalControl(rawPrompt.title),
+			message: rawPrompt.message.split("\n").map(stripTerminalControl).join("\n"),
+		};
 		if (yes) {
 			if (attempt > 0) {
 				process.stderr.write(`${prompt.title}\n${prompt.message}\n`);
@@ -172,8 +179,7 @@ async function runConfirmedDaemonCommand(
 				return DAEMON_EXIT_CODES.usage;
 			}
 			res = await sendDaemonRequest(socketPath, {
-				action,
-				args,
+				...request,
 				confirmed: true,
 				confirmation_digest: prompt.digest,
 			}, confirmedTimeoutMs);
@@ -197,8 +203,7 @@ async function runConfirmedDaemonCommand(
 			return DAEMON_EXIT_CODES.error;
 		}
 		res = await sendDaemonRequest(socketPath, {
-			action,
-			args,
+			...request,
 			confirmed: true,
 			confirmation_digest: prompt.digest,
 		}, confirmedTimeoutMs);
@@ -209,7 +214,7 @@ async function runConfirmedDaemonCommand(
 		return DAEMON_EXIT_CODES.error;
 	}
 	writeMessages(res.messages, process.stderr);
-	if (res.data !== undefined) {
+	if (res.data !== undefined && action !== "respond" && action !== "clear") {
 		process.stdout.write(`${JSON.stringify(res.data, null, 2)}\n`);
 	} else if (res.messages.length > 0) {
 		for (const msg of res.messages) {
@@ -986,6 +991,54 @@ async function runSubmit(rest: string[]): Promise<number> {
 	return DAEMON_EXIT_CODES.ok;
 }
 
+async function runDecision(action: "respond" | "clear", args: string[]): Promise<number> {
+	const invalid = (message: string) => {
+		process.stderr.write(`${message}\n${usage()}\n`);
+		return DAEMON_EXIT_CODES.usage;
+	};
+	const options: ParseArgsConfig["options"] = {
+		help: { type: "boolean", short: "h" },
+		yes: { type: "boolean", short: "y" },
+		...(action === "respond" ? {
+			decline: { type: "boolean" }, guidance: { type: "string" }, file: { type: "string", short: "f" },
+		} : {
+			reason: { type: "string" }, evidence: { type: "string" }, "acknowledge-unknown-effects": { type: "boolean" },
+		}),
+	};
+	let parsed;
+	try {
+		parsed = parseArgs({ args, options, allowPositionals: true });
+	} catch (error) {
+		return invalid(error instanceof Error ? error.message : String(error));
+	}
+	const { values, positionals } = parsed;
+	if (values.help) {
+		process.stdout.write(`${usage()}\n`);
+		return DAEMON_EXIT_CODES.ok;
+	}
+	const [target, requestId, choiceId] = positionals;
+	if (action === "clear") {
+		if (!target || positionals.length !== 1) return invalid("Clear requires exactly one factory target.");
+		if (typeof values.reason !== "string" || !values.reason.trim() || typeof values.evidence !== "string" || !values.evidence.trim()) return invalid("Clear requires both --reason and --evidence.");
+		if (!values["acknowledge-unknown-effects"]) return invalid("Clear requires --acknowledge-unknown-effects; --yes does not acknowledge unknown past effects.");
+		return runConfirmedDaemonCommand(action, [target], values.yes === true, {
+			reason: values.reason, evidence: values.evidence, acknowledged_unknown_effects: true,
+		});
+	}
+	if (!target || !requestId || (values.decline ? positionals.length !== 2 : positionals.length !== 3 || !choiceId)) {
+		return invalid("Respond requires a factory, request ID, and either a choice ID or --decline.");
+	}
+	if (values.file === "") return invalid("--file path cannot be empty.");
+	if (isBootstrapWorkerSession(process.env)) {
+		process.stderr.write('Refusing to run changing command "respond" from inside a Bootstrap worker session.\n');
+		return DAEMON_EXIT_CODES.error;
+	}
+	const brief = typeof values.file === "string" ? await readSubmitBrief(values.file) : undefined;
+	return runConfirmedDaemonCommand(action, [target, requestId], values.yes === true, {
+		choice_id: choiceId, decline: values.decline, guidance: values.guidance, brief,
+	});
+}
+
 async function main(argv: string[]): Promise<number> {
 	const [subcommand, ...rest] = argv;
 	if (!subcommand || subcommand === "--help" || subcommand === "-h") {
@@ -1013,6 +1066,7 @@ async function main(argv: string[]): Promise<number> {
 	if (subcommand === "cancel") return runCancel(rest);
 	if (subcommand === "retry") return runRetry(rest);
 	if (subcommand === "submit") return runSubmit(rest);
+	if (subcommand === "respond" || subcommand === "clear") return runDecision(subcommand, rest);
 	process.stderr.write(`Unknown subcommand: ${subcommand}\n${usage()}\n`);
 	return DAEMON_EXIT_CODES.usage;
 }

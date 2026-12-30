@@ -886,7 +886,18 @@ export default function (pi: ExtensionAPI) {
 	let completionCache: { expiresAt: number; entries: Array<{ factory_id: string; name: string; current_version?: string; management?: string; deleted?: boolean }>; fallback?: boolean } | undefined;
 	const invalidateCompletionCache = () => { completionCache = undefined; };
 
-	type FactoryCommandOptions = { watchCtx?: ExtensionContext };
+	type FactoryCommandOptions = { watchCtx?: ExtensionContext; controlRequest?: DaemonRequest };
+	const controlText = (req: DaemonRequest, key: string): string | undefined => {
+		const value = req.answers?.[key];
+		if (value === undefined) return undefined;
+		if (typeof value !== "string") throw new Error(`Control request ${key} must be text`);
+		return value;
+	};
+	const requireControlText = (req: DaemonRequest, key: string): string => {
+		const value = controlText(req, key);
+		if (!value?.trim()) throw new Error(`Control request requires non-empty ${key} text`);
+		return value;
+	};
 	const executeFactoryCommand = async (tokens: string[], ctx: ExtensionContext, options: FactoryCommandOptions = {}): Promise<unknown> => {
 		assertFactoryStoreConfigured();
 		const [action, ...rest] = tokens;
@@ -1004,7 +1015,9 @@ export default function (pi: ExtensionAPI) {
 			},
 			setStatus() { /* daemon control requests never mutate interactive status lines */ },
 			async confirm(title: string, message: string): Promise<boolean> {
-				const digest = confirmationDigest({ title, message });
+				const kind = req.action === "clear" || req.action === "respond"
+					? JSON.stringify([req.action, req.args, req.answers]) : undefined;
+				const digest = confirmationDigest({ title, message, kind });
 				if (req.confirmed === true && req.confirmation_digest === digest) {
 					return true;
 				}
@@ -1171,6 +1184,7 @@ export default function (pi: ExtensionAPI) {
 		try {
 			const data = await executeFactoryCommand([req.action, ...args], controlCtx, {
 				watchCtx: daemonWatchCtx,
+				controlRequest: req,
 			});
 			return {
 				id: req.id,
@@ -1678,13 +1692,23 @@ export default function (pi: ExtensionAPI) {
 						}
 						throw new Error("No released run holds this factory's capacity");
 					}
-					// Every statement is collected from the human here, after the exact target is shown; a structured tool has no way to supply them.
+					const control = options.controlRequest;
+					const clearance = control ? {
+						reason: requireControlText(control, "reason"),
+						evidence: requireControlText(control, "evidence"),
+						acknowledged_unknown_effects: true as const,
+					} : undefined;
+					if (control && control.answers?.acknowledged_unknown_effects !== true) {
+						throw new Error("Clearance requires --acknowledge-unknown-effects: the original run may have changed the checkout in ways that are not recorded, and clearing does not resolve them.");
+					}
 					const result = await factory({
 						action: "clear_hold", factory_id: factoryId, input_id: held.input_id, attempt_id: held.attempt_id, task_id: held.task_id, authority,
 						assertAuthority: () => assertLiveAuthority(ctx, authority, capturedBinding),
 						confirm: async target => {
-							const confirmed = await ctx.ui.confirm("Clear uncertain capacity hold?", `Factory ${factoryName} (${factoryId}), input ${target.input_id}, attempt ${target.attempt_id}, run ${target.task_id}, version ${target.bound_version}, checkout ${target.canonical_checkout}. Holds taken: factory ${target.holds.factory_held_at}, checkout ${target.holds.checkout_held_at}. Missing or contradictory: ${target.missing_or_contradictory.join("; ")}. ${target.missing_or_contradictory.some(item => /liveness cannot be determined/.test(item)) ? "WARNING: the worker's liveness could not be determined; verify its process is not running before confirming. " : ""}${target.action} ${target.consequences}`);
+							const acknowledgement = clearance ? " The original run may have left unrecorded changes; this clearance does not resolve those effects." : "";
+							const confirmed = await ctx.ui.confirm("Clear uncertain capacity hold?", `Factory ${factoryName} (${factoryId}), input ${target.input_id}, attempt ${target.attempt_id}, run ${target.task_id}, version ${target.bound_version}, checkout ${target.canonical_checkout}. Holds taken: factory ${target.holds.factory_held_at}, checkout ${target.holds.checkout_held_at}. Missing or contradictory: ${target.missing_or_contradictory.join("; ")}. ${target.missing_or_contradictory.some(item => /liveness cannot be determined/.test(item)) ? "WARNING: the worker's liveness could not be determined; verify its process is not running before confirming. " : ""}${target.action} ${target.consequences}${acknowledgement}`);
 							if (!confirmed) return undefined;
+							if (clearance) return clearance;
 							const reason = await ctx.ui.input("Reason for clearing this hold", "why is clearing safe now");
 							if (!reason?.trim()) return undefined;
 							const evidence = await ctx.ui.input("Evidence that the original work cannot resume", "for example: process stopped, host rebooted and checkout verified");
@@ -2018,7 +2042,23 @@ export default function (pi: ExtensionAPI) {
 					const context = [`Factory: ${factoryName} (${factoryId})`, `${item.node_id} asks: ${item.question}`, `Reason: ${item.reason}`, ...(item.risk_lane ? [`Risk lane: ${formatRiskLaneSummary(item.risk_lane)}`] : []), ...(item.evidence.length ? [`Evidence: ${item.evidence.join("; ")}`] : []), ...(item.recommendation ? [`Recommendation: ${item.recommendation.choice_id}${item.recommendation.rationale ? ` (${item.recommendation.rationale})` : ""}`] : [])].join("\n");
 					const cap = item.revision;
 					const revisionWarning = cap ? `\nRevision capacity: ${cap.remaining_iterations} whole iteration(s); ${cap.loop_revisions_remaining} loop revision(s) and ${cap.run_attempts_remaining} run attempt(s) left, ${cap.attempts_per_iteration} needed per iteration. ${cap.blocked_by ? `Blocked by ${cap.blocked_by === "loop_limit" ? "the loop revision limit" : "the run attempt budget"}; rejection will not revise. ` : "Capacity is rechecked at routing. "}Plan on_exhausted: ${cap.on_exhausted}.` : "";
-					const picked = await ctx.ui.select(context + revisionWarning, [...item.choices.map(choiceLabel), ...(item.exhaustion ? [] : [decline]), leave]);
+					const control = options.controlRequest;
+					let picked: string | undefined;
+					if (control) {
+						const choiceId = controlText(control, "choice_id");
+						const declining = control.answers?.decline === true;
+						const offered = item.choices.find(candidate => candidate.choice_id === choiceId);
+						if (declining ? choiceId !== undefined || Boolean(item.exhaustion) : !offered) {
+							throw new Error(`Choose an offered choice${item.exhaustion ? " (exhaustion requests cannot be declined)" : " or explicitly decline"}.\n${context}${revisionWarning}\n${item.choices.map(choiceLabel).join("\n")}`);
+						}
+						picked = offered ? choiceLabel(offered) : decline;
+						const needsBrief = Boolean(item.exhaustion && choiceId === "retry");
+						if (needsBrief) requireControlText(control, "brief");
+						else if (control.answers?.brief !== undefined) throw new Error("This choice does not accept a new brief");
+						if (controlText(control, "guidance") !== undefined && item.exhaustion) throw new Error("Exhaustion decisions do not accept guidance; use a new brief for retry");
+					} else {
+						picked = await ctx.ui.select(context + revisionWarning, [...item.choices.map(choiceLabel), ...(item.exhaustion ? [] : [decline]), leave]);
+					}
 					if (picked === undefined || picked === leave) { ctx.ui.notify(`Request ${requestId} left unanswered; it stays pending`, "info"); return; }
 					const choice = item.choices.find(candidate => choiceLabel(candidate) === picked);
 					if (item.exhaustion) {
@@ -2026,7 +2066,13 @@ export default function (pi: ExtensionAPI) {
 						const { factory_id, input_id, task_id, request_id, node_attempt_id, exhaustion } = item;
 						const target = { factory_id, input_id, task_id, request_id, node_attempt_id, exhaustion, choice: choice.choice_id };
 						let newBrief: string | undefined;
-						if (choice.choice_id === "retry") {
+						if (control) {
+							newBrief = controlText(control, "brief");
+							const consequence = newBrief !== undefined
+								? "Queues a separate FIFO input using the current published definition; the original run is not restarted."
+								: "Records the decision only; it does not cancel, undo effects, free a hold, or grant authority to work on an occupied checkout.";
+							if (!await ctx.ui.confirm(`${choice.label}?`, `${context}${revisionWarning}\nInput ${input_id}, run ${task_id}, review ${node_attempt_id}, request ${request_id}. ${consequence}`)) return;
+						} else if (choice.choice_id === "retry") {
 							newBrief = await openBriefEditor(ctx, "New brief for a separate FIFO submission", "Uses the current published definition. Esc leaves the request unanswered.");
 							if (newBrief === undefined) return;
 						} else if (!await ctx.ui.confirm(`${choice.label}?`, `Factory ${factoryName} (${factory_id}), input ${input_id}, run ${task_id}, review ${node_attempt_id}, request ${request_id}. This records your decision only; it does not cancel, undo effects, free a hold, or grant authority to work on an occupied checkout.`)) return;
@@ -2039,9 +2085,12 @@ export default function (pi: ExtensionAPI) {
 						ctx.ui.notify(saved.retry_receipt ? `Decision recorded. New input ${saved.retry_receipt.input_id} queued at position ${saved.retry_receipt.queue_position}; the original run was not restarted.` : "Exhaustion decision recorded. No original work was restarted or discarded.", "info");
 						return saved;
 					}
-					const guidanceInput = await ctx.ui.input("Optional guidance within the assignment and route (empty for none; Esc leaves the request unanswered)", "");
+					const guidanceInput = control ? controlText(control, "guidance") ?? "" : await ctx.ui.input("Optional guidance within the assignment and route (empty for none; Esc leaves the request unanswered)", "");
 					if (guidanceInput === undefined) { ctx.ui.notify(`Request ${requestId} left unanswered; it stays pending`, "info"); return; }
 					const guidance = guidanceInput.trim();
+					if (control) {
+						if (!await ctx.ui.confirm("Record direction response?", `${context}${revisionWarning}\nRun ${item.task_id}, request ${requestId}.\nAnswer: ${picked}`)) return;
+					}
 					assertLiveAuthority(ctx, authority, capturedBinding);
 					const result = factory({
 						action: "respond_request", factory_id: factoryId, request_id: requestId, authority,

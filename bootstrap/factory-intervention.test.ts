@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -17,6 +17,8 @@ import { notification, serviceFixture, workerFromConfig } from "./test-support/c
 import { formatAgentStates } from "./reporting.ts";
 import { outcomeClaimPath, writeRunCancelRecord } from "./cancellation.ts";
 import { handoffClaimPath, handoffOfferPath } from "./handoff.ts";
+import { probeDaemon, sendDaemonRequest } from "../factory/daemon.ts";
+import { setupFakeHcOnPath } from "./test-support/fake-hc-path.ts";
 
 const CHOICES = [{ choice_id: "proceed", label: "Proceed as planned" }, { choice_id: "narrow", label: "Narrow the scope" }, { choice_id: "stop", label: "Stop here" }];
 const model = { provider: "test-provider", id: "test-model", thinkingLevel: "medium" };
@@ -2306,6 +2308,137 @@ test("the managing Pi session is alerted to a request, lists it durably and answ
 	assert.match(prompted, /Response recorded/);
 	assert.match((await waiting).content[0].text, /chose "narrow".*Only src\/a\.ts/);
 	assert.match(await pi.run(`respond ${f.factory.factory_id} ${request.request_id}`), /only a pending request can be answered/);
+});
+
+async function decisionDaemon(t: test.TestContext, f: Fixture) {
+	const cli = fileURLToPath(new URL("../pi-factory", import.meta.url));
+	const socket = join(f.root, "daemon.sock");
+	const fakeHc = setupFakeHcOnPath(f.root);
+	t.after(() => fakeHc.cleanup());
+	const env = {
+		PATH: `${fakeHc.binDir}:${process.env.PATH}`,
+		HOME: f.home,
+		PI_CODING_AGENT_DIR: join(f.home, ".pi", "agent"),
+		PI_FACTORY_STATE_DIR: f.root,
+		PI_FACTORY_COORDINATION_DIR: f.root,
+		PI_BOOTSTRAP_STATE_DIR: f.stateDir,
+		PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR: process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR,
+		PI_FACTORY_DAEMON_SOCKET: socket,
+		PI_BOOTSTRAP_HOST: "hc",
+	};
+	f.open()({ action: "release", factory_id: f.factory.factory_id, authority: f.authority });
+	const daemon = spawn(cli, ["serve"], { env, cwd: f.cwd, stdio: ["ignore", "ignore", "pipe"] });
+	let log = "";
+	daemon.stderr.on("data", chunk => { log += chunk.toString(); });
+	const exited = once(daemon, "exit");
+	t.after(async () => { daemon.kill("SIGTERM"); await exited; });
+	const deadline = Date.now() + 15_000;
+	while (!(await probeDaemon(socket)).running) {
+		assert.ok(daemon.exitCode === null && Date.now() < deadline, log || "daemon did not start");
+		await sleep(50);
+	}
+	const run = (args: string[], input?: string) => spawnSync(cli, args, { env, cwd: f.root, input, encoding: "utf8", timeout: 15_000 });
+	const added = run(["add", "direction", "--yes"]);
+	assert.equal(added.status, 0, added.stderr + log);
+	return { run, socket };
+}
+
+test("real daemon CLI displays pending direction and records a choice and an explicit decline", { timeout: 60_000 }, async t => {
+	const f = await fixture(t, [agents()[0]]);
+	const worker = await admittedWorker(t, f);
+	const waiting = worker.requestDirection(ASK);
+	const request = await pendingRequest(f);
+	const { run, socket } = await decisionDaemon(t, f);
+	const status = run(["status", "direction"]);
+	assert.equal(status.status, 0, status.stderr);
+	for (const text of [request.request_id, ASK.question, ASK.evidence[0], "Narrow the scope"]) assert.ok(status.stdout.includes(text), status.stdout);
+	const args = ["respond", "direction", request.request_id, "narrow", "--guidance", "Only src/a.ts"];
+	const unconfirmed = run(args);
+	assert.equal(unconfirmed.status, 2, unconfirmed.stderr);
+	assert.match(unconfirmed.stderr, /Confirmation required/);
+	assert.equal(savedRequests(f)[0].state, "pending");
+	const answer = run([...args, "--yes"]);
+	assert.equal(answer.status, 0, answer.stderr);
+	assert.match(answer.stdout, /Response recorded/);
+	assert.match((await waiting).content[0].text, /chose "narrow".*Only src\/a\.ts/);
+	const repeat = run([...args, "--yes"]);
+	assert.equal(repeat.status, 1, repeat.stderr);
+	assert.match(repeat.stderr, /is responded with a recorded response; only a pending request can be answered/);
+
+	const second = worker.requestDirection({ ...ASK, question: "Next scope?" });
+	const next = await pendingRequest(f);
+	const declined = run(["respond", "direction", next.request_id, "--decline", "--yes"]);
+	assert.equal(declined.status, 0, declined.stderr);
+	assert.match((await second).content[0].text, /declined/i);
+
+	worker.vanish();
+	const clearance = ["clear", "direction", "--reason", "Host stopped", "--evidence", "Checked process and checkout"];
+	const missingAck = run([...clearance, "--yes"]);
+	assert.equal(missingAck.status, 2, missingAck.stderr);
+	assert.match(missingAck.stderr, /requires --acknowledge-unknown-effects/);
+	const direct = await sendDaemonRequest(socket, {
+		action: "clear", args: ["direction"], confirmed: true,
+		answers: { reason: "Host stopped", evidence: "Checked process and checkout" },
+	});
+	assert.ok(!direct.ok && !direct.confirmation_required);
+	assert.match(direct.error, /requires --acknowledge-unknown-effects/);
+	const unconfirmedClear = run([...clearance, "--acknowledge-unknown-effects"]);
+	assert.equal(unconfirmedClear.status, 2, unconfirmedClear.stderr);
+	assert.match(unconfirmedClear.stderr, /Clear uncertain capacity hold.*Confirmation required/s);
+	assert.ok(inspect(f).capacity.blocking_hold);
+	const cleared = run([...clearance, "--yes", "--acknowledge-unknown-effects"]);
+	assert.equal(cleared.status, 0, cleared.stderr);
+	assert.match(cleared.stdout, /Hold cleared/);
+	const view = inspect(f);
+	assert.equal(view.capacity.factory_slot, "free");
+	assert.equal(view.capacity.checkout_slot, "free");
+	assert.equal(view.queue[0].disposition, "cleared");
+	assert.equal(view.attempts[0].clearance?.reason, "Host stopped");
+	assert.equal(view.attempts[0].clearance?.evidence, "Checked process and checkout");
+	assert.equal(view.attempts[0].clearance?.acknowledged_unknown_effects, true);
+});
+
+for (const source of ["file", "stdin"] as const) test(`real daemon CLI queues an exact exhaustion brief from ${source}`, { timeout: 60_000 }, async t => {
+	const f = await fixture(t, revisionNodes(), true, { max_total_attempts: 4 });
+	const review = await admittedReviewer(t, f);
+	const waiting = review.requestDirection(REVISION_ASK);
+	respond(f, (await pendingRequest(f)).request_id, { kind: "choice", choice_id: "revise" });
+	await waiting;
+	await review.complete(SUCCESS);
+	const escalation = savedRequests(f).find(item => item.exhaustion)!;
+	const { run, socket } = await decisionDaemon(t, f);
+	const args = ["respond", "direction", escalation.request_id];
+	assert.match(run([...args, "--decline", "--yes"]).stderr, /cannot be declined/);
+	assert.match(run([...args, "retry", "--yes"]).stderr, /requires non-empty brief/);
+	assert.equal(savedRequests(f).find(item => item.exhaustion)?.state, "pending");
+	const brief = "  leading space\r\nnext line\n  ";
+	const file = join(f.root, "retry.txt");
+	writeFileSync(file, brief);
+	// Changing the submitted brief invalidates the previous confirmation.
+	const pre = await sendDaemonRequest(socket, { action: "respond", args: args.slice(1), answers: { choice_id: "retry", brief: "different brief" } });
+	assert.ok(!pre.ok && pre.confirmation_required);
+	const changed = await sendDaemonRequest(socket, { action: "respond", args: args.slice(1), answers: { choice_id: "retry", brief }, confirmed: true, confirmation_digest: pre.confirmation_required.digest });
+	assert.ok(!changed.ok && changed.confirmation_required);
+	assert.equal(savedRequests(f).find(item => item.exhaustion)?.state, "pending");
+	const result = run([...args, "retry", "--yes", "--file", source === "file" ? file : "-"], source === "stdin" ? brief : undefined);
+	assert.equal(result.status, 0, result.stderr);
+	assert.match(result.stdout, /Decision recorded.*queued.*original run was not restarted/);
+	assert.equal(inspect(f).queue.find(item => item.reference === escalation.request_id)?.brief, brief);
+});
+
+test("/factory respond reports a late answer after cancellation without prompting or saving", async t => {
+	const f = await fixture(t, [agents()[0]]);
+	const worker = await admittedWorker(t, f);
+	const waiting = worker.requestDirection(ASK);
+	const request = await pendingRequest(f);
+	await cancelRun(f);
+	await waiting;
+	revokeManagerAuthority(f.authority);
+	const pi = await commandSession(t, f);
+	await pi.run(`takeover ${f.factory.factory_id}`);
+	assert.match(await pi.run(`respond ${f.factory.factory_id} ${request.request_id}`), /is cancelled; only a pending request can be answered/);
+	assert.equal(pi.prompts.selected, undefined);
+	assert.equal(savedRequests(f)[0].response_recorded, false);
 });
 
 test("respond refuses bad usage, a missing UI and requests that are not pending before touching anything", async t => {
