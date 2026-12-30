@@ -1108,7 +1108,7 @@ test("verification evaluation and status memoize snapshots per (realpath cwd, sc
 	t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 10_000 });
 	let status;
 	try {
-		status = svc.status(run.task_id);
+		status = svc.status(run.task_id, undefined, { assessCheckout: true });
 	} finally {
 		t.mock.timers.reset();
 		hashCache.get = origGet;

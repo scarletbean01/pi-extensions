@@ -8,7 +8,8 @@ import { errorMessage } from "./session-store.ts";
 export const DEFAULT_SNAPSHOT_MAX_FILES = 250_000;
 export const DEFAULT_SNAPSHOT_MAX_BYTES = 512 * 1024 * 1024;
 export const DEFAULT_SNAPSHOT_MAX_TIME_MS = 30_000;
-export const MAX_SNAPSHOT_HASH_CACHE_ENTRIES = 10_000;
+// As many as a snapshot may hold: a smaller LRU evicts every entry of a larger tree just before it is needed again.
+export const MAX_SNAPSHOT_HASH_CACHE_ENTRIES = DEFAULT_SNAPSHOT_MAX_FILES;
 
 const READ_CHUNK_BYTES = 256 * 1024;
 const SUPPORTS_EXECUTABLE_MODE = process.platform !== "win32";

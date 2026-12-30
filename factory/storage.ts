@@ -180,7 +180,8 @@ export function decodeStoredManagedRunRow(value: unknown): StoredManagedRun {
 
 export type List = { action: "list"; all?: boolean; include_damaged?: boolean; busy_timeout_ms?: number };
 export type Identities = { action: "identities" };
-export type Inspect = { action: "inspect"; factory_id: string; version?: string };
+/** `assessCheckout` adds each direction request's Risk lane, which scans a waiting run's checkout; ask only when the result is shown. */
+export type Inspect = { action: "inspect"; factory_id: string; version?: string; assessCheckout?: boolean };
 export type PublicationTarget = { action: "publication_target"; factory_id: string };
 export type ReceiptLookup =
 	| { action: "receipt"; factory_id: string; reference: string; input_id?: never }

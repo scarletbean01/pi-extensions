@@ -30,6 +30,7 @@ import type { InterventionPolicy } from "./intervention.ts";
 import { writeScopePath } from "./write-scope.ts";
 import { createManagerAuthority, factoryOperations } from "../factory/operations.ts";
 import { commandFromConfig, notification, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
+import { opened } from "./test-support/opened.ts";
 
 const model = { provider: "test-provider", id: "test-model", thinkingLevel: "medium" };
 
@@ -1105,7 +1106,7 @@ test("contained lane allows reviewer approval alone; unmatched path falls into w
 	await deployA.deliverFollowUps();
 	assert.ok(!(await deployA.complete(SUCCESS)).isError);
 
-	const statusA = f.service.status(runA.task_id, f.cwd);
+	const statusA = f.service.status(runA.task_id, f.cwd, { assessCheckout: true });
 	const revStateA = statusA.agents.find(a => a.node_id === "review")!;
 	assert.equal(revStateA.risk_lane?.lane, "contained");
 	assert.deepEqual(revStateA.risk_lane?.deciding_paths, ["docs/guide.md"]);
@@ -1137,7 +1138,7 @@ test("contained lane allows reviewer approval alone; unmatched path falls into w
 	writeProjectConfig(f.cwd, { lanes: { contained: ["**"] } });
 	// Modify src/app.ts making builder's check stale!
 	writeFileSync(join(f.cwd, "src", "app.ts"), "export const x = 3;\n");
-	const inFlightStatus = f.service.status(runB.task_id, f.cwd);
+	const inFlightStatus = f.service.status(runB.task_id, f.cwd, { assessCheckout: true });
 	const inFlightLane = inFlightStatus.agents.find(a => a.node_id === "review")?.risk_lane;
 	assert.equal(inFlightLane?.lane, "wide");
 	assert.ok(inFlightLane?.deciding_paths.includes("src/app.ts"));
@@ -1204,7 +1205,7 @@ test("non-intervention closed-lane decision settles blocked naming lane and path
 	assert.match(disp.reason, /closed/i);
 	assert.match(disp.reason, /auth\/secret\.ts/);
 
-	const status = f.service.status(run.task_id, f.cwd);
+	const status = f.service.status(run.task_id, f.cwd, { assessCheckout: true });
 	const revState = status.agents.find(a => a.node_id === "review")!;
 	assert.equal(revState.execution, "blocked");
 	assert.equal(revState.risk_lane?.lane, "closed");
@@ -1326,6 +1327,17 @@ test("closed-lane intervention requires recorded human approval, preserves cumul
 	assert.deepEqual(req1.risk_lane?.deciding_paths, ["auth/token.ts"]);
 	assert.match(req1.risk_lane?.requirement ?? "", /human approval choice/);
 
+	// An inspection nobody reads (the scheduler's) leaves the lane out and does not scan the waiting run's checkout.
+	const inspected = (assessCheckout?: boolean) => open()({ action: "inspect", factory_id: factory.factory_id, assessCheckout }).requests!.find(r => r.request_id === req1.request_id)!;
+	let unread: ReturnType<typeof inspected> | undefined;
+	const paths = opened(t, () => { unread = inspected(); });
+	assert.deepEqual(paths.filter(path => path.startsWith(join(fix.cwd, "auth"))), []);
+	assert.equal(unread!.risk_lane, undefined);
+	assert.equal(unread!.can_respond, true);
+	let read: ReturnType<typeof inspected> | undefined;
+	assert.ok(opened(t, () => { read = inspected(true); }).some(path => path.startsWith(join(fix.cwd, "auth"))), "the scan check sees the lane's reads");
+	assert.equal(read!.risk_lane?.lane, "closed");
+
 	// Mid-run .pi/bootstrap.json edit tries to remove closed rules -> does not affect frozen run
 	writeProjectConfig(fix.cwd, { lanes: { contained: ["**"] } });
 
@@ -1429,7 +1441,7 @@ test("unknown scope (corrupt/missing snapshot) classifies contained change as wi
 	// Corrupt the baseline snapshot: only a contained path changed, yet with lanes.closed active it fails closed as CLOSED (never contained/wide) and reports unknown scope!
 	writeFileSync(laneBeforePath(review.config.session_dir, review.config.instance_id, 1), "{corrupt-json");
 
-	const st = fix.service.status(run.task_id, fix.cwd);
+	const st = fix.service.status(run.task_id, fix.cwd, { assessCheckout: true });
 	const revSt = st.agents.find(a => a.node_id === "review")!;
 	assert.equal(revSt.risk_lane?.lane, "closed");
 	assert.equal(revSt.risk_lane?.unknown_scope, true);
@@ -1867,7 +1879,7 @@ test("B1-B5: pre-planted after-snapshot refusal, transient/corrupt DB handoffs, 
 	const snapOld = snapshotScope(cacheDir, undefined, { fileHashCache: lruCache, maxFileHashCacheEntries: 2 });
 	assert.equal(lruCache.size, 2, "LRU cache must stay bounded by maxFileHashCacheEntries");
 	assert.deepEqual([...lruCache.keys()], [cacheFileB, cacheFileC], "a.txt evicted as oldest");
-	assert.equal(MAX_SNAPSHOT_HASH_CACHE_ENTRIES, 10_000);
+	assert.equal(MAX_SNAPSHOT_HASH_CACHE_ENTRIES, 250_000, "every file a snapshot may hold must fit, or a larger tree is never served from the cache");
 
 	// LRU recency-on-hit: touching A promotes A above B so scanning C evicts B rather than A
 	const lruHitCache = new Map<string, SnapshotFileCacheEntry>();
@@ -1876,7 +1888,7 @@ test("B1-B5: pre-planted after-snapshot refusal, transient/corrupt DB handoffs, 
 	snapshotScope(cacheDir, ["c.txt"], { fileHashCache: lruHitCache, maxFileHashCacheEntries: 2 });
 	assert.deepEqual([...lruHitCache.keys()], [cacheFileA, cacheFileC], "touching a.txt must move it to MRU so b.txt is evicted");
 
-	// Default cache bound (10,000 entries when maxFileHashCacheEntries is omitted)
+	// Default cache bound (when maxFileHashCacheEntries is omitted)
 	const defaultCapCache = new Map<string, SnapshotFileCacheEntry>();
 	for (let i = 0; i < MAX_SNAPSHOT_HASH_CACHE_ENTRIES; i++) {
 		defaultCapCache.set(`/dummy-cache/${i}`, { dev: 1, ino: i, size: 1, mtimeMs: 0, ctimeMs: 0, sha256: "0".repeat(64) });
@@ -2755,7 +2767,7 @@ test("Command decision node risk-lane gating: contained approves, wide checks lo
 		await s.beforeStart(notification(g, s));
 		await s.deliverFollowUps();
 		await s.complete({ status: "success", summary: "Shipped", detail: "ok" });
-		const st = f.service.status(run.task_id, f.cwd);
+		const st = f.service.status(run.task_id, f.cwd, { assessCheckout: true });
 		assert.equal(st.outcome.state, "succeeded");
 		assert.equal(st.agents.find(a => a.node_id === "gate")?.risk_lane?.lane, "contained");
 	}
@@ -2794,7 +2806,7 @@ test("Command decision node risk-lane gating: contained approves, wide checks lo
 		await s.beforeStart(notification(g, s));
 		await s.deliverFollowUps();
 		await s.complete({ status: "success", summary: "Shipped", detail: "ok" });
-		const st = f.service.status(run.task_id, f.cwd);
+		const st = f.service.status(run.task_id, f.cwd, { assessCheckout: true });
 		assert.equal(st.outcome.state, "succeeded");
 		assert.equal(st.agents.find(a => a.node_id === "gate")?.risk_lane?.lane, "wide");
 	}
@@ -2808,7 +2820,7 @@ test("Command decision node risk-lane gating: contained approves, wide checks lo
 		assert.ok(!(await b.complete({ status: "success", summary: "Edited auth", detail: "ok" })).isError);
 		await g.beforeStart(notification(b, g));
 		await g.waitUntilSettled();
-		const st = f.service.status(run.task_id, f.cwd);
+		const st = f.service.status(run.task_id, f.cwd, { assessCheckout: true });
 		const gateAgent = st.agents.find(a => a.node_id === "gate")!;
 		assert.equal(gateAgent.execution, "blocked");
 		assert.match(gateAgent.execution_reason ?? "", /closed risk lane/i);
@@ -2889,7 +2901,7 @@ test("lost checkout continuity surfaces in live requests/status and on rejecting
 		assert.equal(pendingReq.risk_lane?.unknown_scope, true, `expected unknown_scope in /factory requests: ${JSON.stringify(pendingReq.risk_lane)}`);
 		assert.equal(pendingReq.risk_lane?.lane, "closed");
 
-		const liveStatus = fix.service.status(run.task_id, fix.cwd);
+		const liveStatus = fix.service.status(run.task_id, fix.cwd, { assessCheckout: true });
 		const liveRev = liveStatus.agents.find(a => a.node_id === "review")!;
 		assert.equal(liveRev.risk_lane?.unknown_scope, true, `expected unknown_scope in live status: ${JSON.stringify(liveRev.risk_lane)}`);
 		assert.equal(liveRev.risk_lane?.lane, "closed");
@@ -2937,7 +2949,7 @@ test("lost checkout continuity surfaces in live requests/status and on rejecting
 		await review.deliverFollowUps();
 		assert.ok(!(await review.complete({ ...SUCCESS, outputs: { verdict: "revise" } })).isError);
 
-		const midStatus = fix.service.status(run.task_id, fix.cwd);
+		const midStatus = fix.service.status(run.task_id, fix.cwd, { assessCheckout: true });
 		const midRev = midStatus.agents.find(a => a.node_id === "review")!;
 		assert.equal(midRev.risk_lane?.unknown_scope, true, `expected unknown_scope on rejecting attempt 1 (wide floor): ${JSON.stringify(midRev.risk_lane)}`);
 		assert.equal(midRev.risk_lane?.lane, "wide");
@@ -2954,7 +2966,7 @@ test("lost checkout continuity surfaces in live requests/status and on rejecting
 		await deploy.deliverFollowUps();
 		await deploy.complete(SUCCESS);
 
-		const finalStatus = fix.service.status(run.task_id, fix.cwd);
+		const finalStatus = fix.service.status(run.task_id, fix.cwd, { assessCheckout: true });
 		const finalRev = finalStatus.agents.find(a => a.node_id === "review")!;
 		assert.equal(finalRev.risk_lane?.unknown_scope, true);
 		assert.equal(finalRev.risk_lane?.lane, "wide");
@@ -3015,7 +3027,7 @@ test("lost checkout continuity surfaces in live requests/status and on rejecting
 		const resFile = resultPath(run.session_dir, `${revInst}.1`);
 		for (let n = 0; n < 100 && !existsSync(resFile); n++) await sleep(20);
 		assert.equal(existsSync(resFile), true, "command reviewer should persist rejecting attempt 1 result");
-		const st = fix.service.status(run.task_id, fix.cwd);
+		const st = fix.service.status(run.task_id, fix.cwd, { assessCheckout: true });
 		const revSt = st.agents.find(a => a.node_id === "review")!;
 		assert.equal(revSt.risk_lane?.unknown_scope, true);
 		assert.equal(revSt.risk_lane?.lane, "wide");

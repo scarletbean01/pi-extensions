@@ -21,6 +21,7 @@ import {
 } from "../bootstrap/factory-requests.ts";
 import { sha256Hex } from "../bootstrap/factory-records.ts";
 import { definitionHasAnyLadder } from "../bootstrap/ladder-exhaustion.ts";
+import type { StatusOptions } from "../bootstrap/observation.ts";
 import { errorMessage } from "../bootstrap/session-store.ts";
 import { admitInput, validateBrief } from "./admission.ts";
 import { authorityMatches, requireAuthority, type ManagerAuthority } from "./authority.ts";
@@ -60,6 +61,9 @@ export type RespondRequest = {
 	assertAuthority?: () => void;
 };
 
+/** These views go back to whoever asked, so they carry the Risk lane. */
+const SHOWN: StatusOptions = { assessCheckout: true };
+
 export type RedeliverResponse = Omit<RespondRequest, "action" | "response"> & { action: "redeliver_response" };
 export type ListRequests = { action: "requests"; factory_id: string };
 export type RespondRequestResult = { request: DirectionRequestView; replayed: boolean; retry_receipt?: InputReceipt };
@@ -75,6 +79,7 @@ function reconcileRequest(
 	storePath: string,
 	bootstrap: FactoryBootstrapService,
 	row: StoredRequest,
+	options?: StatusOptions,
 ): DirectionRequestView {
 	const view: DirectionRequestView = { ...requestView(row), can_respond: false, can_redeliver: false, verdict: { state: "unknown" }, admissions: "unknown" };
 	const uncertain = (reason: string): DirectionRequestView => ({ ...view, reconciliation: "uncertain", recovery_reason: reason });
@@ -97,7 +102,7 @@ function reconcileRequest(
 		if (routing.decision) {
 			try {
 				if (!bootstrap.directionRouting) throw new Error("Verdict and admission inspection is unavailable");
-				Object.assign(view, bootstrap.directionRouting(row, attempt.canonical_checkout, realpathSync(storePath), { ...routing, decision: routing.decision }));
+				Object.assign(view, bootstrap.directionRouting(row, attempt.canonical_checkout, realpathSync(storePath), { ...routing, decision: routing.decision }, options));
 			} catch (error) { view.routing_error = errorMessage(error); }
 		} else {
 			view.verdict = { state: "not_applicable" };
@@ -227,6 +232,7 @@ function exhaustionRequests(
 	storePath: string,
 	bootstrap: FactoryBootstrapService,
 	factoryId: string,
+	options?: StatusOptions,
 ): DirectionRequestView[] {
 	if (requestVersion(db) < 11 || !bootstrap.directionExhaustions) return [];
 	const attempts = db.prepare("SELECT * FROM factory_attempts WHERE factory_id = ? AND release_authorized = 1").all(factoryId) as unknown as StoredAttempt[];
@@ -261,7 +267,7 @@ function exhaustionRequests(
 			if (!definition.agents.some(entry => entry.decision) && !definitionHasAnyLadder(definition) && !saved.length) continue;
 			const ids = { factory_id, input_id, attempt_id, task_id };
 			const views = bootstrap.directionExhaustions(ids, canonical_checkout, dbPath, definition,
-				(node_id, node_attempt_id) => requestDecisionEvidence(db, { ...ids, node_id, node_attempt_id }), saved.length > 0);
+				(node_id, node_attempt_id) => requestDecisionEvidence(db, { ...ids, node_id, node_attempt_id }), saved.length > 0, options);
 			for (const view of views) {
 				persistedIds.delete(view.request_id);
 				try {
@@ -298,9 +304,10 @@ export function reconciledRequests(
 	storePath: string,
 	bootstrap: FactoryBootstrapService,
 	factoryId: string,
+	options?: StatusOptions,
 ): DirectionRequestView[] {
-	const requests = listRequests(db, factoryId).map(row => reconcileRequest(db, storePath, bootstrap, row));
-	return [...requests, ...exhaustionRequests(db, storePath, bootstrap, factoryId)];
+	const requests = listRequests(db, factoryId).map(row => reconcileRequest(db, storePath, bootstrap, row, options));
+	return [...requests, ...exhaustionRequests(db, storePath, bootstrap, factoryId, options)];
 }
 
 export function listFactoryRequests(ctx: RequestsContext, request: ListRequests): RequestsListResult {
@@ -315,7 +322,7 @@ export function listFactoryRequests(ctx: RequestsContext, request: ListRequests)
 			const version = schemaVersion(db);
 			if (version === 0 || !db.prepare("SELECT 1 FROM factories WHERE factory_id = ?").get(factoryId)) throw missing(factoryId);
 			const deletionRow = selectDeletion(db, factoryId, version);
-			return withDeletionMetadata(reconciledRequests(db, path, bootstrap, factoryId), deletionRow);
+			return withDeletionMetadata(reconciledRequests(db, path, bootstrap, factoryId, SHOWN), deletionRow);
 		} catch (error) { throw readFailure(error); }
 		finally { db?.close(); }
 	};
@@ -351,7 +358,7 @@ export function respondOrRedeliverRequest(
 					assertAuthority: request.assertAuthority,
 					errorMessage: "Escalation response requires the current managing session authority",
 				});
-				const view = exhaustionRequests(db, path, bootstrap, factoryId).find(item => item.request_id === requestId);
+				const view = exhaustionRequests(db, path, bootstrap, factoryId, SHOWN).find(item => item.request_id === requestId);
 				if (!view) throw new Error(`Exhaustion request not found: ${requestId}`);
 				if (view.reconciliation === "uncertain") throw new Error(`Cannot verify exhaustion request ${requestId}: ${view.recovery_reason}`);
 				const response = request.response as { kind?: unknown; choice_id?: "retry" | "takeover" | "discard" } | undefined;
@@ -392,7 +399,7 @@ export function respondOrRedeliverRequest(
 		};
 		const sendWake = (strict: boolean) => inTransaction(db, () => {
 			const { row } = target();
-			const view = reconcileRequest(db, path, bootstrap, row);
+			const view = reconcileRequest(db, path, bootstrap, row, SHOWN);
 			if (!view.can_redeliver) {
 				if (strict) throw new Error(`Request ${requestId}: no wake sent. ${view.recovery_reason ?? "Need a saved, unconsumed response and a verified waiting attempt."}`);
 				return view;

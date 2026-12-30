@@ -493,7 +493,7 @@ test("verification evidence tracks content before/after including untracked file
 	const duringRes = await w1.verify({ action: "finish", check_id: "parser-tests", result: "pass", detail: "Tests ran while file changed" });
 	assert.equal(duringRes.details.applicability, "unknown");
 	assert.ok(duringRes.details.record.changed_during_check.includes("fixtures/untracked-input.txt"));
-	const statusDuring = f.service.status(run.task_id);
+	const statusDuring = f.service.status(run.task_id, undefined, { assessCheckout: true });
 	assert.equal(statusDuring.agents[0].verification?.[0].applicability, "unknown");
 	assert.equal(statusDuring.agents[0].evidence?.[0].status, "unverified");
 
@@ -512,7 +512,7 @@ test("verification evidence tracks content before/after including untracked file
 
 	// 3) Unrelated edit outside declared scope does NOT invalidate applicability.
 	writeFileSync(join(f.cwd, "docs", "notes.md"), "doc-v2-unrelated\n");
-	const statusUnrelated = f.service.status(run.task_id);
+	const statusUnrelated = f.service.status(run.task_id, undefined, { assessCheckout: true });
 	assert.equal(statusUnrelated.agents[0].verification?.[0].applicability, "current");
 
 	// Complete stage 1 while check is current.
@@ -521,7 +521,7 @@ test("verification evidence tracks content before/after including untracked file
 
 	// 4) Relevant edit AFTER passing check marks applicability stale in status and blocks downstream admission.
 	writeFileSync(join(f.cwd, "fixtures", "untracked-input.txt"), "input-v3-after\n");
-	const statusAfterEdit = f.service.status(run.task_id);
+	const statusAfterEdit = f.service.status(run.task_id, undefined, { assessCheckout: true });
 	assert.equal(statusAfterEdit.agents[0].verification?.[0].applicability, "stale");
 	assert.equal(statusAfterEdit.agents[0].verification?.[0].history_count, 2);
 
@@ -550,7 +550,7 @@ test("verification evidence tracks content before/after including untracked file
 	});
 	atomicJson(join(run.session_dir, "a1-impl.verification.json"), verMut);
 	rmSync(join(run.session_dir, "a2-verify-downstream.disposition.json"), { force: true });
-	assert.equal(f.service.status(run.task_id).agents[0].verification?.[0].applicability, "unknown");
+	assert.equal(f.service.status(run.task_id, undefined, { assessCheckout: true }).agents[0].verification?.[0].applicability, "unknown");
 
 	const w2Unknown = workerFromConfig(t, join(run.session_dir, "a2-verify-downstream.config.json"));
 	await w2Unknown.start();

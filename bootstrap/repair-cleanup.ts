@@ -21,7 +21,7 @@ import { hostBackendOf, type Host, type HostBackendName } from "./host.ts";
 import { prepareFallbackWorkerLaunch, type RegistryEntry } from "./launch.ts";
 import { modelMatches } from "./model-utils.ts";
 import {
-	assembleReportEntries, assertSafeManagedFallbackManifest, cancelIdentity, reportHasOnlyModelFailuresOutstanding,
+	assembleReportEntries, assertSafeManagedFallbackManifest, cancelIdentity, reportHasOnlyModelFailuresOutstanding, type StatusOptions,
 	evaluateAutomaticCleanup, isFactoryManagedRun, observeManifest, observeRunStatus,
 	readCancelledRejection, readNodeAttemptCounts, selectAgents, steeringContext,
 	type AgentState, type ObservationDeps, type RunStatus, type StandaloneStatusRepair,
@@ -251,9 +251,9 @@ export interface RepairCleanupDeps extends ObservationDeps {
 	hostForManifest: (manifest: { host_backend?: HostBackendName }) => Host;
 	dispatcher: () => RegistryEntry | undefined;
 	/** Routes through `BootstrapService.status` so instance-level hooks/spies remain observed. */
-	readStatus: (taskId: string, cwd?: string) => RunStatus;
+	readStatus: (taskId: string, cwd?: string, options?: StatusOptions) => RunStatus;
 	/** Routes through `BootstrapService.statusForVisibility` so instance-level hooks/spies remain observed. */
-	readStatusForVisibility: (taskId: string, cwd?: string) => RunStatus;
+	readStatusForVisibility: (taskId: string, cwd?: string, options?: StatusOptions) => RunStatus;
 }
 
 export function assertDirectRunMutationAllowed(
@@ -365,19 +365,19 @@ export function createStandaloneStatusRepair(): StandaloneStatusRepair {
 	};
 }
 
-export function readStatusWithStandaloneRepair(deps: ObservationDeps, manifest: BootstrapManifest): RunStatus {
+export function readStatusWithStandaloneRepair(deps: ObservationDeps, manifest: BootstrapManifest, options?: StatusOptions): RunStatus {
 	const repairStandalone = !isFactoryManagedRun(deps, manifest.task_id, manifest.project_cwd, manifest);
-	return observeRunStatus(deps, manifest, repairStandalone ? createStandaloneStatusRepair() : undefined);
+	return observeRunStatus(deps, manifest, repairStandalone ? createStandaloneStatusRepair() : undefined, options);
 }
 
-export function statusWithStandaloneRepair(deps: ObservationDeps, taskId: string, cwd?: string): RunStatus {
+export function statusWithStandaloneRepair(deps: ObservationDeps, taskId: string, cwd?: string, options?: StatusOptions): RunStatus {
 	assertSafeManagedFallbackManifest(deps, taskId, cwd);
-	return readStatusWithStandaloneRepair(deps, observeManifest(deps, deps.store.load(taskId, cwd)));
+	return readStatusWithStandaloneRepair(deps, observeManifest(deps, deps.store.load(taskId, cwd)), options);
 }
 
-export function statusForVisibilityWithStandaloneRepair(deps: ObservationDeps, taskId: string, cwd?: string): RunStatus {
+export function statusForVisibilityWithStandaloneRepair(deps: ObservationDeps, taskId: string, cwd?: string, options?: StatusOptions): RunStatus {
 	assertSafeManagedFallbackManifest(deps, taskId, cwd);
-	return readStatusWithStandaloneRepair(deps, observeManifest(deps, deps.store.load(taskId, cwd, true)));
+	return readStatusWithStandaloneRepair(deps, observeManifest(deps, deps.store.load(taskId, cwd, true)), options);
 }
 
 function attemptRecord(manifest: BootstrapManifest, entry: AgentLaunch, number?: number) {
@@ -771,22 +771,23 @@ export function statusWithCleanup(
 	onCleaned?: (status: RunStatus) => void,
 	signal?: AbortSignal,
 	allowMissingSessionForVisibility = false,
+	options?: StatusOptions,
 ): RunStatus | Promise<RunStatus> {
 	checkAbort(signal);
-	const observed = allowMissingSessionForVisibility ? deps.readStatusForVisibility(taskId, cwd) : deps.readStatus(taskId, cwd);
+	const observed = allowMissingSessionForVisibility ? deps.readStatusForVisibility(taskId, cwd, options) : deps.readStatus(taskId, cwd, options);
 	if (allowMissingSessionForVisibility && observed.manifest.session_dir_removed) return observed;
 	if (isFactoryManagedRun(deps, taskId, cwd, observed.manifest)) return observed;
 	const hasCommittedEscalation = needsAnySuccessionAdvance(observed.manifest) || needsAnyLadderAdvance(observed.manifest);
 	if (!hasCommittedEscalation && !evaluateAutomaticCleanup(deps, observed).ready) return observed;
 	return withRunLock(join(deps.store.indexRoot, taskId), async () => {
 		const loaded = deps.store.load(taskId, cwd, allowMissingSessionForVisibility);
-		if (allowMissingSessionForVisibility && loaded.session_dir_removed) return readStatusWithStandaloneRepair(deps, observeManifest(deps, loaded));
+		if (allowMissingSessionForVisibility && loaded.session_dir_removed) return readStatusWithStandaloneRepair(deps, observeManifest(deps, loaded), options);
 		const manifest = reconcileRun(deps, loaded, true);
 		const succDeps = successionDeps(deps);
 		await advanceModelLadders(manifest, succDeps);
 		await advanceAllSuccessions(succDeps, manifest, signal);
 		await advanceModelLadders(manifest, succDeps);
-		const status = readStatusWithStandaloneRepair(deps, manifest);
+		const status = readStatusWithStandaloneRepair(deps, manifest, options);
 		if (!evaluateAutomaticCleanup(deps, status).ready) return status;
 
 		// A decision already commits the loop. Fill in individual finalizations if its
@@ -802,14 +803,31 @@ export function statusWithCleanup(
 			manifest.status = "error";
 			manifest.phase = "cleanup-incomplete";
 			deps.store.save(manifest);
-			return readStatusWithStandaloneRepair(deps, manifest);
+			return readStatusWithStandaloneRepair(deps, manifest, options);
 		}
 		await closeOwnedEntries(deps, manifest, manifest.pane_manifest, false, signal);
 		deps.store.save(manifest);
-		const cleaned = readStatusWithStandaloneRepair(deps, manifest);
+		const cleaned = readStatusWithStandaloneRepair(deps, manifest, options);
 		if (manifest.status === "cleaned") onCleaned?.(cleaned);
 		return cleaned;
 	}, undefined, signal);
+}
+
+/**
+ * Polls leave the checkout alone, so the result a wait returns gets the assessment once, here. Only the assessed
+ * fields are copied over: what settled the wait stays as it was observed.
+ */
+function withCheckoutAssessment(deps: RepairCleanupDeps, status: RunStatus, taskId: string, cwd: string | undefined, allowMissingSessionForVisibility: boolean): RunStatus {
+	const options: StatusOptions = { assessCheckout: true };
+	const assessed = allowMissingSessionForVisibility ? deps.readStatusForVisibility(taskId, cwd, options) : deps.readStatus(taskId, cwd, options);
+	const byInstance = new Map(assessed.agents.map(agent => [agent.instance_id, agent]));
+	return {
+		...status,
+		agents: status.agents.map(agent => {
+			const { verification, evidence, risk_lane } = byInstance.get(agent.instance_id) ?? {};
+			return { ...agent, ...(verification ? { verification } : {}), ...(evidence ? { evidence } : {}), ...(risk_lane ? { risk_lane } : {}) };
+		}),
+	};
 }
 
 /**
@@ -824,6 +842,7 @@ export async function waitForStatus(
 	cwd?: string,
 	signal?: AbortSignal,
 	allowMissingSessionForVisibility = false,
+	options?: StatusOptions,
 ): Promise<RunStatus & { timed_out: boolean }> {
 	if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > maxWaitMs) throw new Error(`wait_ms must be an integer between 0 and ${maxWaitMs}`);
 	checkAbort(signal);
@@ -874,7 +893,10 @@ export async function waitForStatus(
 		const effectiveDeadline = waitingForAutoCleanup && settleHoldDeadline !== undefined ? Math.min(deadline, settleHoldDeadline) : deadline;
 		const effectiveWallDeadline = waitingForAutoCleanup && settleHoldWallDeadline !== undefined ? Math.min(wallDeadline, settleHoldWallDeadline) : wallDeadline;
 		const remaining = Math.min(effectiveDeadline - now, effectiveWallDeadline - wallNow);
-		if (settled || remaining <= 0) return { ...status, timed_out: !settled };
+		if (settled || remaining <= 0) {
+			const result = options?.assessCheckout ? withCheckoutAssessment(deps, status, taskId, cwd, allowMissingSessionForVisibility) : status;
+			return { ...result, timed_out: !settled };
+		}
 		const pollInterval = deps.statusPollMs ?? 1000;
 		const sleepMs = autoCleanupEval?.settleRemainingMs !== undefined
 			? Math.min(pollInterval, remaining, Math.max(1, autoCleanupEval.settleRemainingMs))
@@ -906,7 +928,7 @@ export async function autoReport(
 	assertDirectRunMutationAllowed(deps, taskId, "bootstrap_report", cwd);
 	return withRunLock(join(deps.store.indexRoot, taskId), async () => {
 		reconcileRun(deps, deps.store.load(taskId, cwd, true), true);
-		const status = deps.readStatus(taskId, cwd);
+		const status = deps.readStatus(taskId, cwd, { assessCheckout: true });
 		if (
 			status.manifest.session_dir_removed
 			|| !status.outcome.terminal
@@ -1010,7 +1032,7 @@ export async function report(
 	assertDirectRunMutationAllowed(deps, taskId, "bootstrap_report", cwd);
 	return withRunLock(join(deps.store.indexRoot, taskId), async () => {
 		reconcileRun(deps, deps.store.load(taskId, cwd, true), true);
-		const status = deps.readStatus(taskId, cwd);
+		const status = deps.readStatus(taskId, cwd, { assessCheckout: true });
 		if (status.manifest.session_dir_removed) throw new Error(status.manifest.session_files_deleted ? "Session files were explicitly deleted; reports can no longer be written" : "Session files are unavailable (the project directory is missing); reports cannot be written");
 		if (!results && (status.pending.length || status.delivery_errors.length || status.worker_errors.length) && !reportHasOnlyModelFailuresOutstanding(status)) throw new Error(`Run is not complete. Pending: ${status.pending.join(", ") || "none"}. Delivery errors: ${status.delivery_errors.join("; ") || "none"}. Worker errors: ${status.worker_errors.join("; ") || "none"}`);
 		const nodeCounts = readNodeAttemptCounts(status.manifest);

@@ -246,7 +246,7 @@ async function runBenchmark(keepFixture: boolean): Promise<void> {
 		printHardware(projectRoot);
 		process.stdout.write(`fixture: ${fixture.fileCount} data files (${fixture.ignoredFileCount} ignored, ${fixture.untrackedFileCount} untracked), ${fixture.dataBytes} bytes (${(fixture.dataBytes / (1024 ** 2)).toFixed(2)} MiB), plus .gitignore\n`);
 		process.stdout.write(`measurement condition: baseline and ${SNAPSHOT_BENCHMARK_LATENCY_CEILING_MS} ms latency ceiling assume an otherwise idle host\n`);
-		process.stdout.write("cache semantics: cold is the first capture with an empty application hash cache; warm repeats scan the same fixture with the production 10,000-entry LRU and prior filesystem reads. OS page cache is not forcibly dropped; per-file instrumentation reports actual reads and application hash hits.\n");
+		process.stdout.write("cache semantics: cold is the first capture with an empty application hash cache; warm repeats scan the same fixture with the production 250,000-entry LRU and prior filesystem reads. OS page cache is not forcibly dropped; per-file instrumentation reports actual reads and application hash hits.\n");
 		await delay(2100); // The snapshot hash cache intentionally refuses metadata-only reuse for files younger than two seconds.
 
 		const warmCache = new Map<string, SnapshotFileCacheEntry>();

@@ -1897,7 +1897,7 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 			checkoutBasis = { ...(stand.headBound ? {} : { version: stand.version }), head_bound: stand.headBound || !head };
 			let requests: DirectionRequestView[] | undefined;
 			let requestEvidenceError: string | undefined;
-			try { requests = reconciledRequests(db, path, bootstrap, factoryId); }
+			try { requests = reconciledRequests(db, path, bootstrap, factoryId, { assessCheckout: request.assessCheckout }); }
 			catch (error) { requestEvidenceError = errorMessage(error); }
 			let proposals: ReturnType<typeof proposalView>[] | undefined;
 			let proposalEvidenceError: string | undefined;

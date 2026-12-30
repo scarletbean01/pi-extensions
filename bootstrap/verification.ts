@@ -5,6 +5,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import type { VerificationSummary } from "./contracts.ts";
+import { savedRecordError, type RecordCache } from "./record-cache.ts";
 import { assertIdentityMatches, atomicJson, errorMessage, isRecord, readJson, type CompletionExpectation, type CompletionIdentity } from "./session-store.ts";
 import {
 	captureSnapshot,
@@ -329,6 +330,24 @@ export function readVerificationRecords(sessionDir: string, instanceId: string, 
 	const path = verificationPath(sessionDir, recordKey);
 	if (!existsSync(path)) return [];
 	return parseVerificationFile(readJson<unknown>(path), { instance_id: instanceId, ...(recordKey === instanceId ? {} : { attempt_id: recordKey }), ...(expectedRunId ? { run_id: expectedRunId } : {}) }).records;
+}
+
+/** Why a node's saved check record cannot be used, without comparing it with the checkout. */
+export function verificationRecordError(
+	cache: RecordCache | undefined,
+	sessionDir: string,
+	instanceId: string,
+	runId: string,
+	recordKey = instanceId,
+): string | undefined {
+	return savedRecordError(cache, verificationPath(sessionDir, recordKey), `${runId}:${instanceId}`, () => {
+		try {
+			readVerificationRecords(sessionDir, instanceId, runId, recordKey);
+			return undefined;
+		} catch (error) {
+			return errorMessage(error);
+		}
+	});
 }
 
 export function evaluateApplicability(

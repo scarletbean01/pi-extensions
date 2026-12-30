@@ -206,6 +206,10 @@ _Avoid_: Nit, advisory finding, verdict
 A review finding worth recording that does not prevent the work from proceeding under the existing assignment.
 _Avoid_: Blocker finding, revision request, approval verdict
 
+**Check evidence**:
+Whether a **Node**'s required check holds for the checkout as it is now: passing, failed, stale, unverified or missing. It is distinct from the saved record of a check run.
+_Avoid_: Evidence (alone), verification result
+
 **Non-convergence suspicion**:
 A report-only notice that a structured review loop may not be making progress, shown with the evidence behind it: two consecutive rejections whose Blockers recur in the same file, a repository state across the checks compared that is identical to the previous attempt's or returns to an earlier attempt's, and no check improving. Verification evidence must come from the builder's attempts; checks recorded only by the reviewer do not count. It is not a **Verdict**, route, stop, charge or **Run** outcome, and insufficient evidence never produces one.
 _Avoid_: Stalled (the liveness diagnosis of an **Agent** with no recent activity), stall verdict, non-convergence failure

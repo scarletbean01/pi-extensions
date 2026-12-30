@@ -371,16 +371,16 @@ test("evidence for the checks a node must pass is exposed as missing, unverified
 	record("types", "fail");
 	record("docs", "pass", { scope: ["docs"] });
 	finish(run, f.configs[0], "success");
-	const evidenceOf = () => Object.fromEntries(f.service.status(run.task_id).agents[0].evidence!.map(item => [item.check, item.status]));
+	const evidenceOf = () => Object.fromEntries(f.service.status(run.task_id, undefined, { assessCheckout: true }).agents[0].evidence!.map(item => [item.check, item.status]));
 	// "tests" and "docs" passed; the later "lint" run edited the project, which makes "tests" (whole-project scope) stale already.
 	assert.deepEqual(evidenceOf(), { tests: "stale", lint: "unverified", types: "failed", docs: "passing", perf: "missing" });
 	record("tests", "pass");
 	writeFileSync(join(f.cwd, "code.txt"), "v2: changed after the checks ran");
 	assert.deepEqual(evidenceOf(), { tests: "stale", lint: "unverified", types: "failed", docs: "passing", perf: "missing" }, "a change outside docs/ leaves the docs-scoped check current");
-	const text = formatAgentStates(f.service.status(run.task_id).agents);
+	const text = formatAgentStates(f.service.status(run.task_id, undefined, { assessCheckout: true }).agents);
 	assert.match(text, /\[evidence: tests stale, lint unverified, types failed, docs passing, perf missing\]/);
 	assert.match(text, /\[checks: tests=pass\/stale/, "the recorded verification summary is still shown");
-	assert.equal(f.service.status(run.task_id).agents[1].evidence, undefined, "a node with no required checks has no evidence to show");
+	assert.equal(f.service.status(run.task_id, undefined, { assessCheckout: true }).agents[1].evidence, undefined, "a node with no required checks has no evidence to show");
 });
 
 // ---- compatibility fixtures: records written before this release, and records this release cannot read ----
@@ -438,7 +438,7 @@ test("an unsupported or foreign disposition or evidence record is reported for t
 	const good = dispositionRecord(f.configs[1], "blocked", "n1 failed", [{ node_id: "n1", state: "failed", reason: "x" }], new Date().toISOString());
 	const check = (record: unknown, pattern: RegExp) => {
 		atomicJson(dispositionPath(run.session_dir, second.instance_id), record);
-		const status = f.service.status(run.task_id);
+		const status = f.service.status(run.task_id, undefined, { assessCheckout: true });
 		assert.match(status.agents[1].error!, pattern);
 		assert.equal(status.agents[1].execution, "needs_attention", "an unreadable record is an attention condition, not a guess");
 		assert.equal(status.agents[0].error, undefined, "the other nodes stay readable");
@@ -449,5 +449,5 @@ test("an unsupported or foreign disposition or evidence record is reported for t
 	check({ version: 1 }, /disposition identity mismatch \(no identity recorded\)/);
 	writeFileSync(verificationPath(run.session_dir, first.instance_id), JSON.stringify({ version: 4, records: [] }));
 	rmSync(dispositionPath(run.session_dir, second.instance_id));
-	assert.deepEqual(f.service.status(run.task_id).agents[0].evidence, [{ check: "tests", status: "unverified" }]);
+	assert.deepEqual(f.service.status(run.task_id, undefined, { assessCheckout: true }).agents[0].evidence, [{ check: "tests", status: "unverified" }]);
 });

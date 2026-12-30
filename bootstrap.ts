@@ -231,8 +231,8 @@ export default function (pi: ExtensionAPI) {
 		status: (taskId, cwd) => service.readPassiveStatus(taskId, cwd),
 		settlementObservations: (taskId, cwd) => service.settlementObservations(taskId, cwd),
 		directionObservation: (request, cwd, dbPath, receiver) => service.directionObservation(request, cwd, dbPath, receiver),
-		directionRouting: (request, cwd, dbPath, evidence) => service.directionRouting(request, cwd, dbPath, evidence),
-		directionExhaustions: (ids, cwd, dbPath, definition, evidenceFor, hasSavedAnswer) => service.directionExhaustions(ids, cwd, dbPath, definition, evidenceFor, hasSavedAnswer),
+		directionRouting: (request, cwd, dbPath, evidence, options) => service.directionRouting(request, cwd, dbPath, evidence, options),
+		directionExhaustions: (ids, cwd, dbPath, definition, evidenceFor, hasSavedAnswer, options) => service.directionExhaustions(ids, cwd, dbPath, definition, evidenceFor, hasSavedAnswer, options),
 	});
 	const samePath = (a: string, b: string): boolean => {
 		const canonical = (path: string) => { try { return realpathSync(path); } catch { return resolve(path); } };
@@ -496,7 +496,7 @@ export default function (pi: ExtensionAPI) {
 						throw new Error('factory_inspect "version" must be a version token like "v1"');
 					}
 					const { factoryId } = resolveFactoryTarget(params.factory_id);
-					const result = factory({ action: "inspect", factory_id: factoryId, ...(params.version !== undefined ? { version: params.version } : {}) });
+					const result = factory({ action: "inspect", factory_id: factoryId, assessCheckout: true, ...(params.version !== undefined ? { version: params.version } : {}) });
 					observeFactory(result);
 					return response(JSON.stringify(result, null, 2), { result });
 				}
@@ -860,7 +860,7 @@ export default function (pi: ExtensionAPI) {
 				if (action === "inspect") {
 					if (rest.length < 1 || rest.length > 2 || (rest[1] !== undefined && !VERSION_PATTERN.test(rest[1]))) throw new Error("Usage: /factory inspect <factory> [version, for example v1]");
 					const { factoryId } = resolveFactoryTarget(rest[0]);
-					ctx.ui.notify(JSON.stringify(factory({ action: "inspect", factory_id: factoryId, ...(rest[1] !== undefined ? { version: rest[1] } : {}) }), null, 2), "info");
+					ctx.ui.notify(JSON.stringify(factory({ action: "inspect", factory_id: factoryId, assessCheckout: true, ...(rest[1] !== undefined ? { version: rest[1] } : {}) }), null, 2), "info");
 					return;
 				}
 				if (action === "queue") {
@@ -1720,7 +1720,7 @@ export default function (pi: ExtensionAPI) {
 		if (blocking) beginInFlightObservation(taskId);
 		let status: RunStatus & { timed_out: boolean };
 		try {
-			status = waitMs ? await service.waitForStatus(taskId, waitMs, cwd, signal, true) : { ...await service.statusWithCleanup(taskId, cwd, undefined, signal, true), timed_out: false };
+			status = waitMs ? await service.waitForStatus(taskId, waitMs, cwd, signal, true, { assessCheckout: true }) : { ...await service.statusWithCleanup(taskId, cwd, undefined, signal, true, { assessCheckout: true }), timed_out: false };
 			observeStatus(status);
 			if (status.outcome.terminal) observedTerminalRuns.add(status.manifest.task_id);
 		} finally {
@@ -2135,7 +2135,7 @@ export default function (pi: ExtensionAPI) {
 			const taskId = typeof args === "string" ? args.trim() : "";
 			try {
 				if (taskId) {
-					const status = await service.statusWithCleanup(taskId, ctx.cwd, undefined, undefined, true);
+					const status = await service.statusWithCleanup(taskId, ctx.cwd, undefined, undefined, true, { assessCheckout: true });
 					const cleanup = formatAutomaticCleanup(status.manifest) ?? status.cleanup_wait_reason;
 					const learnedLine = status.manifest.learned_constraints ? `\nLearned constraints: ${formatLearnedConstraintsSummary(status.manifest.learned_constraints)}` : "";
 					ctx.ui.notify(`Run ${taskId} [${status.manifest.status}/${status.manifest.phase}]${learnedLine}\n${formatAgentStates(status.agents, status.manifest.topology)}\n${formatRunOutcome(status.outcome, status.agents, status.escalation)}${cleanup ? `\n${cleanup}` : ""}`, status.worker_errors.length || status.delivery_errors.length || status.manifest.cleanup_errors?.length ? "warning" : "info");

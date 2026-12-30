@@ -1,3 +1,11 @@
+# Faster status polling
+
+## What is new
+
+- **Background status reads no longer scan the checkout:** the run widget, the polls inside a wait, and the factory scheduler, settlement and inspection leave check evidence, verification applicability and the risk lane out. `bootstrap_status`, `/boot <task_id>` and reports still show them. Unreadable check and lane records are still reported. Factory inspection likewise computes a direction request's risk lane only where it is shown (`/factory requests`, `/factory respond`, `/factory inspect` and `factory_inspect` inspect), so the scheduler no longer scans the checkout while a request waits.
+- **Larger checkouts are cached:** the in-memory file-hash cache holds 250,000 entries (previously 10,000), as many files as a snapshot may hold. Above the old limit every file was read again on each snapshot. A large checkout now keeps more hashes in the Pi process's memory.
+- **No format change:** run records, manifests and factory storage are unchanged.
+
 # Model ladders and persona fallback in factories (`v13`)
 
 ## What is new

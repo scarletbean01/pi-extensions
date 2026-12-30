@@ -222,7 +222,7 @@ test("disjoint ladder nodes sharing one persona overlap, climb while sibling is 
 	// Duplicate wake must not re-admit join.
 	assert.equal(await joiner.beforeStart(wakeFrom(alpha2, joinEntry.instance_id)), undefined);
 
-	const finalStatus = f.service.status(manifest.task_id);
+	const finalStatus = f.service.status(manifest.task_id, undefined, { assessCheckout: true });
 	assert.equal(finalStatus.outcome.state, "succeeded");
 	const alphaFinal = finalStatus.agents.find(a => a.node_id === "alpha")!;
 	const betaFinal = finalStatus.agents.find(a => a.node_id === "beta")!;

@@ -38,8 +38,9 @@ import {
 	inputDigest, isLegacyClaim, parseHandoffClaim, reviewDeliveryClaimed, type HandoffView,
 } from "./handoff.ts";
 import { isLaunchOwnerAlive, readNodeSuccessions, successionOutcomeKey, successionRootInstances, successorExitedWithoutOutcome, type SuccessionRecord } from "./succession-store.ts";
-import { assessRiskLane, laneAfterPath, type RiskLaneAssessment } from "./lanes.ts";
+import { assessRiskLane, laneAfterPath, laneRecordError, type RiskLaneAssessment } from "./lanes.ts";
 import { riskLaneCooperationGroup } from "./checkout-observation.ts";
+import type { RecordCache } from "./record-cache.ts";
 import {
 	aggregateRun, decideAdmission, deriveEdgeState, effectiveDependencyPolicy, executionFromResult,
 	NOT_EXECUTED_STATES,
@@ -88,7 +89,7 @@ import {
 	type SteeringProjection, type SteeringRunContext,
 } from "./steering.ts";
 import {
-	evaluateNodeVerification, verificationPath,
+	evaluateNodeVerification, verificationPath, verificationRecordError,
 	type RepoSnapshot, type SnapshotFileCacheEntry, type SnapshotOptions, type VerificationEvaluation,
 } from "./verification.ts";
 import {
@@ -234,11 +235,20 @@ export interface RunStatus {
 	cleanup_wait_reason?: string;
 }
 
+export interface StatusOptions {
+	/**
+	 * Compare saved check and lane records with the checkout, for status text and reports shown to a user or agent.
+	 * Without it `verification`, `evidence` and `risk_lane` are left out, and unreadable records are still reported.
+	 */
+	assessCheckout?: boolean;
+}
+
 export interface ObservationDeps {
 	store: SessionStore;
 	now: () => number;
 	defaultCoordinationPath: () => string;
 	snapshotFileHashCache: Map<string, SnapshotFileCacheEntry>;
+	recordCache?: RecordCache;
 	env?: NodeJS.ProcessEnv;
 	/** Optional hook so steering queries can route through `BootstrapService.status` under passive observation mode. */
 	readPassiveStatusForSteering?: (taskId: string, cwd?: string) => RunStatus;
@@ -719,10 +729,21 @@ export function decisionAttemptRiskLane(
 	liveIfNoAfterSnapshot: boolean,
 	fileHashCache?: Map<string, SnapshotFileCacheEntry>,
 ): RiskLaneAssessment | undefined {
+	const params = riskLaneParams(manifest, entry, number, liveIfNoAfterSnapshot, fileHashCache);
+	return params && assessRiskLane(params);
+}
+
+function riskLaneParams(
+	manifest: BootstrapManifest,
+	entry: AgentLaunch,
+	number: number,
+	liveIfNoAfterSnapshot: boolean,
+	fileHashCache?: Map<string, SnapshotFileCacheEntry>,
+): Parameters<typeof assessRiskLane>[0] | undefined {
 	if (!manifest.lanes || manifest.session_dir_removed) return undefined;
 	const loop = reviewLoopFor(manifest.review_plan, entry.instance_id);
 	if (!loop || loop.reviewer !== entry.instance_id) return undefined;
-	return assessRiskLane({
+	return {
 		sessionDir: manifest.session_dir,
 		runId: manifest.task_id,
 		projectCwd: manifest.project_cwd,
@@ -734,7 +755,7 @@ export function decisionAttemptRiskLane(
 		liveIfNoAfterSnapshot,
 		...(fileHashCache ? { fileHashCache } : {}),
 		cooperationGroup: riskLaneCooperationGroup({ task_id: manifest.task_id, instance_id: entry.instance_id, review_plan: manifest.review_plan }),
-	});
+	};
 }
 
 export function readAttemptWriteScope(
@@ -808,6 +829,7 @@ export function reviewAttempt(
 	entry: AgentLaunch,
 	number: number,
 	loop: ReviewLoop,
+	{ lane = true }: { lane?: boolean } = {},
 ): ReportReviewHistory["attempts"][number] | undefined {
 	const isFallbackAttempt = Boolean(loop.fallback?.instance_id && number === fallbackAttemptNumber(loop));
 	const fallbackBuilder = isFallbackAttempt && entry.instance_id === loop.target
@@ -834,7 +856,7 @@ export function reviewAttempt(
 				: undefined;
 		} catch (error) { throw new Error(`${nodeLabel(entry)} attempt ${number}: ${errorMessage(error)}`); }
 		const verdict = route && loop[route];
-		const risk_lane = decisionAttemptRiskLane(manifest, entry, number, false);
+		const risk_lane = lane ? decisionAttemptRiskLane(manifest, entry, number, false) : undefined;
 		const writeScope = readAttemptWriteScope(manifest, entry, number, executionFromResult(result.status).state);
 		return {
 			number,
@@ -852,7 +874,7 @@ export function reviewAttempt(
 	if (existsSync(dispositionFile)) {
 		try {
 			const disposition = parseDisposition(readJson<unknown>(dispositionFile), expected);
-			const risk_lane = decisionAttemptRiskLane(manifest, entry, number, false);
+			const risk_lane = lane ? decisionAttemptRiskLane(manifest, entry, number, false) : undefined;
 			const writeScope = readAttemptWriteScope(manifest, entry, number, disposition.state);
 			return {
 				number,
@@ -1263,6 +1285,7 @@ export function observeRunStatus(
 	deps: ObservationDeps,
 	manifest: BootstrapManifest,
 	repair?: StandaloneStatusRepair,
+	{ assessCheckout = false }: StatusOptions = {},
 ): RunStatus {
 	const factoryManaged = isFactoryManagedRun(deps, manifest.task_id, manifest.project_cwd, manifest);
 	const results: BootstrapResult[] = [];
@@ -2072,7 +2095,10 @@ export function observeRunStatus(
 		}
 		let nodeVerification: ReturnType<typeof evaluateNodeVerification> | undefined;
 		if (available && existsSync(verificationPath(manifest.session_dir, key))) {
-			try {
+			if (!assessCheckout) {
+				const error = verificationRecordError(deps.recordCache, manifest.session_dir, entry.instance_id, manifest.task_id, key);
+				if (error !== undefined) workerErrors.push(`${label}: unusable verification record: ${error}`);
+			} else try {
 				nodeVerification = evaluateNodeVerification(manifest.session_dir, entry.instance_id, manifest.project_cwd, undefined, manifest.task_id, key, statusSnapshotOptions);
 				if (nodeVerification.evaluations.length) state.verification = nodeVerification.evaluations;
 			} catch (error) {
@@ -2081,7 +2107,7 @@ export function observeRunStatus(
 		}
 		if (state.error && state.state !== "done" && state.state !== "closed") state.state = "error";
 		// Evidence for the checks this node must pass, against the project as it is now.
-		if (available && entry.required_checks?.length) {
+		if (assessCheckout && available && entry.required_checks?.length) {
 			if (nodeVerification) {
 				const byCheckId = new Map(nodeVerification.evaluations.map(ev => [ev.check_id, ev]));
 				state.evidence = entry.required_checks.map(check => {
@@ -2116,7 +2142,7 @@ export function observeRunStatus(
 			for (let number = 1; number <= latest; number++) {
 				if (number === latest && (!isReviewer || !agent.result_status)) continue;
 				try {
-					const attempt = reviewAttempt(manifest, entry, number, loop);
+					const attempt = reviewAttempt(manifest, entry, number, loop, { lane: false });
 					if (attempt?.verdict) lastVerdict = attempt.verdict;
 				} catch (error) {
 					const reason = errorMessage(error);
@@ -2136,7 +2162,7 @@ export function observeRunStatus(
 					const resFile = resultPath(manifest.session_dir, key);
 					if (!existsSync(resFile)) continue;
 					try {
-						const attempt = reviewAttempt(manifest, entry, number, loop);
+						const attempt = reviewAttempt(manifest, entry, number, loop, { lane: false });
 						if (attempt) (agent.unreviewed_attempts ??= []).push({ attempt_id: key, state: attempt.state, summary: attempt.summary, result_path: resFile });
 					} catch (error) {
 						const reason = errorMessage(error);
@@ -2167,11 +2193,16 @@ export function observeRunStatus(
 				);
 				if (hasLaneActivity) {
 					const live = !revState.result_status && revState.execution !== "blocked" && revState.execution !== "cancelled";
-					const riskLane = decisionAttemptRiskLane(manifest, revEntry, attempt, live, live ? deps.snapshotFileHashCache : undefined);
-					if (riskLane) {
-						revState.risk_lane = riskLane;
-						if (riskLane.error) workerErrors.push(`${nodeLabel(revEntry)}: ${riskLane.error}`);
+					let laneError: string | undefined;
+					if (assessCheckout) {
+						const riskLane = decisionAttemptRiskLane(manifest, revEntry, attempt, live, live ? deps.snapshotFileHashCache : undefined);
+						if (riskLane) revState.risk_lane = riskLane;
+						laneError = riskLane?.error;
+					} else {
+						const params = riskLaneParams(manifest, revEntry, attempt, live);
+						laneError = params && laneRecordError(params, deps.recordCache);
 					}
+					if (laneError) workerErrors.push(`${nodeLabel(revEntry)}: ${laneError}`);
 				}
 			}
 		}
@@ -2778,7 +2809,7 @@ export function observeRunStatus(
 							const maxBuilderAtt = Math.max(1, activeEsc.fallback_attempt - 1);
 							for (let n = 1; n <= maxBuilderAtt; n++) {
 								try {
-									const revAtt = reviewAttempt(manifest, rootEntry, n, escLoop);
+									const revAtt = reviewAttempt(manifest, rootEntry, n, escLoop, { lane: false });
 									if (!revAtt) continue;
 									const attId = attemptKey(manifest.review_plan, rootEntry.instance_id, n);
 									const status = revAtt.state === "succeeded" ? "success" as const
@@ -3605,15 +3636,15 @@ export function observeList(deps: ObservationDeps, limit = 10): BootstrapManifes
 	return deps.store.list(limit).map(manifest => observeManifest(deps, manifest));
 }
 
-export function observeStatus(deps: ObservationDeps, taskId: string, cwd?: string): RunStatus {
+export function observeStatus(deps: ObservationDeps, taskId: string, cwd?: string, options?: StatusOptions): RunStatus {
 	assertSafeManagedFallbackManifest(deps, taskId, cwd);
-	return observeRunStatus(deps, observeManifest(deps, deps.store.load(taskId, cwd)));
+	return observeRunStatus(deps, observeManifest(deps, deps.store.load(taskId, cwd)), undefined, options);
 }
 
 /** Visibility-only read that can render an explicit unavailable result after session files are removed. */
-export function observeStatusForVisibility(deps: ObservationDeps, taskId: string, cwd?: string): RunStatus {
+export function observeStatusForVisibility(deps: ObservationDeps, taskId: string, cwd?: string, options?: StatusOptions): RunStatus {
 	assertSafeManagedFallbackManifest(deps, taskId, cwd);
-	return observeRunStatus(deps, observeManifest(deps, deps.store.load(taskId, cwd, true)));
+	return observeRunStatus(deps, observeManifest(deps, deps.store.load(taskId, cwd, true)), undefined, options);
 }
 
 export function readNodeAttemptCounts(manifest: BootstrapManifest): { counts?: NodeAttemptCount[]; error?: string } {
@@ -3880,7 +3911,7 @@ export function readOnlyReport(deps: ObservationDeps, taskId: string, cwd?: stri
 	if (!isFactoryManagedRun(deps, taskId, cwd)) {
 		throw new Error(`Run "${taskId}" is not factory-managed; use bootstrap_report to persist a standalone report`);
 	}
-	const status = observeStatusForVisibility(deps, taskId, cwd);
+	const status = observeStatusForVisibility(deps, taskId, cwd, { assessCheckout: true });
 	const manifest = status.manifest;
 	const results = assembleReportEntries(status, undefined, { allowUnreported: true });
 	const reported = new Set(results.map(entry => entry.node_id));
@@ -4017,6 +4048,7 @@ export function directionExhaustions(
 	definition: BoundDirectionDefinition,
 	evidenceFor: (node: string, key: string) => ReturnType<typeof requestDecisionEvidence>,
 	hasSavedAnswer = false,
+	{ assessCheckout = false }: StatusOptions = {},
 ): DirectionRequestView[] {
 	if (!hasSavedAnswer && !hasExhaustionCandidate(ids.task_id, cwd, definition)) return [];
 	assertSafeManagedFallbackManifest(deps, ids.task_id, cwd);
@@ -4027,6 +4059,9 @@ export function directionExhaustions(
 	}
 	const dir = manifest.session_dir;
 	verifyBoundReviewPlan(definition, manifest.review_plan, manifest.pane_manifest);
+	const laneFor = (entry: AgentLaunch, attempt: number, resultFile: string) => assessCheckout
+		? decisionAttemptRiskLane(manifest, entry, attempt, !pathEntryExists(resultFile), deps.snapshotFileHashCache)
+		: undefined;
 	const results: DirectionRequestView[] = [];
 	const handledLadderRoots = new Set<string>();
 	const emittedRequestIds = new Set<string>();
@@ -4159,7 +4194,7 @@ export function directionExhaustions(
 			}
 			if (endedMemberLadder.evidence.exhausted) {
 				const createdAt = outcome.claim?.claimed_at ?? disposition!.recorded_at;
-				const risk_lane = decisionAttemptRiskLane(manifest, entry, attempt, !pathEntryExists(resultFile));
+				const risk_lane = laneFor(entry, attempt, resultFile);
 				const view = buildLadderExhaustionView({
 					ids, manifest,
 					nodeId: endedMemberLadder.entry.node_id,
@@ -4219,7 +4254,7 @@ export function directionExhaustions(
 			const evidence = evidenceFor(node.node_id, key);
 			if ((evidence.requireRoute && !evidence.approval) || (evidence.approval && (!evidence.approvalDelivered || evidence.approval.verdict !== loop[route]))) throw new Error(`Exhausted verdict for ${key} contradicts the bound human choice or delivery evidence`);
 		}
-		const risk_lane = decisionAttemptRiskLane(manifest, entry, attempt, !pathEntryExists(resultFile));
+		const risk_lane = laneFor(entry, attempt, resultFile);
 		const createdAt = outcome.claim?.claimed_at ?? disposition!.recorded_at;
 		if (builderLadder?.evidence.exhausted) {
 			const fallbackNote = !builderLadder.isFallback
@@ -4305,13 +4340,16 @@ export function directionRouting(
 	cwd: string,
 	dbPath: string,
 	evidence: ReturnType<typeof requestDecisionEvidence>,
+	{ assessCheckout = false }: StatusOptions = {},
 ): DirectionRoutingView {
 	const { manifest, entry, actorEntry, dir, key } = directionAttempt(deps, request, cwd, dbPath);
 	verifyBoundReviewPlan(evidence.definition, manifest.review_plan, manifest.pane_manifest);
 	const loop = reviewLoopFor(manifest.review_plan, entry.instance_id);
 	if (loop?.reviewer !== entry.instance_id || !evidence.decision) throw new Error("Run decision does not match the bound definition");
 	const path = resultPath(dir, key);
-	const risk_lane = decisionAttemptRiskLane(manifest, entry, attemptNumber(key), !pathEntryExists(path));
+	const risk_lane = assessCheckout
+		? decisionAttemptRiskLane(manifest, entry, attemptNumber(key), !pathEntryExists(path), deps.snapshotFileHashCache)
+		: undefined;
 	const outcome = readOutcomeClaimSafe(dir, cancelIdentity(manifest, actorEntry, key), key);
 	if (outcome.error) throw new Error(outcome.error);
 	if (!pathEntryExists(path)) {

@@ -996,7 +996,7 @@ test("Finding D: required checks on rung-2 winner pass admission and status evid
 		const nStart = await n.beforeStart(wakeFrom(sw, nEntry.instance_id));
 		assert.ok(nStart, `dependent must be admitted with verified rung-2 winner (${joinMode ? "join" : "single"})`);
 		assert.match(JSON.stringify(nStart), /WINNER-CHECKED/);
-		const status = f.service.status(m.task_id);
+		const status = f.service.status(m.task_id, undefined, { assessCheckout: true });
 		const buildStatus = status.agents.find(a => a.node_id === "build")!;
 		assert.deepEqual(buildStatus.evidence, [{ check: "unit", status: "passing" }]);
 		await sw.shutdown("quit");

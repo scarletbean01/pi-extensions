@@ -1084,7 +1084,7 @@ tracerTest("delegate reviewer gate settles blocked on closed Risk lane via evalu
 	assert.equal(disposition.delegate_evidence?.permission_posture, "scoped");
 	assert.equal(disposition.delegate_evidence?.error_class, null);
 	assert.equal(disposition.delegate_evidence?.session_id, "gate-1");
-	const status = observeStatus(deps, taskId);
+	const status = observeStatus(deps, taskId, undefined, { assessCheckout: true });
 	assert.equal(status.outcome.state, "blocked");
 	const gateStatus = status.agents.find(a => a.node_id === "gate");
 	assert.equal(gateStatus?.execution, "blocked");

@@ -10,6 +10,7 @@ import { reviewLoopFor, type ReviewPlan } from "./review-plan.ts";
 import { resolveLadderAttemptRecord, resolveLadderRootInstance } from "./ladder-speaker.ts";
 import { requireReviewedBuilderAttempt, reviewedBuilderAttempt } from "./review-pairing.ts";
 import { assertNoSymlinkPath, atomicJson, errorMessage, isRecord, pathEntryExists, publishExclusive, readRegularJsonNoSymlink } from "./session-store.ts";
+import { savedRecordError, type RecordCache } from "./record-cache.ts";
 import { captureSnapshot, diffSnapshots, isExcludedEntry, type RepoSnapshot, type SnapshotFileCacheEntry, type SnapshotOptions } from "./snapshot.ts";
 import type { PlannedDecision } from "./decisions.ts";
 import type { InterventionPolicy } from "./intervention.ts";
@@ -780,7 +781,7 @@ function unknownCheckoutLane(lanes: LaneConfig, reason: string): RiskLaneAssessm
 	return { lane, deciding_paths: [], requirement: LANE_REQUIREMENTS[lane], unknown_scope: true, reason: `Checkout observation is not attributable: ${reason}`, error: reason };
 }
 
-export function assessRiskLane(params: {
+type LaneAssessmentParams = {
 	sessionDir: string;
 	runId: string;
 	projectCwd: string;
@@ -792,22 +793,27 @@ export function assessRiskLane(params: {
 	reviewPlan?: ReviewPlan;
 	fileHashCache?: Map<string, SnapshotFileCacheEntry>;
 	cooperationGroup?: string;
-}): RiskLaneAssessment {
-	const { sessionDir, runId, projectCwd, lanes, reviewerInstance, reviewerNodeId, attempt, liveIfNoAfterSnapshot, fileHashCache, cooperationGroup } = params;
+};
+
+type LaneRecordReader = typeof readLaneSnapshotSafe;
+
+/** The saved records a lane assessment rests on. None of this walks the checkout. */
+function readLaneRecords(params: LaneAssessmentParams, read: LaneRecordReader) {
+	const { sessionDir, runId, projectCwd, reviewerInstance, attempt, liveIfNoAfterSnapshot, cooperationGroup } = params;
 	const speaker = resolveLadderAttemptRecord(sessionDir, runId, reviewerInstance, attempt, true).instance_id;
 	const observationPath = laneObservationErrorPath(sessionDir, speaker, attempt);
 	if (pathEntryExists(observationPath)) {
 		try {
 			const evidence = readRegularJsonNoSymlink<unknown>(observationPath, "Risk-lane checkout observation error");
-			if (isRecord(evidence) && evidence.run_id === runId && typeof evidence.reason === "string") return unknownCheckoutLane(lanes, evidence.reason);
+			if (isRecord(evidence) && evidence.run_id === runId && typeof evidence.reason === "string") return { unattributable: evidence.reason };
 		} catch { /* damaged evidence still prevents attribution */ }
-		return unknownCheckoutLane(lanes, "Unreadable observation evidence");
+		return { unattributable: "Unreadable observation evidence" };
 	}
 	if (liveIfNoAfterSnapshot && cooperationGroup && !pathEntryExists(laneAfterPath(sessionDir, speaker, attempt))) {
 		const continuityError = readCheckoutContinuityLoss({ sessionDir, runId, projectCwd, cooperationGroup });
-		if (continuityError) return unknownCheckoutLane(lanes, continuityError);
+		if (continuityError) return { unattributable: continuityError };
 	}
-	const beforeRes = readLaneSnapshotSafe(laneBeforePath(sessionDir, reviewerInstance, 1), {
+	const beforeRes = read(laneBeforePath(sessionDir, reviewerInstance, 1), {
 		kind: "before", runId, reviewer: reviewerInstance, attempt: 1, projectCwd,
 	});
 	// The comparison still uses the original loop-wide baseline. Validate the paired builder's own before-snapshot too.
@@ -816,20 +822,38 @@ export function assessRiskLane(params: {
 	try {
 		if (loop) builderAttempt = requireReviewedBuilderAttempt(sessionDir, runId, loop, attempt).attempt;
 	} catch (error) {
-		return unknownCheckoutLane(lanes, errorMessage(error));
+		return { unattributable: errorMessage(error) };
 	}
 	let attemptBeforeError: string | undefined;
 	if (builderAttempt > 1) {
-		const attBefore = readLaneSnapshotSafe(laneBeforePath(sessionDir, reviewerInstance, builderAttempt), {
+		const attBefore = read(laneBeforePath(sessionDir, reviewerInstance, builderAttempt), {
 			kind: "before", runId, reviewer: reviewerInstance, attempt: builderAttempt, projectCwd,
 		});
 		if (attBefore.error) attemptBeforeError = attBefore.error;
 	}
 
 	const afterFile = laneAfterPath(sessionDir, speaker, attempt);
-	const afterRes = readLaneSnapshotSafe(afterFile, {
+	const afterRes = read(afterFile, {
 		kind: "after", runId, reviewer: speaker, attempt, projectCwd,
 	});
+	const errors = [beforeRes.error, attemptBeforeError, afterRes.error].filter((e): e is string => Boolean(e));
+	return { beforeRes, afterRes, errors };
+}
+
+/** The `error` `assessRiskLane` would report, from saved records only: the lane itself is not derived. */
+export function laneRecordError(params: LaneAssessmentParams, cache: RecordCache | undefined): string | undefined {
+	const records = readLaneRecords(params, (path, expected) => {
+		const error = savedRecordError(cache, path, JSON.stringify(expected), () => readLaneSnapshotSafe(path, expected).error);
+		return error === undefined ? {} : { error };
+	});
+	return records.unattributable !== undefined ? records.unattributable : records.errors.join("; ") || undefined;
+}
+
+export function assessRiskLane(params: LaneAssessmentParams): RiskLaneAssessment {
+	const { projectCwd, lanes, reviewerNodeId, attempt, liveIfNoAfterSnapshot, fileHashCache } = params;
+	const records = readLaneRecords(params, readLaneSnapshotSafe);
+	if (records.unattributable !== undefined) return unknownCheckoutLane(lanes, records.unattributable);
+	const { beforeRes, afterRes, errors } = records;
 
 	let afterSnapshot: RepoSnapshot | undefined = afterRes.record?.snapshot;
 	let afterMissingError: string | undefined;
@@ -867,7 +891,6 @@ export function assessRiskLane(params: {
 		}
 	}
 
-	const errors = [beforeRes.error, attemptBeforeError, afterRes.error].filter((e): e is string => Boolean(e));
 	const beforeSnap = beforeRes.record?.snapshot;
 	const beforeLegacy = beforeRes.record !== undefined && beforeRes.record.version === 1;
 	const unknownReasons: string[] = [...errors];

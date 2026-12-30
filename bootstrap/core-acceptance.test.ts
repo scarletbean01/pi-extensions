@@ -574,7 +574,7 @@ test("composition: partial/failed predecessors, stale verification evidence, and
 		messageType: "custom",
 		message: { customType: "coms-inbound", details: { sender_session: "session-a1-build" }, content: v1.sent[0].params.prompt },
 	});
-	st = f.service.status(staleChain.task_id);
+	st = f.service.status(staleChain.task_id, undefined, { assessCheckout: true });
 	assert.equal(st.agents[0].execution, "succeeded", "historical success result must be retained");
 	assert.equal(st.agents[0].verification?.[0].applicability, "stale");
 	assert.equal(st.agents[0].evidence?.[0].status, "stale");
@@ -609,7 +609,7 @@ test("composition: partial/failed predecessors, stale verification evidence, and
 	const d1CompleteErr = await d1.complete({ status: "success", summary: "Claimed pass", detail: "" });
 	assert.equal(d1CompleteErr.isError, true);
 	assert.match(d1CompleteErr.content[0].text, /unknown applicability|changed during check/i);
-	const duringStatus = f.service.status(duringChain.task_id);
+	const duringStatus = f.service.status(duringChain.task_id, undefined, { assessCheckout: true });
 	assert.equal(duringStatus.agents[0].verification?.[0].applicability, "unknown");
 	assert.equal(duringStatus.agents[0].evidence?.[0].status, "unverified");
 
@@ -922,7 +922,7 @@ test("composition: team ownership concurrency/serialization, independent vs fail
 	assert.equal(blockedTool.block, true);
 	await cr2.settled({ aborted: true });
 	await new Promise(resolve => setTimeout(resolve, 1100));
-	const cancelStatus = fc.service.status(cancelRun.task_id);
+	const cancelStatus = fc.service.status(cancelRun.task_id, undefined, { assessCheckout: true });
 	assert.deepEqual(cancelStatus.agents.map(a => a.execution), ["succeeded", "cancelled", "blocked"]);
 	assert.equal(cancelStatus.agents[0].evidence?.[0].status, "passing");
 	clock += 2500;

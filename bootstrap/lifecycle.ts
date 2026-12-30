@@ -5,6 +5,7 @@
  * and repair/cancellation/recovery/cleanup (`repair-cleanup.ts`) while preserving all public
  * interfaces, exports, lock ordering, and standalone compatibility behavior.
  */
+import type { RecordCache } from "./record-cache.ts";
 import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -32,7 +33,7 @@ import {
 	isActiveNonTerminalRun as isPassiveActiveNonTerminalRun, isFactoryManagedRun as checkFactoryManagedRun,
 	isSteerableRun as isPassiveSteerableRun, listSteerableNodes as listPassiveSteerableNodes,
 	listSteerableRuns as listPassiveSteerableRuns, listSteeringNotes as listPassiveSteeringNotes,
-	observeList, observeStatus, observeStatusForVisibility, readOnlyReport as buildReadOnlyReport,
+	observeList, observeStatus, observeStatusForVisibility, readOnlyReport as buildReadOnlyReport, type StatusOptions,
 	selectAgents, settlementObservations as observeSettlementObservations,
 	validateFactoryNonReleaseEvidence as checkFactoryNonReleaseEvidence,
 	validateFactoryPreReleaseAbortAndExit as checkFactoryPreReleaseAbortAndExit,
@@ -135,6 +136,7 @@ export class BootstrapService {
 	private readonly execPath: string;
 	private readonly options: ServiceOptions;
 	private readonly snapshotFileHashCache = new Map<string, SnapshotFileCacheEntry>();
+	private readonly recordCache: RecordCache = new Map();
 	private passiveObservationDepth = 0;
 
 	constructor(options: ServiceOptions) {
@@ -260,6 +262,7 @@ export class BootstrapService {
 			now: () => this.now(),
 			defaultCoordinationPath: () => this.defaultCoordinationPath(),
 			snapshotFileHashCache: this.snapshotFileHashCache,
+			recordCache: this.recordCache,
 			readPassiveStatusForSteering: (taskId, cwd) => this.withPassiveObservation(() => this.status(taskId, cwd)),
 		};
 	}
@@ -276,8 +279,8 @@ export class BootstrapService {
 			killProcessGroup: this.options.killProcessGroup,
 			hostForManifest: manifest => this.hostForManifest(manifest),
 			dispatcher: () => this.dispatcher(),
-			readStatus: (taskId, cwd) => this.status(taskId, cwd),
-			readStatusForVisibility: (taskId, cwd) => this.statusForVisibility(taskId, cwd),
+			readStatus: (taskId, cwd, options) => this.status(taskId, cwd, options),
+			readStatusForVisibility: (taskId, cwd, options) => this.statusForVisibility(taskId, cwd, options),
 		};
 	}
 
@@ -402,24 +405,24 @@ export class BootstrapService {
 		return this.withPassiveObservation(() => observeList(this.observationDeps(), limit));
 	}
 
-	status(taskId: string, cwd?: string): RunStatus {
+	status(taskId: string, cwd?: string, options?: StatusOptions): RunStatus {
 		if (this.passiveObservationDepth > 0) {
-			return observeStatus(this.observationDeps(), taskId, cwd);
+			return observeStatus(this.observationDeps(), taskId, cwd, options);
 		}
-		return statusWithStandaloneRepair(this.repairCleanupDeps(), taskId, cwd);
+		return statusWithStandaloneRepair(this.repairCleanupDeps(), taskId, cwd, options);
 	}
 
 	/** Strictly read-only status observation; never resumes, repairs, or cleans up. */
-	readPassiveStatus(taskId: string, cwd?: string): RunStatus {
-		return this.withPassiveObservation(() => observeStatus(this.observationDeps(), taskId, cwd));
+	readPassiveStatus(taskId: string, cwd?: string, options?: StatusOptions): RunStatus {
+		return this.withPassiveObservation(() => observeStatus(this.observationDeps(), taskId, cwd, options));
 	}
 
 	/** Visibility-only read that can render an explicit unavailable result after session files are removed. */
-	statusForVisibility(taskId: string, cwd?: string): RunStatus {
+	statusForVisibility(taskId: string, cwd?: string, options?: StatusOptions): RunStatus {
 		if (this.passiveObservationDepth > 0) {
-			return observeStatusForVisibility(this.observationDeps(), taskId, cwd);
+			return observeStatusForVisibility(this.observationDeps(), taskId, cwd, options);
 		}
-		return statusForVisibilityWithStandaloneRepair(this.repairCleanupDeps(), taskId, cwd);
+		return statusForVisibilityWithStandaloneRepair(this.repairCleanupDeps(), taskId, cwd, options);
 	}
 
 	/** The finalization is the durable trigger; inspecting or discovering it does not write or wake anything. */
@@ -430,15 +433,16 @@ export class BootstrapService {
 		definition: BoundDirectionDefinition,
 		evidenceFor: (node: string, key: string) => ReturnType<typeof requestDecisionEvidence>,
 		hasSavedAnswer = false,
+		options?: StatusOptions,
 	): DirectionRequestView[] {
 		return this.withPassiveObservation(() =>
-			observeDirectionExhaustions(this.observationDeps(), ids, cwd, dbPath, definition, evidenceFor, hasSavedAnswer));
+			observeDirectionExhaustions(this.observationDeps(), ids, cwd, dbPath, definition, evidenceFor, hasSavedAnswer, options));
 	}
 
 	/** Observe exact-attempt result and destination claims separately. Never deliver, reconcile on disk, or clean up. */
-	directionRouting(request: StoredRequest, cwd: string, dbPath: string, evidence: ReturnType<typeof requestDecisionEvidence>): DirectionRoutingView {
+	directionRouting(request: StoredRequest, cwd: string, dbPath: string, evidence: ReturnType<typeof requestDecisionEvidence>, options?: StatusOptions): DirectionRoutingView {
 		return this.withPassiveObservation(() =>
-			observeDirectionRouting(this.observationDeps(), request, cwd, dbPath, evidence));
+			observeDirectionRouting(this.observationDeps(), request, cwd, dbPath, evidence, options));
 	}
 
 	/** Verify the original receiver without treating heartbeat age, Herdr display state or a live PID as authority. */
@@ -466,8 +470,8 @@ export class BootstrapService {
 	 * Block until the run settles (no pending agents), needs attention (any worker or delivery error,
 	 * a failed or cleaned run), or the wait expires. Replaces turn-by-turn polling by the dispatcher.
 	 */
-	async waitForStatus(taskId: string, waitMs: number, cwd?: string, signal?: AbortSignal, allowMissingSessionForVisibility = false): Promise<RunStatus & { timed_out: boolean }> {
-		return waitForRunStatus(this.repairCleanupDeps(), MAX_WAIT_MS, taskId, waitMs, cwd, signal, allowMissingSessionForVisibility);
+	async waitForStatus(taskId: string, waitMs: number, cwd?: string, signal?: AbortSignal, allowMissingSessionForVisibility = false, options?: StatusOptions): Promise<RunStatus & { timed_out: boolean }> {
+		return waitForRunStatus(this.repairCleanupDeps(), MAX_WAIT_MS, taskId, waitMs, cwd, signal, allowMissingSessionForVisibility, options);
 	}
 
 	async autoReport(taskId: string, cwd?: string, signal?: AbortSignal): Promise<AutoReportResult | undefined> {
@@ -489,8 +493,8 @@ export class BootstrapService {
 	}
 
 	/** Read and, for an eligible run, evaluate automatic cleanup under the dispatcher run lock. */
-	statusWithCleanup(taskId: string, cwd?: string, onCleaned?: (status: RunStatus) => void, signal?: AbortSignal, allowMissingSessionForVisibility = false): RunStatus | Promise<RunStatus> {
-		return readStatusWithCleanup(this.repairCleanupDeps(), taskId, cwd, onCleaned, signal, allowMissingSessionForVisibility);
+	statusWithCleanup(taskId: string, cwd?: string, onCleaned?: (status: RunStatus) => void, signal?: AbortSignal, allowMissingSessionForVisibility = false, options?: StatusOptions): RunStatus | Promise<RunStatus> {
+		return readStatusWithCleanup(this.repairCleanupDeps(), taskId, cwd, onCleaned, signal, allowMissingSessionForVisibility, options);
 	}
 
 	async cancel(taskId: string, options: CancelOptions = {}): Promise<CancelResult> {
