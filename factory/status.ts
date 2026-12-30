@@ -6,7 +6,7 @@ import {
 	type GraphViewNode,
 } from "../bootstrap/graph-view.ts";
 import type { DirectionRequestView } from "../bootstrap/factory-requests.ts";
-import { resolveFactoryStatePath, type DaemonStatusInfo } from "./daemon.ts";
+import { resolveFactoryStatePath, type DaemonStatusInfo, type DaemonTakeoverFailure } from "./daemon.ts";
 import { type Inspection, type ReleasedFactoryRun } from "./operations.ts";
 import { validateToken } from "./storage.ts";
 import { buildQueueView, formatQueueTable, type QueueView } from "./queue.ts";
@@ -636,6 +636,15 @@ export function formatFactoryStateLabel(row: StatusFactoryRow): string {
 	return row.uncertain && state !== "uncertain" ? `${label} [uncertain]` : label;
 }
 
+function formatTakeoverFailureLine(failure: DaemonTakeoverFailure): string {
+	const who = failure.factory_name && failure.factory_id
+		? `${stripTerminalControl(failure.factory_name)} (${stripTerminalControl(failure.factory_id)})`
+		: failure.factory_id
+			? stripTerminalControl(failure.factory_id)
+			: "daemon members";
+	return `  Takeover refused: ${who} — ${stripTerminalControl(failure.reason)}`;
+}
+
 export function formatDaemonStatusLine(daemon: DaemonStatusInfo): string {
 	if (daemon.running) {
 		return daemon.pid !== undefined ? `Daemon: running (pid ${daemon.pid})` : "Daemon: running";
@@ -646,7 +655,20 @@ export function formatDaemonStatusLine(daemon: DaemonStatusInfo): string {
 export function formatStatusList(result: StatusListResult, options: { all?: boolean } = {}): string {
 	const showDeleted = options.all === true;
 	const visibleDeleted = showDeleted ? result.deleted : [];
-	const header = result.daemon ? [formatDaemonStatusLine(result.daemon)] : [];
+	const takeoverFailureIds = new Set(
+		(result.daemon?.takeover_failures ?? [])
+			.map(failure => failure.factory_id)
+			.filter((id): id is string => Boolean(id)),
+	);
+	const header: string[] = [];
+	if (result.daemon) {
+		header.push(formatDaemonStatusLine(result.daemon));
+		if (result.daemon.takeover_failures?.length) {
+			for (const failure of result.daemon.takeover_failures) {
+				header.push(formatTakeoverFailureLine(failure));
+			}
+		}
+	}
 	if (result.factories.length === 0 && result.damaged.length === 0 && visibleDeleted.length === 0) {
 		if (result.deleted.length > 0) {
 			return [...header, `No active factories published (${result.deleted.length} deleted; pass --all to show).`].join("\n");
@@ -656,11 +678,12 @@ export function formatStatusList(result: StatusListResult, options: { all?: bool
 	const lines: string[] = [...header];
 	for (const row of result.factories) {
 		const baseMgmt = formatManagementLabel(row.management);
-		const mgmt = row.control_error
+		const mgmtBase = row.control_error
 			? "control uncertain"
 			: row.stopped === true
 				? `${baseMgmt} [stopped]`
 				: baseMgmt;
+		const mgmt = takeoverFailureIds.has(row.factory_id) ? `${mgmtBase} [takeover refused]` : mgmtBase;
 		const stateLabel = formatFactoryStateLabel(row);
 		const queueLabel = row.summary.evidence === "available" ? `queue=${row.summary.queue_depth}` : "queue=?";
 		const attnLabel = row.summary.evidence === "available" ? `attention=${row.summary.attention_count}` : "attention=?";
@@ -761,8 +784,12 @@ export function formatStatusDetail(detail: StatusDetailResult, width = 100): str
 	const stopped = f.stopped === true ? "stopped" : f.stopped === false ? "active" : "unknown";
 	const rawState = stripTerminalControl(detail.state);
 	const stateLabel = detail.uncertain && detail.state !== "uncertain" ? `${rawState} [uncertain]` : rawState;
+	const matchingTakeoverFailures = (detail.daemon?.takeover_failures ?? []).filter(
+		failure => !failure.factory_id || failure.factory_id === f.factory_id,
+	);
 	const lines: string[] = [
 		...(detail.daemon ? [formatDaemonStatusLine(detail.daemon)] : []),
+		...matchingTakeoverFailures.map(formatTakeoverFailureLine),
 		`Factory: ${stripTerminalControl(f.name)} (${f.factory_id})`,
 		`Version: ${stripTerminalControl(f.current_version)}  Management: ${mgmt}  Stopped: ${stopped}  State: ${stateLabel}`,
 		`Reason: ${stripTerminalControl(detail.reason)}`,

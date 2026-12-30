@@ -13,10 +13,13 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { DatabaseSync } from "node:sqlite";
 import { sendDaemonRequest } from "../factory/daemon.ts";
-import { createManagerAuthority, factoryOperations, revokeManagerAuthority } from "../factory/operations.ts";
+import { processIncarnation } from "../factory/authority.ts";
+import { createManagerAuthority, factoryOperations, listDaemonMembersForTakeover, revokeManagerAuthority } from "../factory/operations.ts";
 import { createFactoryQueueScheduler } from "../factory/scheduler.ts";
 import { FACTORY_TERMINALS_CLOSED_FILE } from "./checkout-observation.ts";
+import { buildDaemonMemberRow, buildStateRow, managerRecordDigest } from "./factory-records.ts";
 import { BootstrapService, type GenerateRequest } from "./lifecycle.ts";
 import { commitEscalationLocked, updateEscalation } from "./review-loop.ts";
 import { commitNodeSuccession, updateNodeSuccession } from "./succession-store.ts";
@@ -1048,4 +1051,427 @@ test("daemon watchRequests guard prevents a short-lived control context from rep
 	assert.equal(spyNotices.some(m => /launched FIFO input/.test(m)), false, "watcher launch notice must never route to short-lived command ctx");
 
 	await waitFor(() => setup.ops({ action: "inspect", factory_id: published.factory_id }).attempts[0]?.settlement?.resource_closure.state === "closed", "guard-watch run did not settle and close");
+});
+
+test("SIGKILL daemon with work queued and restart continues queued work while preserving stopped factories", { timeout: 120_000 }, async t => {
+	const setup = setupFactoryEnv(t);
+	if (!gate(t, await probeCommand("pi", ["--version"], setup.env))) return;
+
+	const gateFile = join(setup.f.root, "survive-gate");
+	const startedFile = join(setup.f.root, "survive-started");
+	const activeRunLog = join(setup.f.root, "survive-runs.log");
+	const stoppedStartedFile = join(setup.f.root, "stopped-started");
+
+	const activeScript = `
+		const fs = require("node:fs");
+		fs.appendFileSync(${JSON.stringify(activeRunLog)}, process.pid + "\\n");
+		fs.writeFileSync(${JSON.stringify(startedFile)}, String(process.pid));
+		const timer = setInterval(() => {
+			if (fs.existsSync(${JSON.stringify(gateFile)})) {
+				clearInterval(timer);
+				console.log("active ok");
+				process.exit(0);
+			}
+		}, 50);
+	`;
+	const stoppedScript = `
+		const fs = require("node:fs");
+		fs.writeFileSync(${JSON.stringify(stoppedStartedFile)}, "should-not-run");
+		process.exit(0);
+	`;
+
+	const active = setup.ops({
+		action: "publish",
+		name: "survive-active",
+		draft: commandDraft(setup.f.cwd, activeScript),
+		sessionModel,
+	});
+	const stopped = setup.ops({
+		action: "publish",
+		name: "survive-stopped",
+		draft: commandDraft(setup.f.cwd, stoppedScript),
+		sessionModel,
+	});
+
+	// Queue one input on survive-stopped, then explicitly stop it before handing it to the daemon.
+	const tempAuth = createManagerAuthority({ pi_session_id: "pre-stop-session" });
+	setup.ops({ action: "resume", factory_id: stopped.factory_id, authority: tempAuth });
+	setup.ops({ action: "submit", factory_id: stopped.factory_id, authority: tempAuth, reference: "stop-q1", brief: "Must stay queued\n" });
+	setup.ops({ action: "stop", factory_id: stopped.factory_id, authority: tempAuth });
+	revokeManagerAuthority(tempAuth);
+	// Simulate that the prior managing session process exited before handing off to the daemon.
+	{
+		const deadChild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+		await waitFor(() => typeof deadChild.pid === "number", "deadChild did not spawn");
+		const deadPid = deadChild.pid!;
+		const deadId = processIncarnation(deadPid);
+		deadChild.kill("SIGKILL");
+		await new Promise<void>(r => deadChild.once("exit", () => r()));
+		const db = new DatabaseSync(setup.statePath);
+		try {
+			const deadManager = {
+				factory_id: stopped.factory_id,
+				incarnation_id: `22222222-2222-4222-8222-222222222222|${deadId.boot}|${deadPid}|${deadId.start}`,
+				authority_digest: "b".repeat(64),
+				pi_session_id: "pre-stop-session",
+				pi_session_file: null,
+				pid: deadPid,
+				resumed_at: new Date().toISOString(),
+			};
+			db.prepare(
+				"UPDATE factory_managers SET incarnation_id=?, authority_digest=?, pi_session_id=?, pi_session_file=?, pid=?, resumed_at=?, record_digest=? WHERE factory_id=?",
+			).run(
+				deadManager.incarnation_id,
+				deadManager.authority_digest,
+				deadManager.pi_session_id,
+				deadManager.pi_session_file,
+				deadManager.pid,
+				deadManager.resumed_at,
+				managerRecordDigest(deadManager),
+				stopped.factory_id,
+			);
+		} finally {
+			db.close();
+		}
+	}
+
+	const daemon1 = await startDaemon(t, setup.env, setup.daemonCwd);
+	assert.equal(runCli(["add", "survive-active", "--yes"], setup.env).status, 0);
+	assert.equal(runCli(["add", "survive-stopped", "--yes"], setup.env).status, 0);
+
+	// Submit run-1 (holds slot on gate) and run-2 (queued behind run-1).
+	assert.equal(runCli(["submit", "survive-active", "s-run-1"], setup.env, { input: "First\n" }).status, 0);
+	await waitFor(() => existsSync(startedFile), `run-1 did not start\nstderr:\n${daemon1.stderr()}`, 25_000);
+	assert.equal(runCli(["submit", "survive-active", "s-run-2"], setup.env, { input: "Second\n" }).status, 0);
+	assert.equal(existsSync(stoppedStartedFile), false, "stopped factory must not launch under daemon 1");
+
+	// Hard-kill daemon 1 without clean shutdown.
+	const d1Exit = new Promise<void>(r => daemon1.child.once("exit", () => r()));
+	daemon1.child.kill("SIGKILL");
+	await d1Exit;
+
+	const downStatus = JSON.parse(runCli(["status", "--json"], setup.env).stdout) as { daemon?: { running: boolean } };
+	assert.equal(downStatus.daemon?.running, false);
+
+	// Let run-1 finish while the daemon is completely down.
+	writeFileSync(gateFile, "go");
+
+	// Start daemon 2 with NO operator add/resume calls.
+	// daemon1 left a stale daemon.sock on disk, so wait until daemon 2 is actually listening (not just existsSync).
+	const daemon2 = await startDaemon(t, setup.env, setup.daemonCwd);
+	await waitFor(() => {
+		const res = runCli(["status", "--json"], setup.env);
+		if (res.status !== 0) return false;
+		const parsed = JSON.parse(res.stdout) as { daemon?: { running: boolean } };
+		return parsed.daemon?.running === true;
+	}, `daemon 2 did not become ready\nstderr:\n${daemon2.stderr()}`, 25_000);
+
+	// A second daemon on the same state directory must refuse to start.
+	const secondDaemon = await runCliAsync(["serve"], setup.env, { cwd: setup.daemonCwd });
+	assert.notEqual(secondDaemon.status, 0, "second daemon must refuse to start");
+	assert.match(secondDaemon.stderr, /already running|already holds/i);
+
+	// Daemon 2 takes over survive-active, settles s-run-1, and launches + settles s-run-2 automatically.
+	await waitFor(() => {
+		const detail = JSON.parse(runCli(["status", "survive-active", "--json"], setup.env).stdout) as {
+			state: string;
+			summary: { outcome: string | null; settlement: string | null } | null;
+			queue: { inputs: Array<{ reference: string; disposition: string }> } | null;
+		};
+		return detail.state === "ended"
+			&& detail.summary?.outcome === "succeeded"
+			&& detail.summary?.settlement === "settled"
+			&& detail.queue?.inputs.some(i => i.reference === "s-run-1" && i.disposition === "settled") === true
+			&& detail.queue?.inputs.some(i => i.reference === "s-run-2" && i.disposition === "settled") === true;
+	}, `daemon 2 did not settle both runs without operator action\nstderr:\n${daemon2.stderr()}`, 45_000);
+
+	// survive-stopped must still be stopped with stop-q1 unlaunched.
+	const stoppedDetail = JSON.parse(runCli(["status", "survive-stopped", "--json"], setup.env).stdout) as {
+		factory: { stopped: boolean | null; management: string | null };
+		queue: { inputs: Array<{ reference: string; disposition: string }> } | null;
+	};
+	assert.equal(stoppedDetail.factory.stopped, true, "stopped factory must remain stopped after daemon restart");
+	assert.equal(stoppedDetail.factory.management, "managed");
+	assert.equal(stoppedDetail.queue?.inputs.find(i => i.reference === "stop-q1")?.disposition, "queued");
+	assert.equal(existsSync(stoppedStartedFile), false, "stopped factory must never launch queued work after daemon restart");
+
+	const stoppedText = runCli(["status", "survive-stopped"], setup.env);
+	assert.equal(stoppedText.status, 0, stoppedText.stderr);
+	assert.match(stoppedText.stdout, /Stopped:\s*stopped/i);
+	assert.match(daemon2.stderr(), new RegExp(`Took over factory survive-active \\(${active.factory_id}\\)`));
+	assert.match(daemon2.stderr(), new RegExp(`Took over factory survive-stopped \\(${stopped.factory_id}\\) \\[stopped(, replaced dead manager [^\\]]+)?\\]`));
+});
+
+test("killing only the wrapped Pi process restarts it and takes factories back without operator action", { timeout: 120_000 }, async t => {
+	const setup = setupFactoryEnv(t);
+	if (!gate(t, await probeCommand("pi", ["--version"], setup.env))) return;
+
+	const gateFile = join(setup.f.root, "pi-restart-gate");
+	const startedFile = join(setup.f.root, "pi-restart-started");
+	const script = `
+		const fs = require("node:fs");
+		fs.writeFileSync(${JSON.stringify(startedFile)}, String(process.pid));
+		const timer = setInterval(() => {
+			if (fs.existsSync(${JSON.stringify(gateFile)})) {
+				clearInterval(timer);
+				console.log("ok");
+				process.exit(0);
+			}
+		}, 50);
+	`;
+	const published = setup.ops({
+		action: "publish",
+		name: "pi-restart-fac",
+		draft: commandDraft(setup.f.cwd, script),
+		sessionModel,
+	});
+
+	const daemon = await startDaemon(t, setup.env, setup.daemonCwd);
+	assert.equal(runCli(["add", "pi-restart-fac", "--yes"], setup.env).status, 0);
+	assert.equal(runCli(["submit", "pi-restart-fac", "p-1"], setup.env, { input: "First\n" }).status, 0);
+	await waitFor(() => existsSync(startedFile), `p-1 did not start\nstderr:\n${daemon.stderr()}`, 25_000);
+	assert.equal(runCli(["submit", "pi-restart-fac", "p-2"], setup.env, { input: "Second\n" }).status, 0);
+
+	const before = JSON.parse(runCli(["status", "--json"], setup.env).stdout) as { daemon?: { running: boolean; pid?: number } };
+	assert.equal(before.daemon?.running, true);
+	const oldPiPid = before.daemon!.pid!;
+	assert.ok(oldPiPid > 0 && oldPiPid !== daemon.child.pid, `expected distinct wrapped Pi PID (got ${oldPiPid}, daemon ${daemon.child.pid})`);
+
+	// Kill ONLY the wrapped Pi process; daemon parent must stay alive and restart it.
+	process.kill(oldPiPid, "SIGKILL");
+
+	await waitFor(() => {
+		const res = runCli(["status", "--json"], setup.env);
+		if (res.status !== 0) return false;
+		const parsed = JSON.parse(res.stdout) as { daemon?: { running: boolean; pid?: number } };
+		return parsed.daemon?.running === true && typeof parsed.daemon.pid === "number" && parsed.daemon.pid !== oldPiPid;
+	}, `daemon did not restart wrapped Pi process\nstderr:\n${daemon.stderr()}`, 30_000);
+
+	assert.equal(daemon.child.exitCode, null, "daemon parent process must stay alive when only wrapped Pi exits");
+	assert.match(
+		daemon.stderr(),
+		new RegExp(`Wrapped pi process \\(PID ${oldPiPid}\\) exited \\(signal=SIGKILL\\); restarting`),
+	);
+
+	// Release gate and confirm the restarted Pi took the factory back and finished both runs.
+	writeFileSync(gateFile, "go");
+	await waitFor(() => {
+		const detail = JSON.parse(runCli(["status", "pi-restart-fac", "--json"], setup.env).stdout) as {
+			state: string;
+			summary: { outcome: string | null; settlement: string | null } | null;
+			queue: { inputs: Array<{ reference: string; disposition: string }> } | null;
+		};
+		return detail.state === "ended"
+			&& detail.summary?.outcome === "succeeded"
+			&& detail.summary?.settlement === "settled"
+			&& detail.queue?.inputs.some(i => i.reference === "p-1" && i.disposition === "settled") === true
+			&& detail.queue?.inputs.some(i => i.reference === "p-2" && i.disposition === "settled") === true;
+	}, `restarted Pi did not take back factory and finish queued work\nstderr:\n${daemon.stderr()}`, 45_000);
+
+	assert.match(daemon.stderr(), new RegExp(`Took over factory pi-restart-fac \\(${published.factory_id}\\)`));
+});
+
+test("refused factory takeovers are reported in status and log without blocking other factories, and clear after add succeeds", { timeout: 120_000 }, async t => {
+	const setup = setupFactoryEnv(t);
+	if (!gate(t, await probeCommand("pi", ["--version"], setup.env))) return;
+
+	const okDone = join(setup.f.root, "ok-done");
+	const untrustedCheckout = join(setup.f.root, "untrusted-checkout");
+	mkdirSync(untrustedCheckout, { recursive: true });
+	const trustPath = join(setup.f.home, ".pi", "agent", "trust.json");
+	writeFileSync(trustPath, JSON.stringify({ [untrustedCheckout]: false }));
+
+	const okFac = setup.ops({
+		action: "publish",
+		name: "ok-fac",
+		draft: commandDraft(setup.f.cwd, `require("node:fs").writeFileSync(${JSON.stringify(okDone)}, "ok"); console.log("ok");`),
+		sessionModel,
+	});
+	const liveHeld = setup.ops({
+		action: "publish",
+		name: "live-held-fac",
+		draft: commandDraft(setup.f.cwd, `console.log("held");`),
+		sessionModel,
+	});
+	const corruptMember = setup.ops({
+		action: "publish",
+		name: "corrupt-member-fac",
+		draft: commandDraft(setup.f.cwd, `console.log("corrupt");`),
+		sessionModel,
+	});
+	const untrustedFac = setup.ops({
+		action: "publish",
+		name: "untrusted-fac",
+		draft: commandDraft(untrustedCheckout, `console.log("untrusted");`),
+		sessionModel,
+	});
+
+	// Queue work on ok-fac via a dead prior authority.
+	const okAuth = createManagerAuthority({ pi_session_id: "ok-old-session" });
+	setup.ops({ action: "resume", factory_id: okFac.factory_id, authority: okAuth });
+	setup.ops({ action: "submit", factory_id: okFac.factory_id, authority: okAuth, reference: "ok-1", brief: "Run me\n" });
+	revokeManagerAuthority(okAuth);
+	const deadOkChild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+	await waitFor(() => typeof deadOkChild.pid === "number", "deadOkChild did not spawn");
+	const deadOkPid = deadOkChild.pid!;
+	const deadOkId = processIncarnation(deadOkPid);
+	deadOkChild.kill("SIGKILL");
+	await new Promise<void>(r => deadOkChild.once("exit", () => r()));
+
+	// Spawn a live separate process to hold live-held-fac's manager record.
+	const holder = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+	const stopHolder = async () => {
+		if (holder.exitCode !== null || holder.signalCode !== null) return;
+		holder.kill("SIGKILL");
+		await new Promise<void>(r => holder.once("exit", () => r()));
+	};
+	t.after(stopHolder);
+	await waitFor(() => typeof holder.pid === "number", "live holder did not spawn");
+	const holderId = processIncarnation(holder.pid!);
+
+	const db = new DatabaseSync(setup.statePath);
+	try {
+		const addMember = (factoryId: string, corrupt = false) => {
+			const row = buildDaemonMemberRow({ factory_id: factoryId, added_at: new Date().toISOString() });
+			db.prepare("INSERT INTO factory_daemon_members (factory_id, added_at, record_digest) VALUES (?, ?, ?)").run(
+				row.factory_id,
+				row.added_at,
+				corrupt ? "0".repeat(64) : row.record_digest,
+			);
+		};
+		addMember(okFac.factory_id);
+		addMember(liveHeld.factory_id);
+		addMember(corruptMember.factory_id, true);
+		addMember(untrustedFac.factory_id);
+
+		const liveManager = {
+			factory_id: liveHeld.factory_id,
+			incarnation_id: `11111111-1111-4111-8111-111111111111|${holderId.boot}|${holder.pid!}|${holderId.start}`,
+			authority_digest: "a".repeat(64),
+			pi_session_id: "live-pi-session",
+			pi_session_file: null,
+			pid: holder.pid!,
+			resumed_at: new Date().toISOString(),
+		};
+		db.prepare(
+			"INSERT INTO factory_managers (factory_id, incarnation_id, authority_digest, pi_session_id, pi_session_file, pid, resumed_at, record_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+		).run(
+			liveManager.factory_id,
+			liveManager.incarnation_id,
+			liveManager.authority_digest,
+			liveManager.pi_session_id,
+			liveManager.pi_session_file,
+			liveManager.pid,
+			liveManager.resumed_at,
+			managerRecordDigest(liveManager),
+		);
+		const st = buildStateRow(liveHeld.factory_id, 1, 0);
+		db.prepare("UPDATE factory_state SET established = ?, last_input_position = ?, record_digest = ? WHERE factory_id = ?").run(
+			st.established,
+			st.last_input_position,
+			st.record_digest,
+			liveHeld.factory_id,
+		);
+
+		const deadOkManager = {
+			factory_id: okFac.factory_id,
+			incarnation_id: `33333333-3333-4333-8333-333333333333|${deadOkId.boot}|${deadOkPid}|${deadOkId.start}`,
+			authority_digest: "c".repeat(64),
+			pi_session_id: "ok-old-session",
+			pi_session_file: null,
+			pid: deadOkPid,
+			resumed_at: new Date().toISOString(),
+		};
+		db.prepare(
+			"UPDATE factory_managers SET incarnation_id=?, authority_digest=?, pi_session_id=?, pi_session_file=?, pid=?, resumed_at=?, record_digest=? WHERE factory_id=?",
+		).run(
+			deadOkManager.incarnation_id,
+			deadOkManager.authority_digest,
+			deadOkManager.pi_session_id,
+			deadOkManager.pi_session_file,
+			deadOkManager.pid,
+			deadOkManager.resumed_at,
+			managerRecordDigest(deadOkManager),
+			okFac.factory_id,
+		);
+	} finally {
+		db.close();
+	}
+
+	const daemon = await startDaemon(t, setup.env, setup.daemonCwd);
+
+	const statusJson = JSON.parse(runCli(["status", "--json"], setup.env).stdout) as {
+		daemon?: { running: boolean; takeover_failures?: Array<{ factory_id?: string; factory_name?: string; reason: string }> };
+	};
+	assert.equal(statusJson.daemon?.running, true);
+	const failures = statusJson.daemon?.takeover_failures ?? [];
+	assert.equal(failures.some(f => f.factory_id === liveHeld.factory_id && /live Pi session/i.test(f.reason)), true, `missing live-held failure: ${JSON.stringify(failures)}`);
+	assert.equal(failures.some(f => f.factory_id === corruptMember.factory_id && /daemon membership evidence mismatch/i.test(f.reason)), true, `missing corrupt-member failure: ${JSON.stringify(failures)}`);
+	assert.equal(failures.some(f => f.factory_id === untrustedFac.factory_id && /trust/i.test(f.reason)), true, `missing untrusted failure: ${JSON.stringify(failures)}`);
+	assert.equal(failures.some(f => f.factory_id === okFac.factory_id), false, `ok-fac must not fail takeover: ${JSON.stringify(failures)}`);
+
+	const statusText = runCli(["status"], setup.env);
+	assert.equal(statusText.status, 0, statusText.stderr);
+	assert.match(statusText.stdout, /Takeover refused: live-held-fac/);
+	assert.match(statusText.stdout, /Takeover refused: corrupt-member-fac/);
+	assert.match(statusText.stdout, /Takeover refused: untrusted-fac/);
+	assert.match(statusText.stdout, /live-held-fac.*\[takeover refused\]/);
+
+	const liveDetailText = runCli(["status", "live-held-fac"], setup.env);
+	assert.equal(liveDetailText.status, 0, liveDetailText.stderr);
+	assert.match(liveDetailText.stdout, /Takeover refused: live-held-fac/);
+
+	await waitFor(
+		() => /Refused takeover for live-held-fac/.test(daemon.stderr())
+			&& /Refused takeover for corrupt-member-fac/.test(daemon.stderr())
+			&& /Refused takeover for untrusted-fac/.test(daemon.stderr()),
+		`missing refused takeover log lines\nstderr:\n${daemon.stderr()}`,
+		5_000,
+	);
+
+	// ok-fac must STILL be taken over and run its queued input to completion.
+	await waitFor(() => existsSync(okDone), `ok-fac did not run despite refused takeovers\nstderr:\n${daemon.stderr()}`, 30_000);
+	await waitFor(() => {
+		const detail = JSON.parse(runCli(["status", "ok-fac", "--json"], setup.env).stdout) as {
+			state: string;
+			summary: { outcome: string | null; settlement: string | null } | null;
+		};
+		return detail.state === "ended" && detail.summary?.outcome === "succeeded" && detail.summary?.settlement === "settled";
+	}, `ok-fac did not settle\nstderr:\n${daemon.stderr()}`, 30_000);
+
+	// After the live holder exits, explicit `add` clears that factory's takeover failure from status.
+	await stopHolder();
+	const recoveredAdd = runCli(["add", "live-held-fac", "--yes"], setup.env);
+	assert.equal(recoveredAdd.status, 0, recoveredAdd.stderr);
+	const afterStatus = JSON.parse(runCli(["status", "--json"], setup.env).stdout) as {
+		daemon?: { takeover_failures?: Array<{ factory_id?: string }> };
+	};
+	assert.equal(
+		(afterStatus.daemon?.takeover_failures ?? []).some(f => f.factory_id === liveHeld.factory_id),
+		false,
+		"takeover failure must clear after explicit add succeeds",
+	);
+});
+
+test("listDaemonMembersForTakeover never creates missing stores or migrates pre-v18 stores", { timeout: 15_000 }, t => {
+	const root = mkdtempSync(join(tmpdir(), "pi-fd-members-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+
+	const missing = join(root, "does-not-exist.sqlite");
+	assert.deepEqual(listDaemonMembersForTakeover(missing), { members: [], corrupt: [] });
+	assert.equal(existsSync(missing), false);
+
+	const v17Path = join(root, "v17.sqlite");
+	const db = new DatabaseSync(v17Path);
+	db.exec("PRAGMA user_version = 17;");
+	db.close();
+	// schemaVersion checks required tables on non-zero versions; verify we don't mutate user_version even on error.
+	try {
+		listDaemonMembersForTakeover(v17Path);
+	} catch {
+		// expected for empty v17 fixture without tables
+	}
+	const check = new DatabaseSync(v17Path, { readOnly: true });
+	assert.equal(check.prepare("PRAGMA user_version").get()?.user_version, 17);
+	check.close();
 });

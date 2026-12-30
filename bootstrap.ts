@@ -31,6 +31,7 @@ import {
 	type DaemonControlServerHandle,
 	type DaemonRequest,
 	type DaemonResponse,
+	type DaemonTakeoverFailure,
 	type FactoryCommandMessage,
 } from "./factory/daemon.ts";
 import { buildQueueView, formatQueueTable } from "./factory/queue.ts";
@@ -46,6 +47,7 @@ import {
 	factoryOperations,
 	formatDeletedFactoryError,
 	inspectAddManagerConflict,
+	listDaemonMembersForTakeover,
 	MAX_BRIEF_BYTES,
 	MAX_QUEUED_INPUTS,
 	readFactoryDeletion,
@@ -445,6 +447,26 @@ export default function (pi: ExtensionAPI) {
 	let daemonServer: DaemonControlServerHandle | undefined;
 	let daemonSessionCtx: ExtensionContext | undefined;
 	let daemonWatchCtx: ExtensionContext | undefined;
+	let daemonStartupPromise: Promise<void> | undefined;
+	const daemonTakeoverFailures = new Map<string, DaemonTakeoverFailure>();
+	const daemonUnkeyedTakeoverFailures: DaemonTakeoverFailure[] = [];
+	const getDaemonTakeoverFailures = (): DaemonTakeoverFailure[] => [
+		...daemonTakeoverFailures.values(),
+		...daemonUnkeyedTakeoverFailures,
+	];
+	const recordDaemonTakeoverFailure = (failure: DaemonTakeoverFailure): void => {
+		if (failure.factory_id) daemonTakeoverFailures.set(failure.factory_id, failure);
+		else daemonUnkeyedTakeoverFailures.push(failure);
+		const who = failure.factory_name && failure.factory_id
+			? `${failure.factory_name} (${failure.factory_id})`
+			: failure.factory_id
+				? failure.factory_id
+				: "daemon members";
+		process.stderr.write(`[factory-daemon] [error] Refused takeover for ${who}: ${failure.reason}\n`);
+	};
+	const clearDaemonTakeoverFailure = (factoryId: string): void => {
+		daemonTakeoverFailures.delete(factoryId);
+	};
 
 	const currentBinding = (ctx: { sessionManager?: { getSessionId?: () => string; getSessionFile?: () => string | undefined } }): SessionBinding => ({
 		pi_session_id: ctx.sessionManager?.getSessionId?.(),
@@ -882,6 +904,7 @@ export default function (pi: ExtensionAPI) {
 				authority,
 				...(confirmedDeadIncarnationId ? { confirmed_manager_incarnation_id: confirmedDeadIncarnationId } : {}),
 			});
+			clearDaemonTakeoverFailure(factoryId);
 			watchRequests(options.watchCtx ?? ctx, factoryId, authority);
 			ctx.ui.notify(JSON.stringify(added, null, 2), "info");
 			return added;
@@ -953,12 +976,95 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	const resumeDaemonMembers = async (ctx: ExtensionContext): Promise<void> => {
+		const { env, home } = service.getEnvironment();
+		let listed: ReturnType<typeof listDaemonMembersForTakeover>;
+		try {
+			listed = listDaemonMembersForTakeover(factoryStore);
+		} catch (error) {
+			recordDaemonTakeoverFailure({ reason: `Cannot read daemon member list: ${errorMessage(error)}` });
+			return;
+		}
+		for (const corrupt of listed.corrupt) {
+			recordDaemonTakeoverFailure({
+				...(corrupt.factory_id ? { factory_id: corrupt.factory_id } : {}),
+				...(corrupt.factory_name ? { factory_name: corrupt.factory_name } : {}),
+				reason: corrupt.error,
+			});
+		}
+		for (const member of listed.members) {
+			if (sessionShutDown) break;
+			const factoryId = member.factory_id;
+			let factoryName = member.factory_name;
+			try {
+				const view = factory({ action: "inspect", factory_id: factoryId });
+				factoryName = view.factory.name;
+				if (view.deleted) continue;
+				assertProjectTrusted(ctx, piAgentDir(env, home), view.definition?.project_cwd, "Factory daemon takeover");
+				const authority = ensureAuthority(ctx);
+				let confirmedDeadIncarnationId: string | undefined;
+				if (view.factory.management === "managed") {
+					const conflict = inspectAddManagerConflict(factoryStore, factoryId, authority);
+					if (conflict) {
+						if (conflict.kind !== "dead") throw new Error(conflict.message);
+						confirmedDeadIncarnationId = conflict.incarnation_id;
+					}
+				}
+				if (sessionShutDown) break;
+				const added = factory({
+					action: "add",
+					factory_id: factoryId,
+					authority,
+					...(confirmedDeadIncarnationId ? { confirmed_manager_incarnation_id: confirmedDeadIncarnationId } : {}),
+				});
+				clearDaemonTakeoverFailure(factoryId);
+				const notes: string[] = [];
+				if (added.stopped) notes.push("stopped");
+				if (added.replaced_manager_incarnation_id) notes.push(`replaced dead manager ${added.replaced_manager_incarnation_id}`);
+				process.stderr.write(`[factory-daemon] [info] Took over factory ${factoryName} (${factoryId})${notes.length > 0 ? ` [${notes.join(", ")}]` : ""}\n`);
+				if (added.retirement_diagnostics?.length) {
+					for (const diag of added.retirement_diagnostics) {
+						process.stderr.write(`[factory-daemon] [warning] Factory ${factoryId} retirement diagnostic (${diag.task_id}): ${diag.reason}\n`);
+					}
+				}
+				if (added.restart_skipped?.length) {
+					for (const skipped of added.restart_skipped) {
+						process.stderr.write(`[factory-daemon] [warning] Factory ${factoryId} skipped restart (${skipped.attempt_id}): ${skipped.reason}\n`);
+					}
+				}
+				if (added.constraint_sync_errors?.length) {
+					for (const syncErr of added.constraint_sync_errors) {
+						process.stderr.write(`[factory-daemon] [warning] Factory ${factoryId} constraint sync error: ${syncErr}\n`);
+					}
+				}
+				if (!sessionShutDown) {
+					watchRequests(daemonWatchCtx ?? ctx, factoryId, authority);
+				}
+			} catch (error) {
+				recordDaemonTakeoverFailure({
+					factory_id: factoryId,
+					...(factoryName ? { factory_name: factoryName } : {}),
+					reason: errorMessage(error),
+				});
+			}
+		}
+	};
+
 	const handleDaemonControlRequest = async (req: DaemonRequest): Promise<DaemonResponse> => {
+		if (daemonStartupPromise) {
+			await daemonStartupPromise;
+		}
 		if (req.action === "ping") {
+			const takeoverFailures = getDaemonTakeoverFailures();
 			return {
 				id: req.id,
 				ok: true,
-				data: { pid: process.pid, cwd: activeProjectCwd ?? null, daemon: true },
+				data: {
+					pid: process.pid,
+					cwd: activeProjectCwd ?? null,
+					daemon: true,
+					...(takeoverFailures.length > 0 ? { takeover_failures: takeoverFailures } : {}),
+				},
 				messages: [],
 			};
 		}
@@ -1299,6 +1405,7 @@ export default function (pi: ExtensionAPI) {
 					assertNotDeleted(factoryId);
 					const authority = ensureAuthority(ctx);
 					const resumed = factory({ action: "resume", factory_id: factoryId, authority });
+					if (daemonMode) clearDaemonTakeoverFailure(factoryId);
 					watchRequests(options.watchCtx ?? ctx, factoryId, authority);
 					ctx.ui.notify(JSON.stringify(resumed, null, 2), "info");
 					return resumed;
@@ -1317,6 +1424,7 @@ export default function (pi: ExtensionAPI) {
 					if (!confirmed) return;
 					assertLiveAuthority(ctx, authority, capturedBinding);
 					const result = factory({ action: "takeover", factory_id: factoryId, authority, confirmed_manager_incarnation_id: target.manager_incarnation_id });
+					if (daemonMode) clearDaemonTakeoverFailure(factoryId);
 					watchRequests(options.watchCtx ?? ctx, factoryId, authority);
 					ctx.ui.notify(JSON.stringify(result, null, 2), "info");
 					return result;
@@ -3146,6 +3254,8 @@ export default function (pi: ExtensionAPI) {
 				process.stderr.write(`[factory-daemon] [error] ${factoryStoreError}\n`);
 				process.exit(1);
 			}
+			daemonTakeoverFailures.clear();
+			daemonUnkeyedTakeoverFailures.length = 0;
 			daemonSessionCtx = ctx;
 			daemonWatchCtx = createDaemonWatchContext(ctx);
 			if (!daemonServer) {
@@ -3164,6 +3274,11 @@ export default function (pi: ExtensionAPI) {
 					process.exit(1);
 				}
 			}
+			const startup: Promise<void> = resumeDaemonMembers(ctx).finally(() => {
+				if (daemonStartupPromise === startup) daemonStartupPromise = undefined;
+			});
+			daemonStartupPromise = startup;
+			await startup;
 		}
 	});
 	// Pi applies transcript tool names while registering tools, including tools registered by later session_start hooks.
@@ -3213,6 +3328,9 @@ export default function (pi: ExtensionAPI) {
 		}
 		daemonSessionCtx = undefined;
 		daemonWatchCtx = undefined;
+		daemonStartupPromise = undefined;
+		daemonTakeoverFailures.clear();
+		daemonUnkeyedTakeoverFailures.length = 0;
 		revokeManagerAuthority(activeAuthority);
 		activeAuthority = undefined;
 		activeBinding = undefined;

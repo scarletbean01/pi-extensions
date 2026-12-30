@@ -2169,6 +2169,41 @@ export function insertDaemonMember(db: DatabaseSync, factoryId: string, addedAt 
 	return row;
 }
 
+export interface DaemonMemberReadResult {
+	members: StoredDaemonMember[];
+	corrupt: Array<{ factory_id?: string; error: string }>;
+}
+
+export function selectDaemonMembers(db: DatabaseSync, version: SchemaVer): DaemonMemberReadResult {
+	if (version < 18) return { members: [], corrupt: [] };
+	if (!hasTable(db, "factory_daemon_members")) {
+		throw new Error(MISSING_DAEMON_MEMBERS_TABLE_ERROR);
+	}
+	const rows = db.prepare(
+		"SELECT factory_id, added_at, record_digest FROM factory_daemon_members ORDER BY added_at ASC, factory_id ASC",
+	).all() as Array<Record<string, unknown>>;
+	const members: StoredDaemonMember[] = [];
+	const corrupt: Array<{ factory_id?: string; error: string }> = [];
+	for (const row of rows) {
+		try {
+			if (typeof row.factory_id !== "string" || typeof row.added_at !== "string" || typeof row.record_digest !== "string") {
+				throw new Error(`Factory storage corruption detected for ${typeof row.factory_id === "string" ? row.factory_id : "(unknown)"}: daemon membership evidence mismatch`);
+			}
+			members.push(validateDaemonMemberRow({
+				factory_id: row.factory_id,
+				added_at: row.added_at,
+				record_digest: row.record_digest,
+			}));
+		} catch (error) {
+			corrupt.push({
+				...(typeof row.factory_id === "string" && row.factory_id.length > 0 ? { factory_id: row.factory_id } : {}),
+				error: errorMessage(error),
+			});
+		}
+	}
+	return { members, corrupt };
+}
+
 export function selectDeletion(db: DatabaseSync, factoryId: string, version: SchemaVer): StoredFactoryDeletion | undefined {
 	if (version < 13) return undefined;
 	if (!hasTable(db, "factory_deletions")) {
@@ -2357,6 +2392,28 @@ export function assertPassiveDatabase(path: string): void {
 export function openPassiveDatabase(path: string): DatabaseSync {
 	assertPassiveDatabase(path);
 	return new DatabaseSync(path, { readOnly: true });
+}
+
+/**
+ * Open a passive read transaction for daemon startup takeover. Falls back to a
+ * query-only writable handle only when a rollback hot journal exists after a crash.
+ */
+export function openDaemonMemberReadTransaction(dbPath: string): DatabaseSync | undefined {
+	if (!databaseExists(dbPath)) return undefined;
+	try {
+		return openPassiveReadTransaction(dbPath);
+	} catch (error) {
+		if (!pathEntryExists(`${dbPath}-journal`)) throw error;
+		const recoveryDb = openWritableDb(dbPath, false);
+		if (!recoveryDb) return undefined;
+		try {
+			recoveryDb.exec("PRAGMA query_only = ON; BEGIN");
+			return recoveryDb;
+		} catch (recoveryError) {
+			try { recoveryDb.close(); } catch { /* ignore */ }
+			throw recoveryError;
+		}
+	}
 }
 
 export function openPassiveReadTransaction(

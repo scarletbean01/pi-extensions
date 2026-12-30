@@ -40,6 +40,7 @@ import {
 	loadFactoryVersionCatalog,
 	loadReadCatalog,
 	missingManagerCorruptionError,
+	openDaemonMemberReadTransaction,
 	openPassiveReadTransaction,
 	openWritableDb,
 	openWritableWithOptionalCoord,
@@ -47,6 +48,7 @@ import {
 	resolveBoundVersion,
 	schemaVersion,
 	selectDaemonMember,
+	selectDaemonMembers,
 	selectDeletion,
 	selectFactoryHold,
 	selectManager,
@@ -391,6 +393,70 @@ export function inspectAddManagerConflict(
 			hasAcceptedInputs(db, factoryId),
 		);
 		return classifyAddManagerConflict(factoryRow, manager, authRecord);
+	} finally {
+		try { db.exec("ROLLBACK"); } catch { /* ignore */ }
+		db.close();
+	}
+}
+
+export interface ListedDaemonMember {
+	factory_id: string;
+	factory_name?: string;
+	added_at: string;
+}
+
+export interface DaemonMemberListResult {
+	members: ListedDaemonMember[];
+	corrupt: Array<{ factory_id?: string; factory_name?: string; error: string }>;
+}
+
+/**
+ * List daemon-managed factories for startup takeover without creating missing stores
+ * or migrating pre-v18 databases. Falls back to a query-only writable handle only when
+ * a rollback hot journal exists after an abrupt crash.
+ */
+export function listDaemonMembersForTakeover(path: string): DaemonMemberListResult {
+	const db = openDaemonMemberReadTransaction(path);
+	if (!db) return { members: [], corrupt: [] };
+	try {
+		const version = schemaVersion(db);
+		if (version < 18) return { members: [], corrupt: [] };
+		const { members: rawMembers, corrupt: rawCorrupt } = selectDaemonMembers(db, version);
+		const lookupName = (factoryId: string): string | undefined => {
+			try {
+				const row = db.prepare("SELECT name FROM factories WHERE factory_id = ?").get(factoryId) as { name?: unknown } | undefined;
+				return typeof row?.name === "string" && row.name.length > 0 ? row.name : undefined;
+			} catch {
+				return undefined;
+			}
+		};
+		const corrupt: DaemonMemberListResult["corrupt"] = rawCorrupt.map(entry => {
+			const factory_name = entry.factory_id ? lookupName(entry.factory_id) : undefined;
+			return {
+				...entry,
+				...(factory_name ? { factory_name } : {}),
+			};
+		});
+		const members: ListedDaemonMember[] = [];
+		for (const member of rawMembers) {
+			const factory_name = lookupName(member.factory_id);
+			try {
+				const deletion = selectDeletion(db, member.factory_id, version);
+				if (deletion) continue;
+				members.push({
+					factory_id: member.factory_id,
+					...(factory_name ? { factory_name } : {}),
+					added_at: member.added_at,
+				});
+			} catch (error) {
+				corrupt.push({
+					factory_id: member.factory_id,
+					...(factory_name ? { factory_name } : {}),
+					error: errorMessage(error),
+				});
+			}
+		}
+		return { members, corrupt };
 	} finally {
 		try { db.exec("ROLLBACK"); } catch { /* ignore */ }
 		db.close();

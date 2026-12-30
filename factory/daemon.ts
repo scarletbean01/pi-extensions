@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
 	chmodSync,
@@ -32,6 +32,9 @@ const MAX_CONTROL_MESSAGE_BYTES = 16 * 1024 * 1024;
 const DEFAULT_PROBE_TIMEOUT_MS = 1_500;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_REQUEST_READ_TIMEOUT_MS = 10_000;
+const INITIAL_RESTART_DELAY_MS = 250;
+const MAX_RESTART_DELAY_MS = 5_000;
+const STABLE_RUNTIME_MS = 10_000;
 
 export interface FactoryCommandMessage {
 	level: "info" | "warning" | "error";
@@ -69,11 +72,18 @@ export type DaemonResponse =
 		confirmation_required?: DaemonConfirmationPrompt;
 	};
 
+export interface DaemonTakeoverFailure {
+	factory_id?: string;
+	factory_name?: string;
+	reason: string;
+}
+
 export interface DaemonStatusInfo {
 	running: boolean;
 	socket_path: string;
 	pid?: number;
 	error?: string;
+	takeover_failures?: DaemonTakeoverFailure[];
 }
 
 export class DaemonDownError extends Error {
@@ -309,6 +319,28 @@ export function sendDaemonRequest(
 	});
 }
 
+function parseTakeoverFailures(raw: unknown): DaemonTakeoverFailure[] | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const parsed: DaemonTakeoverFailure[] = [];
+	for (const entry of raw) {
+		if (!entry || typeof entry !== "object") continue;
+		const reason = (entry as { reason?: unknown }).reason;
+		if (typeof reason !== "string" || !reason.trim()) continue;
+		const factory_id = typeof (entry as { factory_id?: unknown }).factory_id === "string" && (entry as { factory_id: string }).factory_id.trim()
+			? (entry as { factory_id: string }).factory_id
+			: undefined;
+		const factory_name = typeof (entry as { factory_name?: unknown }).factory_name === "string" && (entry as { factory_name: string }).factory_name.trim()
+			? (entry as { factory_name: string }).factory_name
+			: undefined;
+		parsed.push({
+			...(factory_id ? { factory_id } : {}),
+			...(factory_name ? { factory_name } : {}),
+			reason,
+		});
+	}
+	return parsed.length > 0 ? parsed : undefined;
+}
+
 export async function probeDaemon(socketPath: string, timeoutMs = DEFAULT_PROBE_TIMEOUT_MS, signal?: AbortSignal): Promise<DaemonStatusInfo> {
 	try {
 		const res = await sendDaemonRequest(socketPath, { action: "ping" }, timeoutMs, signal);
@@ -318,10 +350,14 @@ export async function probeDaemon(socketPath: string, timeoutMs = DEFAULT_PROBE_
 		const pid = res.data && typeof res.data === "object" && typeof (res.data as { pid?: unknown }).pid === "number"
 			? (res.data as { pid: number }).pid
 			: undefined;
+		const takeoverFailures = res.data && typeof res.data === "object"
+			? parseTakeoverFailures((res.data as { takeover_failures?: unknown }).takeover_failures)
+			: undefined;
 		return {
 			running: true,
 			socket_path: socketPath,
 			...(pid !== undefined ? { pid } : {}),
+			...(takeoverFailures ? { takeover_failures: takeoverFailures } : {}),
 		};
 	} catch (error) {
 		if (error instanceof DaemonDownError) {
@@ -689,40 +725,48 @@ export async function runDaemonServe(options: {
 	delete childEnv.PI_FACTORY_DAEMON_PID;
 
 	let shuttingDown = false;
-	const child = spawn("pi", [
-		"--no-extensions",
-		"--no-skills",
-		"--no-prompt-templates",
-		"--no-mcp",
-		"--no-context-files",
-		"--offline",
-		"--no-session",
-		"--mode", "rpc",
-		"-e", bootstrapPath,
-	], {
-		cwd,
-		env: childEnv,
-		stdio: ["pipe", "pipe", "pipe"],
-	});
+	let currentChild: ChildProcess | undefined;
+	let killTimer: ReturnType<typeof setTimeout> | undefined;
+	let cancelRestartWait: (() => void) | undefined;
 
-	// Drain Pi RPC stdout so the child never blocks on a full pipe; command results travel over the control socket.
-	child.stdout.on("data", () => { /* intentionally drained */ });
-	child.stderr.on("data", chunk => {
-		process.stderr.write(chunk);
-	});
+	const clearKillTimer = () => {
+		if (killTimer) {
+			clearTimeout(killTimer);
+			killTimer = undefined;
+		}
+	};
 
 	const stopChild = () => {
 		if (shuttingDown) return;
 		shuttingDown = true;
-		if (child.exitCode === null && child.signalCode === null) {
-			try { child.kill("SIGTERM"); } catch { /* already gone */ }
-			const killTimer = setTimeout(() => {
-				if (child.exitCode === null && child.signalCode === null) {
-					try { child.kill("SIGKILL"); } catch { /* already gone */ }
+		cancelRestartWait?.();
+		const active = currentChild;
+		if (active && active.exitCode === null && active.signalCode === null) {
+			try { active.kill("SIGTERM"); } catch { /* already gone */ }
+			clearKillTimer();
+			killTimer = setTimeout(() => {
+				if (active.exitCode === null && active.signalCode === null) {
+					try { active.kill("SIGKILL"); } catch { /* already gone */ }
 				}
 			}, 4_000);
 			killTimer.unref?.();
 		}
+	};
+
+	const waitForRestart = (delayMs: number): Promise<void> => {
+		if (shuttingDown) return Promise.resolve();
+		return new Promise(resolveWait => {
+			let done = false;
+			const finish = () => {
+				if (done) return;
+				done = true;
+				clearTimeout(timer);
+				if (cancelRestartWait === finish) cancelRestartWait = undefined;
+				resolveWait();
+			};
+			const timer = setTimeout(finish, delayMs);
+			cancelRestartWait = finish;
+		});
 	};
 
 	const onSigInt = () => stopChild();
@@ -731,19 +775,77 @@ export async function runDaemonServe(options: {
 	process.on("SIGTERM", onSigTerm);
 
 	try {
-		const exitCode = await new Promise<number>(resolveExit => {
-			child.once("error", err => {
-				process.stderr.write(`Failed to start pi daemon process: ${err.message}\n`);
-				resolveExit(DAEMON_EXIT_CODES.error);
+		let nextRestartDelayMs = INITIAL_RESTART_DELAY_MS;
+		while (!shuttingDown) {
+			const startedAt = Date.now();
+			const child = spawn("pi", [
+				"--no-extensions",
+				"--no-skills",
+				"--no-prompt-templates",
+				"--no-mcp",
+				"--no-context-files",
+				"--offline",
+				"--no-session",
+				"--mode", "rpc",
+				"-e", bootstrapPath,
+			], {
+				cwd,
+				env: childEnv,
+				stdio: ["pipe", "pipe", "pipe"],
 			});
-			child.once("exit", (code, signal) => {
-				if (shuttingDown) resolveExit(DAEMON_EXIT_CODES.ok);
-				else if (typeof code === "number") resolveExit(code === 0 ? DAEMON_EXIT_CODES.error : code);
-				else resolveExit(signal ? DAEMON_EXIT_CODES.error : DAEMON_EXIT_CODES.error);
+			currentChild = child;
+
+			// Drain Pi RPC stdout so the child never blocks on a full pipe; command results travel over the control socket.
+			child.stdout?.on("data", () => { /* intentionally drained */ });
+			child.stderr?.on("data", chunk => {
+				process.stderr.write(chunk);
 			});
-		});
-		return exitCode;
+
+			const outcome = await new Promise<
+				| { kind: "error"; error: Error }
+				| { kind: "exit"; code: number | null; signal: NodeJS.Signals | null }
+			>(resolveExit => {
+				let settled = false;
+				child.once("error", err => {
+					if (settled) return;
+					settled = true;
+					resolveExit({ kind: "error", error: err });
+				});
+				child.once("exit", (code, signal) => {
+					if (settled) return;
+					settled = true;
+					resolveExit({ kind: "exit", code, signal });
+				});
+			});
+
+			clearKillTimer();
+			if (currentChild === child) currentChild = undefined;
+			if (shuttingDown) return DAEMON_EXIT_CODES.ok;
+
+			if (outcome.kind === "error") {
+				const code = errorCode(outcome.error);
+				if (code === "ENOENT" || code === "EACCES") {
+					process.stderr.write(`[factory-daemon] [error] Failed to start pi daemon process: ${outcome.error.message}\n`);
+					return DAEMON_EXIT_CODES.error;
+				}
+			}
+
+			const uptimeMs = Date.now() - startedAt;
+			const delayMs = uptimeMs >= STABLE_RUNTIME_MS ? INITIAL_RESTART_DELAY_MS : nextRestartDelayMs;
+			nextRestartDelayMs = Math.min(delayMs * 2, MAX_RESTART_DELAY_MS);
+			if (outcome.kind === "error") {
+				process.stderr.write(`[factory-daemon] [error] Failed to start pi daemon process: ${outcome.error.message}; restarting in ${delayMs}ms\n`);
+			} else {
+				const pidLabel = child.pid !== undefined ? ` (PID ${child.pid})` : "";
+				const detail = outcome.signal ? `signal=${outcome.signal}` : `code=${outcome.code ?? "unknown"}`;
+				process.stderr.write(`[factory-daemon] [warning] Wrapped pi process${pidLabel} exited (${detail}); restarting in ${delayMs}ms\n`);
+			}
+			await waitForRestart(delayMs);
+		}
+		return DAEMON_EXIT_CODES.ok;
 	} finally {
+		clearKillTimer();
+		cancelRestartWait?.();
 		process.off("SIGINT", onSigInt);
 		process.off("SIGTERM", onSigTerm);
 		releaseLock?.();
