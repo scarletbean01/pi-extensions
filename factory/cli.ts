@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -32,6 +33,7 @@ function usage(): string {
 		"  pi-factory status [<factory>] [--json] [--all]",
 		"  pi-factory serve",
 		"  pi-factory add <factory> [--yes]",
+		"  pi-factory submit <factory> [reference] [--file <path>] [--reference <ref>] [--json]",
 	].join("\n");
 }
 
@@ -246,6 +248,170 @@ async function runServe(rest: string[]): Promise<number> {
 	});
 }
 
+function stripDisplayControl(value: string): string {
+	return value
+		.toWellFormed()
+		.replace(/[\r\n\t\u2028\u2029]+/g, " ")
+		.replace(/[\x00-\x1f\x7f-\x9f]/g, "")
+		.replace(/[\u202a-\u202e\u2066-\u2069\p{Cf}]/gu, "")
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
+async function readSubmitBrief(filePath: string | undefined): Promise<string> {
+	let raw: Buffer;
+	if (filePath !== undefined && filePath !== "-") {
+		raw = readFileSync(filePath);
+	} else {
+		if (filePath === undefined && process.stdin.isTTY) {
+			process.stderr.write("Reading brief from standard input (Ctrl-D to submit)...\n");
+		}
+		const chunks: Buffer[] = [];
+		for await (const chunk of process.stdin) {
+			chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+		}
+		raw = Buffer.concat(chunks);
+	}
+	try {
+		return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(raw);
+	} catch {
+		throw new Error("Brief must be valid UTF-8 text.");
+	}
+}
+
+interface SubmitReceiptData {
+	factory_id: string;
+	input_id: string;
+	reference: string;
+	bound_version: string;
+	queue_position: number;
+	disposition: string;
+}
+
+function isSubmitReceipt(value: unknown): value is SubmitReceiptData {
+	return Boolean(
+		value
+		&& typeof value === "object"
+		&& typeof (value as { factory_id?: unknown }).factory_id === "string"
+		&& typeof (value as { input_id?: unknown }).input_id === "string"
+		&& typeof (value as { reference?: unknown }).reference === "string"
+		&& typeof (value as { bound_version?: unknown }).bound_version === "string"
+		&& typeof (value as { queue_position?: unknown }).queue_position === "number"
+		&& typeof (value as { disposition?: unknown }).disposition === "string",
+	);
+}
+
+function formatSubmitReceipt(target: string, receipt: SubmitReceiptData): string {
+	return [
+		`Submitted to ${stripDisplayControl(target)} (${stripDisplayControl(receipt.factory_id)})`,
+		`Reference: ${stripDisplayControl(receipt.reference)}`,
+		`Input ID: ${stripDisplayControl(receipt.input_id)}`,
+		`Bound version: ${stripDisplayControl(receipt.bound_version)}`,
+		`Queue position: ${receipt.queue_position}`,
+		`Disposition: ${stripDisplayControl(receipt.disposition)}`,
+	].join("\n");
+}
+
+async function runSubmit(rest: string[]): Promise<number> {
+	let target: string | undefined;
+	let positionalRef: string | undefined;
+	let flagRef: string | undefined;
+	let filePath: string | undefined;
+	let asJson = false;
+	let positionalOnly = false;
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i]!;
+		if (!positionalOnly && arg === "--") {
+			positionalOnly = true;
+			continue;
+		}
+		if (!positionalOnly && (arg === "--help" || arg === "-h")) {
+			process.stdout.write(`${usage()}\n`);
+			return DAEMON_EXIT_CODES.ok;
+		}
+		if (!positionalOnly && arg === "--json") {
+			asJson = true;
+			continue;
+		}
+		if (!positionalOnly && (arg === "--file" || arg === "-f" || arg.startsWith("--file="))) {
+			if (filePath !== undefined) {
+				process.stderr.write(`--file specified more than once\n${usage()}\n`);
+				return DAEMON_EXIT_CODES.usage;
+			}
+			const value = arg.startsWith("--file=") ? arg.slice("--file=".length) : rest[++i];
+			if (value === undefined || (value === "" && !arg.startsWith("--file="))) {
+				process.stderr.write(`Missing path for --file\n${usage()}\n`);
+				return DAEMON_EXIT_CODES.usage;
+			}
+			if (!value) {
+				process.stderr.write(`--file path cannot be empty\n${usage()}\n`);
+				return DAEMON_EXIT_CODES.usage;
+			}
+			filePath = value;
+			continue;
+		}
+		if (!positionalOnly && (arg === "--reference" || arg === "--ref" || arg.startsWith("--reference=") || arg.startsWith("--ref="))) {
+			if (flagRef !== undefined) {
+				process.stderr.write(`--reference specified more than once\n${usage()}\n`);
+				return DAEMON_EXIT_CODES.usage;
+			}
+			const eqIdx = arg.indexOf("=");
+			const value = eqIdx !== -1 ? arg.slice(eqIdx + 1) : rest[++i];
+			if (value === undefined || value === "") {
+				process.stderr.write(`Missing value for --reference\n${usage()}\n`);
+				return DAEMON_EXIT_CODES.usage;
+			}
+			flagRef = value;
+			continue;
+		}
+		if (!positionalOnly && arg.startsWith("-")) {
+			process.stderr.write(`Unexpected flag: ${arg}\n${usage()}\n`);
+			return DAEMON_EXIT_CODES.usage;
+		}
+		if (target === undefined) {
+			target = arg;
+		} else if (positionalRef === undefined) {
+			positionalRef = arg;
+		} else {
+			process.stderr.write(`Unexpected argument: ${arg}\n${usage()}\n`);
+			return DAEMON_EXIT_CODES.usage;
+		}
+	}
+	if (!target) {
+		process.stderr.write(`Missing factory target\n${usage()}\n`);
+		return DAEMON_EXIT_CODES.usage;
+	}
+	if (positionalRef !== undefined && flagRef !== undefined) {
+		process.stderr.write(`Pass submission reference either positionally or with --reference, not both\n${usage()}\n`);
+		return DAEMON_EXIT_CODES.usage;
+	}
+	if (isBootstrapWorkerSession(process.env)) {
+		process.stderr.write(`Refusing to run changing command "submit" from inside a Bootstrap worker session.\n`);
+		return DAEMON_EXIT_CODES.error;
+	}
+	const reference = flagRef ?? positionalRef;
+	const brief = await readSubmitBrief(filePath);
+	const socketPath = resolveDaemonSocketPath(process.env);
+	const res = await sendDaemonRequest(socketPath, {
+		action: "submit",
+		args: reference !== undefined ? [target, reference] : [target],
+		answers: { brief },
+	});
+	if (!res.ok) {
+		writeMessages(res.messages, process.stderr);
+		process.stderr.write(`${res.error}\n`);
+		return DAEMON_EXIT_CODES.error;
+	}
+	if (asJson) {
+		process.stdout.write(`${JSON.stringify(res.data, null, 2)}\n`);
+	} else if (isSubmitReceipt(res.data)) {
+		process.stdout.write(`${formatSubmitReceipt(target, res.data)}\n`);
+	} else if (res.data !== undefined) {
+		process.stdout.write(`${JSON.stringify(res.data, null, 2)}\n`);
+	}
+	return DAEMON_EXIT_CODES.ok;
+}
+
 async function main(argv: string[]): Promise<number> {
 	const [subcommand, ...rest] = argv;
 	if (!subcommand || subcommand === "--help" || subcommand === "-h") {
@@ -255,6 +421,7 @@ async function main(argv: string[]): Promise<number> {
 	if (subcommand === "status") return runStatus(rest);
 	if (subcommand === "serve") return runServe(rest);
 	if (subcommand === "add") return runAdd(rest);
+	if (subcommand === "submit") return runSubmit(rest);
 	process.stderr.write(`Unknown subcommand: ${subcommand}\n${usage()}\n`);
 	return DAEMON_EXIT_CODES.usage;
 }

@@ -771,12 +771,13 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 	const watchRequests = (ctx: ExtensionContext, factoryId: string, authority: ManagerAuthority) => {
+		const effectiveCtx = daemonMode && daemonWatchCtx ? daemonWatchCtx : ctx;
 		const existing = watchedFactories.get(factoryId);
 		if (existing?.authority === authority) {
-			// Preserve in-flight coalescing for the same authority, but use the latest command context.
-			existing.ctx = ctx;
+			// Preserve in-flight coalescing for the same authority, but never replace the daemon watcher's context.
+			existing.ctx = effectiveCtx;
 		} else {
-			const binding = currentBinding(ctx);
+			const binding = currentBinding(effectiveCtx);
 			const assertAuthority = () => assertLiveAuthority(watch.ctx, authority, binding);
 			const { env, home } = service.getEnvironment();
 			const scheduler = createFactoryQueueScheduler({
@@ -798,10 +799,12 @@ export default function (pi: ExtensionAPI) {
 					if (launched.retirement_diagnostics?.length) {
 						reportRetirementDiagnostics(watch, factoryId, launched.retirement_diagnostics);
 					}
-					try { await graphs.attach(launched.task_id, watch.ctx, service.status(launched.task_id, watch.ctx.cwd), { pruneFinished: true }); } catch { /* launch was durably committed */ }
+					if (!daemonMode) {
+						try { await graphs.attach(launched.task_id, watch.ctx, service.status(launched.task_id, watch.ctx.cwd), { pruneFinished: true }); } catch { /* launch was durably committed */ }
+					}
 				},
 			});
-			const watch: FactoryWatch = { ctx, authority, scheduler, alerts: new Set() };
+			const watch: FactoryWatch = { ctx: effectiveCtx, authority, scheduler, alerts: new Set() };
 			watchedFactories.set(factoryId, watch);
 		}
 		pollFactories();
@@ -911,12 +914,19 @@ export default function (pi: ExtensionAPI) {
 				throw new Error("Interactive selection is not supported in this daemon request");
 			},
 			async editor(): Promise<string | undefined> {
+				if (req.answers && Object.hasOwn(req.answers, "brief")) {
+					if (typeof req.answers.brief !== "string") {
+						throw new Error("Control request brief must be a string");
+					}
+					return req.answers.brief;
+				}
 				throw new Error("Interactive editor is not supported in this daemon request");
 			},
 		};
 		return {
 			...baseCtx,
 			cwd: baseCtx.cwd,
+			mode: "rpc",
 			hasUI: true,
 			isProjectTrusted: () => (typeof baseCtx.isProjectTrusted === "function" ? baseCtx.isProjectTrusted() : false),
 			sessionManager: baseCtx.sessionManager,
