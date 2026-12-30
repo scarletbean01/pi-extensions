@@ -2394,16 +2394,30 @@ export function openPassiveDatabase(path: string): DatabaseSync {
 	return new DatabaseSync(path, { readOnly: true });
 }
 
+function isHotJournalError(error: unknown): boolean {
+	const cause = (error as { cause?: { errcode?: number } })?.cause;
+	return (error as { errcode?: number })?.errcode === 776 || cause?.errcode === 776;
+}
+
 /**
- * Open a passive read transaction for daemon startup takeover. Falls back to a
- * query-only writable handle only when a rollback hot journal exists after a crash.
+ * Open a passive read transaction for daemon startup takeover. Forces a header read
+ * so SQLite surfaces SQLITE_READONLY_ROLLBACK (776) on a hot journal, closes the
+ * passive handle, and falls back to openWritableDb with query_only=ON only for 776.
  */
 export function openDaemonMemberReadTransaction(dbPath: string): DatabaseSync | undefined {
 	if (!databaseExists(dbPath)) return undefined;
+	let passiveDb: DatabaseSync | undefined;
 	try {
-		return openPassiveReadTransaction(dbPath);
+		passiveDb = openPassiveReadTransaction(dbPath);
+		// BEGIN is deferred; force SQLite to read the database header so a hot journal surfaces as errcode 776.
+		passiveDb.prepare("PRAGMA user_version").get();
+		return passiveDb;
 	} catch (error) {
-		if (!pathEntryExists(`${dbPath}-journal`)) throw error;
+		if (passiveDb) {
+			try { passiveDb.close(); } catch { /* best-effort close before fallback */ }
+			passiveDb = undefined;
+		}
+		if (!isHotJournalError(error)) throw error;
 		const recoveryDb = openWritableDb(dbPath, false);
 		if (!recoveryDb) return undefined;
 		try {

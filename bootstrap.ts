@@ -992,8 +992,14 @@ export default function (pi: ExtensionAPI) {
 				reason: corrupt.error,
 			});
 		}
-		for (const member of listed.members) {
+		for (let i = 0; i < listed.members.length; i++) {
 			if (sessionShutDown) break;
+			if (i > 0) {
+				// Yield between factories so incoming ping probes do not stall behind synchronous SQLite work.
+				await new Promise<void>(resolveYield => setImmediate(resolveYield));
+				if (sessionShutDown) break;
+			}
+			const member = listed.members[i]!;
 			const factoryId = member.factory_id;
 			let factoryName = member.factory_name;
 			try {
@@ -1051,10 +1057,8 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	const handleDaemonControlRequest = async (req: DaemonRequest): Promise<DaemonResponse> => {
-		if (daemonStartupPromise) {
-			await daemonStartupPromise;
-		}
 		if (req.action === "ping") {
+			// Never block ping on startup takeover; probeDaemon uses a 1.5s timeout.
 			const takeoverFailures = getDaemonTakeoverFailures();
 			return {
 				id: req.id,
@@ -1063,10 +1067,14 @@ export default function (pi: ExtensionAPI) {
 					pid: process.pid,
 					cwd: activeProjectCwd ?? null,
 					daemon: true,
+					...(daemonStartupPromise ? { starting: true } : {}),
 					...(takeoverFailures.length > 0 ? { takeover_failures: takeoverFailures } : {}),
 				},
 				messages: [],
 			};
+		}
+		if (daemonStartupPromise) {
+			await daemonStartupPromise;
 		}
 		if (sessionShutDown || !daemonSessionCtx) {
 			return {

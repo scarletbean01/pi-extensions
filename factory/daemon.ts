@@ -83,6 +83,7 @@ export interface DaemonStatusInfo {
 	socket_path: string;
 	pid?: number;
 	error?: string;
+	starting?: boolean;
 	takeover_failures?: DaemonTakeoverFailure[];
 }
 
@@ -350,6 +351,9 @@ export async function probeDaemon(socketPath: string, timeoutMs = DEFAULT_PROBE_
 		const pid = res.data && typeof res.data === "object" && typeof (res.data as { pid?: unknown }).pid === "number"
 			? (res.data as { pid: number }).pid
 			: undefined;
+		const starting = res.data && typeof res.data === "object" && (res.data as { starting?: unknown }).starting === true
+			? true
+			: undefined;
 		const takeoverFailures = res.data && typeof res.data === "object"
 			? parseTakeoverFailures((res.data as { takeover_failures?: unknown }).takeover_failures)
 			: undefined;
@@ -357,6 +361,7 @@ export async function probeDaemon(socketPath: string, timeoutMs = DEFAULT_PROBE_
 			running: true,
 			socket_path: socketPath,
 			...(pid !== undefined ? { pid } : {}),
+			...(starting ? { starting: true } : {}),
 			...(takeoverFailures ? { takeover_failures: takeoverFailures } : {}),
 		};
 	} catch (error) {

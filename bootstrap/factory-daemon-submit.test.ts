@@ -6,6 +6,7 @@ import {
 	mkdtempSync,
 	readFileSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { createServer } from "node:net";
@@ -14,9 +15,10 @@ import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { sendDaemonRequest } from "../factory/daemon.ts";
+import { probeDaemon, sendDaemonRequest } from "../factory/daemon.ts";
 import { processIncarnation } from "../factory/authority.ts";
 import { createManagerAuthority, factoryOperations, listDaemonMembersForTakeover, revokeManagerAuthority } from "../factory/operations.ts";
+import { openPassiveReadTransaction } from "../factory/storage.ts";
 import { createFactoryQueueScheduler } from "../factory/scheduler.ts";
 import { FACTORY_TERMINALS_CLOSED_FILE } from "./checkout-observation.ts";
 import { buildDaemonMemberRow, buildStateRow, managerRecordDigest } from "./factory-records.ts";
@@ -1400,9 +1402,16 @@ test("refused factory takeovers are reported in status and log without blocking 
 
 	const daemon = await startDaemon(t, setup.env, setup.daemonCwd);
 
-	const statusJson = JSON.parse(runCli(["status", "--json"], setup.env).stdout) as {
-		daemon?: { running: boolean; takeover_failures?: Array<{ factory_id?: string; factory_name?: string; reason: string }> };
-	};
+	// Ping no longer blocks on startup takeover; wait for takeover to finish before asserting failures.
+	let statusJson: {
+		daemon?: { running: boolean; starting?: boolean; takeover_failures?: Array<{ factory_id?: string; factory_name?: string; reason: string }> };
+	} = {};
+	await waitFor(() => {
+		const res = runCli(["status", "--json"], setup.env);
+		if (res.status !== 0) return false;
+		statusJson = JSON.parse(res.stdout) as typeof statusJson;
+		return statusJson.daemon?.running === true && !statusJson.daemon?.starting;
+	}, `daemon did not finish startup takeover\nstderr:\n${daemon.stderr()}`, 25_000);
 	assert.equal(statusJson.daemon?.running, true);
 	const failures = statusJson.daemon?.takeover_failures ?? [];
 	assert.equal(failures.some(f => f.factory_id === liveHeld.factory_id && /live Pi session/i.test(f.reason)), true, `missing live-held failure: ${JSON.stringify(failures)}`);
@@ -1453,25 +1462,172 @@ test("refused factory takeovers are reported in status and log without blocking 
 	);
 });
 
-test("listDaemonMembersForTakeover never creates missing stores or migrates pre-v18 stores", { timeout: 15_000 }, t => {
+test("listDaemonMembersForTakeover never creates missing stores or migrates valid v17 stores, and recovers real hot journals only on errcode 776", { timeout: 30_000 }, t => {
+	const setup = setupFactoryEnv(t);
 	const root = mkdtempSync(join(tmpdir(), "pi-fd-members-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 
+	// 1. Missing store is never created.
 	const missing = join(root, "does-not-exist.sqlite");
 	assert.deepEqual(listDaemonMembersForTakeover(missing), { members: [], corrupt: [] });
 	assert.equal(existsSync(missing), false);
 
+	// 2. Valid v17 store returns empty without throwing or changing a single byte.
 	const v17Path = join(root, "v17.sqlite");
-	const db = new DatabaseSync(v17Path);
-	db.exec("PRAGMA user_version = 17;");
-	db.close();
-	// schemaVersion checks required tables on non-zero versions; verify we don't mutate user_version even on error.
+	const v17Ops = factoryOperations(v17Path, setup.f.service, { coordinationPath: setup.coordinationPath });
+	v17Ops({
+		action: "publish",
+		name: "v17-fac",
+		draft: commandDraft(setup.f.cwd, "console.log('ok');"),
+		sessionModel,
+	});
+	const downgrade = new DatabaseSync(v17Path);
+	downgrade.exec("DROP TABLE factory_daemon_members; PRAGMA user_version = 17;");
+	downgrade.close();
+	const v17BytesBefore = readFileSync(v17Path);
+	assert.deepEqual(listDaemonMembersForTakeover(v17Path), { members: [], corrupt: [] });
+	assert.equal(Buffer.compare(readFileSync(v17Path), v17BytesBefore), 0, "valid v17 store bytes must be completely unchanged");
+
+	// 3. Real rollback -journal after SIGKILL is detected (776), passive handle is closed, and recovery reads the member.
+	const hotPath = join(root, "hot-v18.sqlite");
+	const hotOps = factoryOperations(hotPath, setup.f.service, { coordinationPath: setup.coordinationPath });
+	const hotFac = hotOps({
+		action: "publish",
+		name: "hot-fac",
+		draft: commandDraft(setup.f.cwd, "console.log('hot');"),
+		sessionModel,
+	});
+	const memberRow = buildDaemonMemberRow({ factory_id: hotFac.factory_id, added_at: new Date().toISOString() });
+	const seedDb = new DatabaseSync(hotPath);
+	seedDb.prepare("INSERT INTO factory_daemon_members (factory_id, added_at, record_digest) VALUES (?, ?, ?)").run(
+		memberRow.factory_id,
+		memberRow.added_at,
+		memberRow.record_digest,
+	);
+	seedDb.close();
+
+	const journalScript = `import { DatabaseSync } from "node:sqlite";
+		const db = new DatabaseSync(process.argv[1]);
+		db.exec("PRAGMA journal_mode = DELETE; CREATE TABLE IF NOT EXISTS _hot_pad(x TEXT);");
+		db.exec("BEGIN IMMEDIATE;");
+		db.prepare("INSERT INTO _hot_pad VALUES (?)").run("x".repeat(3 * 1024 * 1024));
+		process.kill(process.pid, "SIGKILL");`;
+	const crashed = spawnSync(process.execPath, ["--input-type=module", "-e", journalScript, hotPath], { encoding: "utf8" });
+	assert.equal(crashed.signal, "SIGKILL", `expected SIGKILL hot-journal fixture, got status=${crashed.status} stderr=${crashed.stderr}`);
+	assert.equal(existsSync(`${hotPath}-journal`), true, "rollback -journal must exist after SIGKILL");
+
+	// Confirm passive read surfaces errcode 776 (directly or via cause) and leaves -journal intact.
+	let passiveErr: unknown;
 	try {
-		listDaemonMembersForTakeover(v17Path);
-	} catch {
-		// expected for empty v17 fixture without tables
+		const passive = openPassiveReadTransaction(hotPath);
+		try { passive.prepare("PRAGMA user_version").get(); }
+		finally { passive.close(); }
+	} catch (error) {
+		passiveErr = error;
 	}
-	const check = new DatabaseSync(v17Path, { readOnly: true });
-	assert.equal(check.prepare("PRAGMA user_version").get()?.user_version, 17);
-	check.close();
+	assert.ok(passiveErr, "passive read must fail on hot rollback journal");
+	const errCode = (passiveErr as { errcode?: number })?.errcode ?? (passiveErr as { cause?: { errcode?: number } })?.cause?.errcode;
+	assert.equal(errCode, 776, `expected SQLITE_READONLY_ROLLBACK (776), got ${String(passiveErr)}`);
+	assert.equal(existsSync(`${hotPath}-journal`), true, "passive read must leave -journal intact");
+
+	// listDaemonMembersForTakeover recovers the hot journal via openWritableDb and returns the committed member.
+	const recovered = listDaemonMembersForTakeover(hotPath);
+	assert.equal(recovered.corrupt.length, 0);
+	assert.equal(recovered.members.length, 1);
+	assert.equal(recovered.members[0]?.factory_id, hotFac.factory_id);
+	assert.equal(recovered.members[0]?.factory_name, "hot-fac");
+	assert.equal(existsSync(`${hotPath}-journal`), false, "hot rollback journal must be recovered and cleared");
+
+	// 4. Non-776 error with a -journal file present must NOT fall back to openWritableDb.
+	const symPath = join(root, "sym.sqlite");
+	symlinkSync(hotPath, symPath);
+	writeFileSync(`${symPath}-journal`, "not-a-real-journal");
+	assert.throws(() => listDaemonMembersForTakeover(symPath), /symlink/i);
+	assert.equal(existsSync(`${symPath}-journal`), true, "non-776 error must not touch -journal file");
+});
+
+test("ping responds immediately without waiting for startup takeover", { timeout: 30_000 }, async t => {
+	const setup = setupFactoryEnv(t);
+	const socketPath = join(setup.stateDir, "ping-test.sock");
+	const { default: bootstrapExt } = await import("../bootstrap.ts");
+
+	const prevDaemon = process.env.PI_FACTORY_DAEMON;
+	const prevDaemonPid = process.env.PI_FACTORY_DAEMON_PID;
+	const prevSocket = process.env.PI_FACTORY_DAEMON_SOCKET;
+	const prevStateDir = process.env.PI_FACTORY_STATE_DIR;
+	const prevBootstrapDir = process.env.PI_BOOTSTRAP_STATE_DIR;
+	const prevCoordDir = process.env.PI_FACTORY_COORDINATION_DIR;
+	const prevStatePath = process.env.FACTORY_STATE_PATH;
+	process.env.PI_FACTORY_DAEMON = "1";
+	delete process.env.PI_FACTORY_DAEMON_PID;
+	process.env.PI_FACTORY_DAEMON_SOCKET = socketPath;
+	process.env.PI_FACTORY_STATE_DIR = setup.stateDir;
+	process.env.PI_BOOTSTRAP_STATE_DIR = setup.stateDir;
+	process.env.PI_FACTORY_COORDINATION_DIR = setup.coordDir;
+	delete process.env.FACTORY_STATE_PATH;
+	t.after(() => {
+		const restore = (key: string, value: string | undefined) => {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		};
+		restore("PI_FACTORY_DAEMON", prevDaemon);
+		restore("PI_FACTORY_DAEMON_PID", prevDaemonPid);
+		restore("PI_FACTORY_DAEMON_SOCKET", prevSocket);
+		restore("PI_FACTORY_STATE_DIR", prevStateDir);
+		restore("PI_BOOTSTRAP_STATE_DIR", prevBootstrapDir);
+		restore("PI_FACTORY_COORDINATION_DIR", prevCoordDir);
+		restore("FACTORY_STATE_PATH", prevStatePath);
+	});
+
+	// Create 3 daemon members so startup yields between factories and stays async.
+	for (let i = 1; i <= 3; i++) {
+		const fac = setup.ops({
+			action: "publish",
+			name: `ping-fac-${i}`,
+			draft: commandDraft(setup.f.cwd, "console.log('ok');"),
+			sessionModel,
+		});
+		const db = new DatabaseSync(setup.statePath);
+		try {
+			const row = buildDaemonMemberRow({ factory_id: fac.factory_id, added_at: new Date().toISOString() });
+			db.prepare("INSERT INTO factory_daemon_members (factory_id, added_at, record_digest) VALUES (?, ?, ?)").run(
+				row.factory_id,
+				row.added_at,
+				row.record_digest,
+			);
+		} finally {
+			db.close();
+		}
+	}
+
+	const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void> | void>();
+	bootstrapExt({
+		registerCommand() {},
+		registerTool() {},
+		on(name: string, fn: (event: unknown, ctx: unknown) => Promise<void> | void) { handlers.set(name, fn); },
+		exec() { return Promise.resolve({ code: 0, stdout: "", stderr: "", killed: false }); },
+	} as never);
+
+	const baseSession = { getSessionId: () => "ping-nonblock-session", getSessionFile: () => undefined };
+	const baseCtx = {
+		cwd: setup.daemonCwd,
+		hasUI: false,
+		isProjectTrusted: () => true,
+		sessionManager: baseSession,
+		ui: { notify() {}, setStatus() {}, async confirm() { return false; }, async input() { return undefined; }, async select() { return undefined; }, async editor() { return undefined; } },
+	};
+
+	const startup = handlers.get("session_start")!({}, baseCtx);
+	t.after(async () => {
+		await startup;
+		await handlers.get("session_shutdown")?.({}, baseCtx);
+	});
+	await waitFor(() => existsSync(socketPath), "control socket did not open", 5_000);
+	const probe = await probeDaemon(socketPath, 1_500);
+	assert.equal(probe.running, true, `ping must report running during startup: ${JSON.stringify(probe)}`);
+	assert.equal(probe.pid, process.pid);
+	await startup;
+	const settledProbe = await probeDaemon(socketPath, 1_500);
+	assert.equal(settledProbe.running, true);
+	assert.equal(settledProbe.starting, undefined, "starting flag must clear once startup takeover finishes");
 });
