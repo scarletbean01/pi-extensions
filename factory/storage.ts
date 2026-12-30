@@ -13,12 +13,14 @@ import {
 	parseNormalizedFactoryManagedInfo,
 } from "../bootstrap/factory-evidence.ts";
 import {
+	buildDaemonMemberRow,
 	buildFactoryPointerRow,
 	buildFactoryVersionRow,
 	buildStateRow,
 	FACTORY_STORAGE_VERSION,
 	INPUT_OUTCOME_KINDS,
 	managerRecordDigest,
+	MISSING_DAEMON_MEMBERS_TABLE_ERROR,
 	MISSING_DELETION_TABLE_ERROR,
 	MISSING_OUTCOME_TABLE_ERROR,
 	MISSING_RESTART_TABLE_ERROR,
@@ -32,6 +34,7 @@ import {
 	VALID_HOLD_STATES,
 	validateAttemptRow,
 	validateCheckoutHoldRow,
+	validateDaemonMemberRow,
 	validateFactoryDeletionRow,
 	validateFactoryHoldRow,
 	validateFactoryPointerRow,
@@ -45,6 +48,7 @@ import {
 	type InputOutcomeKind,
 	type StoredAttempt,
 	type StoredCheckoutHold,
+	type StoredDaemonMember,
 	type StoredRestartReport,
 	type RestartState,
 	type RestartTrigger,
@@ -689,6 +693,14 @@ export type ResumeResult = {
 	restart_skipped?: Array<{ attempt_id: string; input_id: string; task_id: string; reason: string }>;
 	constraint_sync_errors?: string[];
 };
+export type AddFactoryResult = {
+	factory: Factory;
+	added: true;
+	already_managed: boolean;
+	already_member: boolean;
+	stopped: boolean;
+	constraint_sync_errors?: string[];
+};
 export type CommitBoundary = (phase: "before_commit" | "after_commit" | "constraints_after_file_write") => void;
 export type LaunchCommitBoundary = (phase: "reserve_before_commit" | "reserve_after_commit" | "release_before_commit" | "release_after_commit" | "settle_before_commit" | "settle_after_commit" | "pre_release_settle_before_tx" | "clear_before_commit" | "clear_after_commit") => void;
 export interface FactoryOperationsOptions {
@@ -901,6 +913,14 @@ export const FACTORY_RESTART_REPORTS_TABLE_SQL = `
 	) STRICT;
 `;
 
+export const FACTORY_DAEMON_MEMBERS_TABLE_SQL = `
+	CREATE TABLE IF NOT EXISTS factory_daemon_members (
+		factory_id TEXT PRIMARY KEY NOT NULL REFERENCES factories(factory_id),
+		added_at TEXT NOT NULL,
+		record_digest TEXT NOT NULL
+	) STRICT;
+`;
+
 export const COORD_META_TABLE_SQL = `
 	CREATE TABLE coord.coord_meta (
 		id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -1100,18 +1120,17 @@ export function hasTable(db: DatabaseSync, name: string): boolean {
 }
 
 /**
- * Current factory SQLite storage version (v17): extends `factory_restarts.trigger` CHECK
- * constraint with `'launch_not_released'` so proven non-release launch attempts can be
- * restarted automatically under the same per-input limit.
+ * Current factory SQLite storage version (v18): adds `factory_daemon_members` so the
+ * **Factory daemon** durably remembers factories handed to it via `pi-factory add`.
  */
 export { FACTORY_STORAGE_VERSION };
-export type SchemaVer = 0 | 1 | 2 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | typeof FACTORY_STORAGE_VERSION;
+export type SchemaVer = 0 | 1 | 2 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | typeof FACTORY_STORAGE_VERSION;
 export function schemaVersion(db: DatabaseSync): SchemaVer {
 	const version = db.prepare("PRAGMA user_version").get()?.user_version;
 	if (version === 3) {
 		throw new Error("Unsupported path-only factory launch schema version 3 without physical checkout identity; refusing unsafe rekeying or clearance");
 	}
-	if (version !== 0 && version !== 1 && version !== 2 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== FACTORY_STORAGE_VERSION) throw new Error(`Unsupported factory storage version ${version}`);
+	if (version !== 0 && version !== 1 && version !== 2 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== 17 && version !== FACTORY_STORAGE_VERSION) throw new Error(`Unsupported factory storage version ${version}`);
 	if (version === 0 && db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) {
 		throw new Error("Factory storage corruption detected: version-zero database has a nonempty schema");
 	}
@@ -1139,6 +1158,9 @@ export function schemaVersion(db: DatabaseSync): SchemaVer {
 	}
 	if (version >= 15 && !hasTable(db, "factory_restarts")) {
 		throw new Error(MISSING_RESTART_TABLE_ERROR);
+	}
+	if (version >= 18 && !hasTable(db, "factory_daemon_members")) {
+		throw new Error(MISSING_DAEMON_MEMBERS_TABLE_ERROR);
 	}
 	return version;
 }
@@ -1338,7 +1360,7 @@ function migrateRestartsTableToV17(db: DatabaseSync): void {
 		DROP TABLE factory_restarts;
 		ALTER TABLE factory_restarts_v17 RENAME TO factory_restarts;
 ${FACTORY_RESTARTS_INDEXES_SQL}
-		PRAGMA user_version = ${FACTORY_STORAGE_VERSION};
+		PRAGMA user_version = 17;
 	`);
 }
 
@@ -1358,8 +1380,9 @@ export function ensureCurrentSchema(db: DatabaseSync): void {
 	if (schemaVersion(db) === 11) db.exec(`${CONSTRAINT_PROPOSALS_TABLE_SQL}\nPRAGMA user_version = 12;`);
 	if (schemaVersion(db) === 12) db.exec(`${FACTORY_DELETION_TABLE_SQL}\nPRAGMA user_version = 13;`);
 	if (schemaVersion(db) === 13) db.exec(`${FACTORY_INPUT_OUTCOMES_TABLE_SQL}\nPRAGMA user_version = 14;`);
-	if (schemaVersion(db) === 14) db.exec(`${FACTORY_RESTARTS_TABLE_SQL}\nPRAGMA user_version = ${FACTORY_STORAGE_VERSION};`);
+	if (schemaVersion(db) === 14) db.exec(`${FACTORY_RESTARTS_TABLE_SQL}\nPRAGMA user_version = 17;`);
 	if (schemaVersion(db) === 15 || schemaVersion(db) === 16) migrateRestartsTableToV17(db);
+	if (schemaVersion(db) === 17) db.exec(`${FACTORY_DAEMON_MEMBERS_TABLE_SQL}\nPRAGMA user_version = ${FACTORY_STORAGE_VERSION};`);
 }
 
 export function ensureV4Schema(db: DatabaseSync): SchemaVer {
@@ -1668,15 +1691,15 @@ export function resolveBoundVersion(
 }
 
 /** Run controls and release gates also accept legacy runs, without migrating their storage. */
-export function assertLaunchStorageSchema(db: DatabaseSync, gate: string): 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | typeof FACTORY_STORAGE_VERSION {
+export function assertLaunchStorageSchema(db: DatabaseSync, gate: string): 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | typeof FACTORY_STORAGE_VERSION {
 	const version = schemaVersion(db);
-	if (version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== FACTORY_STORAGE_VERSION) throw new Error(`Factory storage version mismatch at ${gate}`);
+	if (version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== 17 && version !== FACTORY_STORAGE_VERSION) throw new Error(`Factory storage version mismatch at ${gate}`);
 	return version;
 }
 
 export function verifyBoundVersionAtGate(
 	db: DatabaseSync,
-	schemaVer: 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | typeof FACTORY_STORAGE_VERSION,
+	schemaVer: 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | typeof FACTORY_STORAGE_VERSION,
 	factoryRow: StoredFactory,
 	boundVersion: string,
 	checkout: string,
@@ -2123,6 +2146,25 @@ const DELETION_TABLE_COLUMNS = [
 	"pid",
 	"record_digest",
 ] as const;
+
+export function selectDaemonMember(db: DatabaseSync, factoryId: string, version: SchemaVer): StoredDaemonMember | undefined {
+	if (version < 18) return undefined;
+	if (!hasTable(db, "factory_daemon_members")) {
+		throw new Error(MISSING_DAEMON_MEMBERS_TABLE_ERROR);
+	}
+	const row = db.prepare(
+		"SELECT factory_id, added_at, record_digest FROM factory_daemon_members WHERE factory_id = ?",
+	).get(factoryId) as StoredDaemonMember | undefined;
+	return row ? validateDaemonMemberRow(row) : undefined;
+}
+
+export function insertDaemonMember(db: DatabaseSync, factoryId: string, addedAt = new Date().toISOString()): StoredDaemonMember {
+	const row = buildDaemonMemberRow({ factory_id: factoryId, added_at: addedAt });
+	db.prepare(
+		"INSERT INTO factory_daemon_members (factory_id, added_at, record_digest) VALUES (?, ?, ?)",
+	).run(row.factory_id, row.added_at, row.record_digest);
+	return row;
+}
 
 export function selectDeletion(db: DatabaseSync, factoryId: string, version: SchemaVer): StoredFactoryDeletion | undefined {
 	if (version < 13) return undefined;

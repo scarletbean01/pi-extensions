@@ -173,10 +173,11 @@ test("pi-factory status prints one line per factory with management/stopped stat
 	const listRes = runCli(["status"], env);
 	assert.equal(listRes.status, 0, `stderr: ${listRes.stderr}`);
 	const lines = listRes.stdout.trim().split("\n");
-	assert.equal(lines.length, 3, `expected 3 lines, got:\n${listRes.stdout}`);
-	assert.match(lines[0]!, new RegExp(`alpha-managed.*${idleManaged.factory_id}.*v1.*managed.*idle`));
-	assert.match(lines[1]!, new RegExp(`beta-stopped.*${stoppedManaged.factory_id}.*v1.*managed.*stopped`));
-	assert.match(lines[2]!, new RegExp(`gamma-loose.*${unmanaged.factory_id}.*v1.*unmanaged.*idle`));
+	assert.equal(lines.length, 4, `expected daemon header + 3 lines, got:\n${listRes.stdout}`);
+	assert.match(lines[0]!, /^Daemon:\s*down$/i);
+	assert.match(lines[1]!, new RegExp(`alpha-managed.*${idleManaged.factory_id}.*v1.*managed.*idle`));
+	assert.match(lines[2]!, new RegExp(`beta-stopped.*${stoppedManaged.factory_id}.*v1.*managed.*stopped`));
+	assert.match(lines[3]!, new RegExp(`gamma-loose.*${unmanaged.factory_id}.*v1.*unmanaged.*idle`));
 
 	const jsonRes = runCli(["status", "--json"], env);
 	assert.equal(jsonRes.status, 0, `stderr: ${jsonRes.stderr}`);

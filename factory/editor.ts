@@ -1,4 +1,4 @@
-import type { ExtensionCommandContext } from "@mariozechner/pi-coding-agent";
+import type { ExtensionContext } from "@mariozechner/pi-coding-agent";
 import type { Editor as PiEditor } from "@mariozechner/pi-tui";
 
 function sanitizeControlChar(ch: string): string {
@@ -111,7 +111,7 @@ export function createRawBriefEditorClass(EditorBase: typeof PiEditor) {
 }
 
 /** Open an interactive plain-text editor that preserves exact bracketed-paste payloads and whitespace on submit. */
-export async function openBriefEditor(ctx: ExtensionCommandContext, title: string, helpLine: string): Promise<string | undefined> {
+export async function openBriefEditor(ctx: ExtensionContext, title: string, helpLine: string): Promise<string | undefined> {
 	if (ctx.mode === "tui" && typeof ctx.ui?.custom === "function") {
 		const { Container, Editor, Spacer, Text } = await import("@mariozechner/pi-tui");
 		const RawBriefEditor = createRawBriefEditorClass(Editor);

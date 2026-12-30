@@ -42,6 +42,7 @@ export const VERSION_PATTERN = /^v([1-9]\d*)$/;
 export const MISSING_DELETION_TABLE_ERROR = "Factory deletion table is missing; restore the original evidence";
 export const MISSING_OUTCOME_TABLE_ERROR = "Factory input outcome table is missing; restore the original evidence";
 export const MISSING_RESTART_TABLE_ERROR = "Factory restart table is missing; restore the original evidence";
+export const MISSING_DAEMON_MEMBERS_TABLE_ERROR = "Factory daemon membership table is missing; restore the original evidence";
 export const RESTART_MIN_LIMIT = 1;
 export const RESTART_MAX_LIMIT = 3;
 export const RESTART_TRIGGERS = ["run_failed", "run_blocked", "launch_not_released"] as const;
@@ -51,13 +52,12 @@ export type RestartState = (typeof RESTART_STATES)[number];
 const VALID_RESTART_TRIGGERS = new Set<string>(RESTART_TRIGGERS);
 const VALID_RESTART_STATES = new Set<string>(RESTART_STATES);
 /**
- * Current factory SQLite storage version (v17): extends `factory_restarts.trigger` CHECK
- * constraint with `'launch_not_released'` so proven non-release launch attempts can be
- * restarted automatically under the same per-input limit.
- * v14, v15, and v16 stores remain readable without migration on read-only paths and migrate
- * forward to v17 on the first explicit write.
+ * Current factory SQLite storage version (v18): adds `factory_daemon_members` so the
+ * **Factory daemon** durably remembers factories handed to it via `pi-factory add`.
+ * v14, v15, v16, and v17 stores remain readable without migration on read-only paths and
+ * migrate forward to v18 on the first explicit write.
  */
-export const FACTORY_STORAGE_VERSION = 17 as const;
+export const FACTORY_STORAGE_VERSION = 18 as const;
 export const INPUT_OUTCOME_KINDS = ["merged", "reverted", "abandoned", "escaped-defect"] as const;
 export type InputOutcomeKind = (typeof INPUT_OUTCOME_KINDS)[number];
 
@@ -253,6 +253,39 @@ export interface StoredRestartReport {
 	truncated: number;
 	created_at: string;
 	record_digest: string;
+}
+
+export interface StoredDaemonMember {
+	factory_id: string;
+	added_at: string;
+	record_digest: string;
+}
+
+export function daemonMemberRecordDigest(row: Omit<StoredDaemonMember, "record_digest">): string {
+	return sha256Hex(JSON.stringify([
+		"factory-daemon-member-v1",
+		row.factory_id,
+		row.added_at,
+	]));
+}
+
+export function buildDaemonMemberRow(row: Omit<StoredDaemonMember, "record_digest">): StoredDaemonMember {
+	return { ...row, record_digest: daemonMemberRecordDigest(row) };
+}
+
+export function validateDaemonMemberRow(row: StoredDaemonMember): StoredDaemonMember {
+	if (
+		typeof row.factory_id !== "string"
+		|| row.factory_id.length === 0
+		|| typeof row.added_at !== "string"
+		|| row.added_at.length === 0
+		|| Number.isNaN(Date.parse(row.added_at))
+		|| !SHA256_HEX.test(row.record_digest)
+		|| daemonMemberRecordDigest(row) !== row.record_digest
+	) {
+		throw new Error(`Factory storage corruption detected for ${row.factory_id}: daemon membership evidence mismatch`);
+	}
+	return row;
 }
 
 export function isRestartTrigger(value: unknown): value is RestartTrigger {

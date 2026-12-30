@@ -1813,18 +1813,27 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 				? { deleted: true, deletion: toDeletionInfo(deletionRow) }
 				: { deleted: false };
 			let checkoutBasis: { version?: string; head_bound: boolean } = { head_bound: true };
-			const unmanagedResult = (ev: ReturnType<typeof inspectLaunchEvidence>): Inspection => ({
-				factory: summary(row, "unmanaged", currentVersion),
-				inspected_version: requestedVersion,
-				...(definition ? { definition } : {}),
-				...currentFields,
-				versions: catalog.versions,
-				...(node_policies ? { node_policies } : {}),
-				runtime_assumptions: FACTORY_RUNTIME_ASSUMPTIONS,
-				...deletionFields,
-				queue: [],
-				...ev,
-			});
+			const unmanagedResult = (ev: ReturnType<typeof inspectLaunchEvidence>): Inspection => {
+				let stopped: boolean | undefined;
+				let controlError: string | undefined;
+				if (db) {
+					try { stopped = isFactoryStopped(db, factoryId, version); } catch (error) { controlError = errorMessage(error); }
+				}
+				return {
+					factory: summary(row, "unmanaged", currentVersion),
+					inspected_version: requestedVersion,
+					...(definition ? { definition } : {}),
+					...currentFields,
+					versions: catalog.versions,
+					...(node_policies ? { node_policies } : {}),
+					runtime_assumptions: FACTORY_RUNTIME_ASSUMPTIONS,
+					...deletionFields,
+					...(stopped === true ? { stopped: true } : {}),
+					...(controlError ? { control_error: controlError } : {}),
+					queue: [],
+					...ev,
+				};
+			};
 			const evidenceParams = (coordEv: ReturnType<typeof checkoutEvidenceFor>) => ({
 				factory: row,
 				factoryDbPath: canonicalFactoryDb,

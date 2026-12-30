@@ -31,10 +31,12 @@ import {
 } from "./inspection.ts";
 import { launchOrRetryFactory, type Launch, type RetryLaunch } from "./launch.ts";
 import {
+	addFactory,
 	deleteFactory,
 	resumeFactory,
 	stopFactory,
 	takeoverFactory,
+	type AddFactory,
 	type DeleteFactory,
 	type ManagementContext,
 	type Resume,
@@ -98,6 +100,7 @@ import {
 	readFactoryDeletion,
 	summarizeNodePolicies,
 	validateToken,
+	type AddFactoryResult,
 	type AttemptSettlement,
 	type AttemptSummary,
 	type AttentionItem,
@@ -175,6 +178,7 @@ export {
 };
 
 export type {
+	AddFactoryResult,
 	AttemptSettlement,
 	AttemptSummary,
 	AttentionItem,
@@ -233,6 +237,7 @@ type AnyFactoryRequest =
 	| Publish
 	| Update
 	| Restore
+	| AddFactory
 	| Resume
 	| StopFactory
 	| DiscardInput
@@ -272,6 +277,7 @@ const FACTORY_ACTION_KINDS: Record<AnyFactoryRequest["action"], FactoryActionKin
 	delete: "delete",
 	update: "sync_mutate",
 	restore: "sync_mutate",
+	add: "sync_mutate",
 	resume: "sync_mutate",
 	takeover: "sync_mutate",
 	stop: "sync_mutate",
@@ -348,6 +354,7 @@ export function factoryOperations(
 		| RespondRequestResult
 		| ReturnType<typeof publishFactory>
 		| ReturnType<typeof updateOrRestoreFactory>
+		| ReturnType<typeof addFactory>
 		| ReturnType<typeof takeoverFactory>
 		| ReturnType<typeof resumeFactory>
 		| ReturnType<typeof stopFactory>
@@ -380,6 +387,7 @@ export function factoryOperations(
 	function operate(request: Update): UpdateResult;
 	function operate(request: Restore): UpdateResult;
 	function operate(request: Binding): BindingView;
+	function operate(request: AddFactory): AddFactoryResult;
 	function operate(request: Resume): ResumeResult;
 	function operate(request: StopFactory): { stopped: boolean };
 	function operate(request: DiscardInput): Promise<InputReceipt | undefined>;
@@ -462,6 +470,7 @@ export function factoryOperations(
 		if (request.action === "publish") return publishFactory({ path, bootstrap, atCommit }, request);
 		if (request.action === "update" || request.action === "restore") return updateOrRestoreFactory({ path, bootstrap, atCommit }, request);
 
+		if (request.action === "add") return addFactory(managementContext(), request);
 		if (request.action === "takeover") return takeoverFactory(managementContext(), request);
 		if (request.action === "resume") return resumeFactory(managementContext(), request);
 		if (request.action === "stop") return stopFactory({ path }, request);

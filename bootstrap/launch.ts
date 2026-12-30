@@ -324,6 +324,7 @@ function writeAgentWorkerLaunchFiles(params: {
 	const nodeEnvironment = {
 		PI_COMS_DIR: params.config.coms_dir,
 		PI_COMS_TIMEOUT_MS: "300000",
+		PI_BOOTSTRAP_WORKER: "1",
 	};
 	const envExports = params.hostBackend === "hc"
 		? "unset HERDR_ENV HERDR_PANE_ID HERDR_TAB_ID HERDR_WORKSPACE_ID HERDR_SOCKET_PATH\n"
@@ -1024,6 +1025,7 @@ export async function executePreparedLaunch(
 						const nodeEnvironment = {
 							PI_COMS_DIR: config.coms_dir,
 							PI_COMS_TIMEOUT_MS: "300000",
+							PI_BOOTSTRAP_WORKER: "1",
 						};
 						const envExports = host?.backend === "hc"
 							? "unset HERDR_ENV HERDR_PANE_ID HERDR_TAB_ID HERDR_WORKSPACE_ID HERDR_SOCKET_PATH\n"

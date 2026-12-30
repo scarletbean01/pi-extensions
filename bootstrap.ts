@@ -22,6 +22,15 @@ import { DELEGATE_CAPABILITIES } from "./bootstrap/delegate-config.ts";
 import { outputContractSchema, resultSchema } from "./bootstrap/schemas.ts";
 import { applyExtensionDefaults } from "./themeMap.ts";
 import { openBriefEditor } from "./factory/editor.ts";
+import {
+	createDaemonControlServer,
+	resolveDaemonSocketPath,
+	type DaemonConfirmationPrompt,
+	type DaemonControlServerHandle,
+	type DaemonRequest,
+	type DaemonResponse,
+	type FactoryCommandMessage,
+} from "./factory/daemon.ts";
 import { buildQueueView, formatQueueTable } from "./factory/queue.ts";
 import { createFactoryQueueScheduler } from "./factory/scheduler.ts";
 import { formatFactoryMetricsJson, formatFactoryMetricsReport, projectFactoryMetrics } from "./factory/telemetry.ts";
@@ -143,6 +152,12 @@ function hasProtectedProjectResources(projectCwd: string): boolean {
 	return false;
 }
 
+function trustInstructions(agentDir: string, projectPath?: string): string {
+	const trustPath = join(agentDir, "trust.json");
+	const target = projectPath ?? "this project directory";
+	return ` To trust it, open ${target} interactively in Pi and accept trust, or record it in ${trustPath}, then retry.`;
+}
+
 function assertProjectTrusted(
 	ctx: { cwd?: string; isProjectTrusted?: () => boolean },
 	agentDir: string,
@@ -150,7 +165,7 @@ function assertProjectTrusted(
 	operation = "Factory launch",
 ): void {
 	if (typeof ctx.isProjectTrusted !== "function" || !ctx.isProjectTrusted()) {
-		throw new Error(operation + " refused: project is not trusted in this Pi session");
+		throw new Error(operation + " refused: project is not trusted in this Pi session." + trustInstructions(agentDir, ctx.cwd));
 	}
 	const trustPath = join(agentDir, "trust.json");
 	let trustMap: Record<string, unknown> = {};
@@ -167,13 +182,13 @@ function assertProjectTrusted(
 	if (typeof ctx.cwd === "string" && ctx.cwd.length > 0) {
 		try { canonicalSessionCwd = realpathSync(ctx.cwd); } catch { canonicalSessionCwd = resolve(ctx.cwd); }
 		if (closestTrustDecision(trustMap, canonicalSessionCwd) === false) {
-			throw new Error(operation + " refused: project trust was denied or revoked in trust.json");
+			throw new Error(operation + " refused: project trust was denied or revoked in trust.json." + trustInstructions(agentDir, canonicalSessionCwd));
 		}
 	}
 	if (projectCwd) {
 		const decision = closestTrustDecision(trustMap, projectCwd);
 		if (decision === false) {
-			throw new Error(`${operation} refused: trust for ${projectCwd} was denied or revoked in trust.json`);
+			throw new Error(`${operation} refused: trust for ${projectCwd} was denied or revoked in trust.json.${trustInstructions(agentDir, projectCwd)}`);
 		}
 		if (canonicalSessionCwd !== projectCwd && decision !== true && hasProtectedProjectResources(projectCwd)) {
 			const settingsPath = join(agentDir, "settings.json");
@@ -187,9 +202,18 @@ function assertProjectTrusted(
 				}
 			}
 			if (defaultTrust !== "always") {
-				throw new Error(`${operation} refused: target checkout ${projectCwd} has protected project resources and is not trusted`);
+				throw new Error(`${operation} refused: target checkout ${projectCwd} has protected project resources and is not trusted.${trustInstructions(agentDir, projectCwd)}`);
 			}
 		}
+	}
+}
+
+class ConfirmationRequiredError extends Error {
+	readonly prompt: DaemonConfirmationPrompt;
+	constructor(prompt: DaemonConfirmationPrompt) {
+		super("Confirmation required");
+		this.name = "ConfirmationRequiredError";
+		this.prompt = prompt;
 	}
 }
 
@@ -314,7 +338,7 @@ export default function (pi: ExtensionAPI) {
 
 	const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 	const FACTORY_SUBCOMMANDS = [
-		"list", "inspect", "queue", "metrics", "outcome", "receipt", "viewer", "publish", "update", "restore", "resume", "takeover",
+		"list", "inspect", "queue", "metrics", "outcome", "receipt", "viewer", "publish", "update", "restore", "add", "resume", "takeover",
 		"stop", "discard", "delete", "submit", "launch", "retry", "cancel", "settle", "clear", "recover-node", "redeliver",
 		"requests", "respond", "wake", "proposals", "review-proposal", "retire-constraint", "resolve-conflict",
 	] as const;
@@ -395,6 +419,10 @@ export default function (pi: ExtensionAPI) {
 		failedReason?: string;
 	} | undefined;
 	let sessionShutDown = false;
+	const daemonMode = process.env.PI_FACTORY_DAEMON === "1" && !inAgentSession();
+	let daemonServer: DaemonControlServerHandle | undefined;
+	let daemonSessionCtx: ExtensionContext | undefined;
+	let daemonWatchCtx: ExtensionContext | undefined;
 
 	const currentBinding = (ctx: { sessionManager?: { getSessionId?: () => string; getSessionFile?: () => string | undefined } }): SessionBinding => ({
 		pi_session_id: ctx.sessionManager?.getSessionId?.(),
@@ -607,7 +635,7 @@ export default function (pi: ExtensionAPI) {
 
 	/** Live presentation only. Inspection, receipts and run records remain the source of truth. */
 	type FactoryWatch = {
-		ctx: ExtensionCommandContext;
+		ctx: ExtensionContext;
 		authority: ManagerAuthority;
 		scheduler: ReturnType<typeof createFactoryQueueScheduler>;
 		alerts: Set<string>;
@@ -718,7 +746,7 @@ export default function (pi: ExtensionAPI) {
 			});
 		}
 	};
-	const watchRequests = (ctx: ExtensionCommandContext, factoryId: string, authority: ManagerAuthority) => {
+	const watchRequests = (ctx: ExtensionContext, factoryId: string, authority: ManagerAuthority) => {
 		const existing = watchedFactories.get(factoryId);
 		if (existing?.authority === authority) {
 			// Preserve in-flight coalescing for the same authority, but use the latest command context.
@@ -766,103 +794,258 @@ export default function (pi: ExtensionAPI) {
 	let completionCache: { expiresAt: number; entries: Array<{ factory_id: string; name: string; current_version?: string; management?: string; deleted?: boolean }>; fallback?: boolean } | undefined;
 	const invalidateCompletionCache = () => { completionCache = undefined; };
 
-	pi.registerCommand("factory", {
-		description: "Discover, inspect, publish, update or restore versions, explicitly resume management, submit plain-text briefs, launch the FIFO head, retry an unreleased launch, discard an unstarted input or pending restart, cancel a run, settle a finished one or clear an uncertain hold, record post-settlement outcomes, view metrics, or recover receipts for a software factory",
-		getArgumentCompletions: prefix => {
-			const spaceIdx = prefix.indexOf(" ");
-			if (spaceIdx === -1) {
-				const matches = FACTORY_SUBCOMMANDS.filter(action => action.startsWith(prefix));
-				return matches.length > 0 ? matches.map(value => ({ value, label: value })) : null;
+	type FactoryCommandOptions = { isControl?: boolean; watchCtx?: ExtensionContext };
+	const executeFactoryCommand = async (tokens: string[], ctx: ExtensionContext, options: FactoryCommandOptions = {}): Promise<unknown> => {
+		const [action, ...rest] = tokens;
+		if (!action || action === "list") {
+			if (rest.length > 1 || (rest.length === 1 && rest[0] !== "--all")) {
+				throw new Error("Usage: /factory [list [--all]]");
 			}
-			const sub = prefix.slice(0, spaceIdx);
-			const argPrefix = prefix.slice(spaceIdx + 1);
-			if (sub === "list") {
-				if (argPrefix.startsWith("-") && !argPrefix.includes(" ") && "--all".startsWith(argPrefix)) {
-					return [{ value: "list --all", label: "--all", description: "Include deleted factories" }];
-				}
-				return null;
-			}
-			if (sub === "viewer") {
-				if (argPrefix.includes(" ")) return null;
-				const viewerSubs = ["stop", "status"].filter(opt => opt.startsWith(argPrefix));
-				return viewerSubs.length > 0 ? viewerSubs.map(opt => ({ value: `viewer ${opt}`, label: opt })) : null;
-			}
-			if (sub === "publish") {
-				if (argPrefix.startsWith("--template ") || argPrefix.startsWith("--template=")) {
-					const sep = argPrefix.startsWith("--template=") ? "=" : " ";
-					const tplPrefix = argPrefix.slice(`--template${sep}`.length);
-					if (tplPrefix.includes(" ")) return null;
-					const { env: serviceEnv, home: serviceHome } = service.getEnvironment();
-					const matches = listTemplates({ projectCwd: activeProjectCwd ?? process.cwd(), agentDir: piAgentDir(serviceEnv, serviceHome) }).filter(entry => entry.name.startsWith(tplPrefix));
-					return matches.length > 0 ? matches.map(entry => ({ value: `publish --template${sep}${entry.name}`, label: entry.name, description: entry.source })) : null;
-				}
-				if ((argPrefix === "" || argPrefix.startsWith("-")) && !argPrefix.includes(" ") && "--template".startsWith(argPrefix)) {
-					return [{ value: "publish --template", label: "--template", description: "Pre-fill from a project, global or bundled template" }];
-				}
-				return null;
-			}
-			if (!FACTORY_TARGET_SUBCOMMANDS.has(sub) || argPrefix.includes(" ")) return null;
-			const now = Date.now();
-			let entries: Array<{ factory_id: string; name: string; current_version?: string; management?: string; deleted?: boolean }>;
-			let isFallback = false;
-			if (completionCache && now < completionCache.expiresAt) {
-				entries = completionCache.entries;
-				isFallback = Boolean(completionCache.fallback);
-			} else {
-				try { entries = factory({ action: "list", all: true }); }
-				catch {
-					isFallback = true;
-					try { entries = factory({ action: "identities" }); }
-					catch { return null; }
-				}
-				completionCache = { expiresAt: now + COMPLETION_CACHE_TTL_MS, entries, fallback: isFallback };
-			}
-			if (isFallback && !FACTORY_READONLY_TARGET_SUBCOMMANDS.has(sub)) return null;
-			const visibleEntries = FACTORY_READONLY_TARGET_SUBCOMMANDS.has(sub)
-				? entries
-				: entries.filter(entry => !entry.deleted);
-			const suggestions: Array<{ value: string; label: string; description?: string }> = [];
-			const seen = new Set<string>();
-			const formatMeta = (entry: { current_version?: string; management?: string; deleted?: boolean }) => {
-				const parts = [entry.current_version && entry.management ? `${entry.current_version}, ${entry.management}` : undefined, entry.deleted ? "deleted" : undefined].filter(Boolean);
-				return parts.length > 0 ? parts.join(", ") : undefined;
-			};
-			for (const entry of visibleEntries) {
-				const meta = formatMeta(entry);
-				if (entry.name.startsWith(argPrefix) && !seen.has(entry.name)) {
-					seen.add(entry.name);
-					suggestions.push({ value: `${sub} ${entry.name}`, label: entry.name, description: `${entry.factory_id}${meta ? ` (${meta})` : ""}` });
+			const all = rest[0] === "--all";
+			const result = factory(all ? { action: "list", all: true } : { action: "list" });
+			ctx.ui.notify(JSON.stringify(result, null, 2), "info");
+			return result;
+		}
+		if (action === "inspect") {
+			if (rest.length < 1 || rest.length > 2 || (rest[1] !== undefined && !VERSION_PATTERN.test(rest[1]))) throw new Error("Usage: /factory inspect <factory> [version, for example v1]");
+			const { factoryId } = resolveFactoryTarget(rest[0]);
+			const result = factory({ action: "inspect", factory_id: factoryId, assessCheckout: true, ...(rest[1] !== undefined ? { version: rest[1] } : {}) });
+			ctx.ui.notify(JSON.stringify(result, null, 2), "info");
+			return result;
+		}
+		if (action === "add") {
+			if (rest.length !== 1) throw new Error("Usage: /factory add <factory>");
+			if (inAgentSession()) throw new Error("Factory management cannot run from a Bootstrap worker session");
+			const { factoryId, factoryName } = resolveFactoryTarget(rest[0]);
+			assertNotDeleted(factoryId);
+			if (!daemonMode) throw new Error("Adding a factory to the daemon requires running inside the factory daemon; use `pi-factory add <factory>`");
+			if (!ctx.hasUI) throw new Error("Factory add requires a UI or daemon control confirmation");
+			const view = factory({ action: "inspect", factory_id: factoryId });
+			const { env, home } = service.getEnvironment();
+			assertProjectTrusted(ctx, piAgentDir(env, home), view.definition?.project_cwd, "Factory add");
+			const capturedBinding = currentBinding(ctx);
+			const authority = ensureAuthority(ctx);
+			if (view.factory.management === "managed") {
+				try {
+					factory({ action: "verify_manager", factory_id: factoryId, authority });
+				} catch {
+					const target = factory({ action: "publication_target", factory_id: factoryId }) as { manager_incarnation_id?: string };
+					throw new Error(
+						`Cannot add factory "${factoryName}" (${factoryId}): already managed by another session${target.manager_incarnation_id ? ` (incarnation ${target.manager_incarnation_id})` : ""}. Hand it back or close that session first.`,
+					);
 				}
 			}
-			for (const entry of visibleEntries) {
-				const meta = formatMeta(entry);
-				if (entry.factory_id.startsWith(argPrefix) && !seen.has(entry.factory_id)) {
-					seen.add(entry.factory_id);
-					suggestions.push({ value: `${sub} ${entry.factory_id}`, label: entry.factory_id, description: `${entry.name}${meta ? ` (${meta})` : ""}` });
-				}
-			}
-			return suggestions.length > 0 ? suggestions : null;
+			const checkout = view.definition?.project_cwd ?? "unknown";
+			const stopNote = view.stopped
+				? "This factory is currently stopped and will remain stopped after being added."
+				: "Queued and running work is untouched; a stopped factory remains stopped.";
+			const confirmed = await ctx.ui.confirm(
+				"Add factory to daemon?",
+				`Add ${factoryName} (${factoryId}) at ${view.factory.current_version} (checkout ${checkout}) to daemon management. ${stopNote}`,
+			);
+			if (!confirmed) return undefined;
+			assertLiveAuthority(ctx, authority, capturedBinding);
+			const added = factory({ action: "add", factory_id: factoryId, authority });
+			watchRequests(options.watchCtx ?? ctx, factoryId, authority);
+			ctx.ui.notify(JSON.stringify(added, null, 2), "info");
+			return added;
+		}
+		return executeLegacyFactoryCommand(tokens, ctx, options);
+	};
+
+	const createControlRequestContext = (
+		req: DaemonRequest,
+		baseCtx: ExtensionContext,
+		messages: FactoryCommandMessage[],
+	): ExtensionContext => {
+		const ui: ExtensionContext["ui"] = {
+			...baseCtx.ui,
+			notify(message: string, level: "info" | "warning" | "error" = "info") {
+				messages.push({ level, text: String(message) });
+			},
+			setStatus() { /* daemon control requests never mutate interactive status lines */ },
+			async confirm(title: string, message: string): Promise<boolean> {
+				if (req.confirmed === true) return true;
+				throw new ConfirmationRequiredError({ title, message });
+			},
+			async input(): Promise<string | undefined> {
+				throw new Error("Interactive input is not supported in this daemon request");
+			},
+			async select(): Promise<string | undefined> {
+				throw new Error("Interactive selection is not supported in this daemon request");
+			},
+			async editor(): Promise<string | undefined> {
+				throw new Error("Interactive editor is not supported in this daemon request");
+			},
+		};
+		return {
+			...baseCtx,
+			cwd: baseCtx.cwd,
+			hasUI: true,
+			isProjectTrusted: () => (typeof baseCtx.isProjectTrusted === "function" ? baseCtx.isProjectTrusted() : false),
+			sessionManager: baseCtx.sessionManager,
+			ui,
+		};
+	};
+
+	const createDaemonWatchContext = (baseCtx: ExtensionContext): ExtensionContext => ({
+		...baseCtx,
+		cwd: baseCtx.cwd,
+		hasUI: false,
+		isProjectTrusted: () => (typeof baseCtx.isProjectTrusted === "function" ? baseCtx.isProjectTrusted() : false),
+		sessionManager: baseCtx.sessionManager,
+		ui: {
+			...baseCtx.ui,
+			notify(message: string, level: "info" | "warning" | "error" = "info") {
+				process.stderr.write(`[factory-daemon] [${level}] ${message}\n`);
+			},
+			setStatus() { /* no interactive status bar in daemon mode */ },
+			async confirm() { throw new Error("Daemon watcher cannot prompt for confirmation"); },
+			async input() { throw new Error("Daemon watcher cannot prompt for input"); },
+			async select() { throw new Error("Daemon watcher cannot prompt for selection"); },
+			async editor() { throw new Error("Daemon watcher cannot open an editor"); },
 		},
-		async handler(args, ctx) {
-			activate("factory_inspect");
+	});
+
+	const handleDaemonControlRequest = async (req: DaemonRequest): Promise<DaemonResponse> => {
+		if (req.action === "ping") {
+			return {
+				id: req.id,
+				ok: true,
+				data: { pid: process.pid, cwd: activeProjectCwd ?? null, daemon: true },
+				messages: [],
+			};
+		}
+		if (sessionShutDown || !daemonSessionCtx) {
+			return {
+				id: req.id,
+				ok: false,
+				error: "Factory daemon session is not ready",
+				messages: [],
+			};
+		}
+		const messages: FactoryCommandMessage[] = [];
+		const controlCtx = createControlRequestContext(req, daemonSessionCtx, messages);
+		const args = req.args ?? [];
+		invalidateCompletionCache();
+		try {
+			const data = await executeFactoryCommand([req.action, ...args], controlCtx, {
+				isControl: true,
+				watchCtx: daemonWatchCtx,
+			});
+			return {
+				id: req.id,
+				ok: true,
+				...(data !== undefined ? { data } : {}),
+				messages,
+			};
+		} catch (error) {
+			if (error instanceof ConfirmationRequiredError) {
+				return {
+					id: req.id,
+					ok: false,
+					error: error.message,
+					messages,
+					confirmation_required: error.prompt,
+				};
+			}
+			return {
+				id: req.id,
+				ok: false,
+				error: errorMessage(error),
+				messages,
+			};
+		} finally {
 			invalidateCompletionCache();
-			try {
-				const tokens = typeof args === "string" ? args.trim().split(/\s+/).filter(Boolean) : [];
-				const [action, ...rest] = tokens;
-				if (!action || action === "list") {
-					if (rest.length > 1 || (rest.length === 1 && rest[0] !== "--all")) {
-						throw new Error("Usage: /factory [list [--all]]");
-					}
-					const all = rest[0] === "--all";
-					ctx.ui.notify(JSON.stringify(factory(all ? { action: "list", all: true } : { action: "list" }), null, 2), "info");
-					return;
-				}
-				if (action === "inspect") {
-					if (rest.length < 1 || rest.length > 2 || (rest[1] !== undefined && !VERSION_PATTERN.test(rest[1]))) throw new Error("Usage: /factory inspect <factory> [version, for example v1]");
-					const { factoryId } = resolveFactoryTarget(rest[0]);
-					ctx.ui.notify(JSON.stringify(factory({ action: "inspect", factory_id: factoryId, assessCheckout: true, ...(rest[1] !== undefined ? { version: rest[1] } : {}) }), null, 2), "info");
-					return;
-				}
+			const target = args[0];
+			if (target && req.action !== "metrics" && FACTORY_TARGET_SUBCOMMANDS.has(req.action)) {
+				try {
+					const { factoryId } = resolveFactoryTarget(target);
+					observeFactory(factory({ action: "inspect", factory_id: factoryId }));
+				} catch { /* Activation must not replace the command's result or error. */ }
+			}
+		}
+	};
+
+	const getFactoryArgumentCompletions = (prefix: string) => {
+		const spaceIdx = prefix.indexOf(" ");
+		if (spaceIdx === -1) {
+			const matches = FACTORY_SUBCOMMANDS.filter(action => action.startsWith(prefix));
+			return matches.length > 0 ? matches.map(value => ({ value, label: value })) : null;
+		}
+		const sub = prefix.slice(0, spaceIdx);
+		const argPrefix = prefix.slice(spaceIdx + 1);
+		if (sub === "list") {
+			if (argPrefix.startsWith("-") && !argPrefix.includes(" ") && "--all".startsWith(argPrefix)) {
+				return [{ value: "list --all", label: "--all", description: "Include deleted factories" }];
+			}
+			return null;
+		}
+		if (sub === "viewer") {
+			if (argPrefix.includes(" ")) return null;
+			const viewerSubs = ["stop", "status"].filter(opt => opt.startsWith(argPrefix));
+			return viewerSubs.length > 0 ? viewerSubs.map(opt => ({ value: `viewer ${opt}`, label: opt })) : null;
+		}
+		if (sub === "publish") {
+			if (argPrefix.startsWith("--template ") || argPrefix.startsWith("--template=")) {
+				const sep = argPrefix.startsWith("--template=") ? "=" : " ";
+				const tplPrefix = argPrefix.slice(`--template${sep}`.length);
+				if (tplPrefix.includes(" ")) return null;
+				const { env: serviceEnv, home: serviceHome } = service.getEnvironment();
+				const matches = listTemplates({ projectCwd: activeProjectCwd ?? process.cwd(), agentDir: piAgentDir(serviceEnv, serviceHome) }).filter(entry => entry.name.startsWith(tplPrefix));
+				return matches.length > 0 ? matches.map(entry => ({ value: `publish --template${sep}${entry.name}`, label: entry.name, description: entry.source })) : null;
+			}
+			if ((argPrefix === "" || argPrefix.startsWith("-")) && !argPrefix.includes(" ") && "--template".startsWith(argPrefix)) {
+				return [{ value: "publish --template", label: "--template", description: "Pre-fill from a project, global or bundled template" }];
+			}
+			return null;
+		}
+		if (!FACTORY_TARGET_SUBCOMMANDS.has(sub) || argPrefix.includes(" ")) return null;
+		const now = Date.now();
+		let entries: Array<{ factory_id: string; name: string; current_version?: string; management?: string; deleted?: boolean }>;
+		let isFallback = false;
+		if (completionCache && now < completionCache.expiresAt) {
+			entries = completionCache.entries;
+			isFallback = Boolean(completionCache.fallback);
+		} else {
+			try { entries = factory({ action: "list", all: true }); }
+			catch {
+				isFallback = true;
+				try { entries = factory({ action: "identities" }); }
+				catch { return null; }
+			}
+			completionCache = { expiresAt: now + COMPLETION_CACHE_TTL_MS, entries, fallback: isFallback };
+		}
+		if (isFallback && !FACTORY_READONLY_TARGET_SUBCOMMANDS.has(sub)) return null;
+		const visibleEntries = FACTORY_READONLY_TARGET_SUBCOMMANDS.has(sub)
+			? entries
+			: entries.filter(entry => !entry.deleted);
+		const suggestions: Array<{ value: string; label: string; description?: string }> = [];
+		const seen = new Set<string>();
+		const formatMeta = (entry: { current_version?: string; management?: string; deleted?: boolean }) => {
+			const parts = [entry.current_version && entry.management ? `${entry.current_version}, ${entry.management}` : undefined, entry.deleted ? "deleted" : undefined].filter(Boolean);
+			return parts.length > 0 ? parts.join(", ") : undefined;
+		};
+		for (const entry of visibleEntries) {
+			const meta = formatMeta(entry);
+			if (entry.name.startsWith(argPrefix) && !seen.has(entry.name)) {
+				seen.add(entry.name);
+				suggestions.push({ value: `${sub} ${entry.name}`, label: entry.name, description: `${entry.factory_id}${meta ? ` (${meta})` : ""}` });
+			}
+		}
+		for (const entry of visibleEntries) {
+			const meta = formatMeta(entry);
+			if (entry.factory_id.startsWith(argPrefix) && !seen.has(entry.factory_id)) {
+				seen.add(entry.factory_id);
+				suggestions.push({ value: `${sub} ${entry.factory_id}`, label: entry.factory_id, description: `${entry.name}${meta ? ` (${meta})` : ""}` });
+			}
+		}
+		return suggestions.length > 0 ? suggestions : null;
+	};
+
+	const executeLegacyFactoryCommand = async (tokens: string[], ctx: ExtensionContext, options: FactoryCommandOptions = {}): Promise<unknown> => {
+		const [action, ...rest] = tokens;
+		try {
 				if (action === "queue") {
 					if (rest.length < 1) throw new Error("Usage: /factory queue <factory> [--open | --all] [--json]");
 					let filterFlag: "open" | "all" | undefined;
@@ -1067,9 +1250,9 @@ export default function (pi: ExtensionAPI) {
 					assertNotDeleted(factoryId);
 					const authority = ensureAuthority(ctx);
 					const resumed = factory({ action: "resume", factory_id: factoryId, authority });
-					watchRequests(ctx, factoryId, authority);
+					watchRequests(options.watchCtx ?? ctx, factoryId, authority);
 					ctx.ui.notify(JSON.stringify(resumed, null, 2), "info");
-					return;
+					return resumed;
 				}
 				if (action === "takeover") {
 					if (rest.length !== 1) throw new Error("Usage: /factory takeover <factory>");
@@ -1085,9 +1268,9 @@ export default function (pi: ExtensionAPI) {
 					if (!confirmed) return;
 					assertLiveAuthority(ctx, authority, capturedBinding);
 					const result = factory({ action: "takeover", factory_id: factoryId, authority, confirmed_manager_incarnation_id: target.manager_incarnation_id });
-					watchRequests(ctx, factoryId, authority);
+					watchRequests(options.watchCtx ?? ctx, factoryId, authority);
 					ctx.ui.notify(JSON.stringify(result, null, 2), "info");
-					return;
+					return result;
 				}
 				if (action === "stop") {
 					const { factoryId, capturedBinding, authority } = beginManagerCommand(ctx, rest, { usage: "/factory stop <factory>", args: 1, subject: "stop", needsUi: true });
@@ -1095,8 +1278,9 @@ export default function (pi: ExtensionAPI) {
 					const confirmed = await ctx.ui.confirm("Stop factory admissions and launches?", `Stop ${view.factory.name} (${factoryId}). Queued inputs, running work, holds, run controls and direction requests are preserved. New submissions and launch starts are fenced; an attempt already across its start boundary is not undone.`);
 					if (!confirmed) return;
 					assertLiveAuthority(ctx, authority, capturedBinding);
-					ctx.ui.notify(JSON.stringify(factory({ action: "stop", factory_id: factoryId, authority }), null, 2), "info");
-					return;
+					const stopped = factory({ action: "stop", factory_id: factoryId, authority });
+					ctx.ui.notify(JSON.stringify(stopped, null, 2), "info");
+					return stopped;
 				}
 				if (action === "discard") {
 					const { factoryId, factoryName, capturedBinding, authority } = beginManagerCommand(ctx, rest, { usage: "/factory discard <factory> <input-id>", args: 2, subject: "discard", needsUi: true });
@@ -1668,7 +1852,21 @@ export default function (pi: ExtensionAPI) {
 					ctx.ui.notify(JSON.stringify({ ...summaryResult, manifest: publicManifest(manifest) }, null, 2), "info");
 					return;
 				}
-				throw new Error("Usage: /factory [list | inspect <factory> [version] | queue <factory> [--open | --all] [--json] | metrics <factory> [--json] | outcome <factory> <input-id> <merged|reverted|abandoned|escaped-defect> [note] | receipt <factory> <reference> | viewer [stop | status] | publish | update <factory> | restore <factory> <version> | resume <factory> | takeover <factory> | stop <factory> | discard <factory> <input-id> | delete <factory> | submit <factory> [reference] | launch <factory> | retry <factory> <input-id> <previous-attempt-id> | cancel <factory> | settle <factory> | clear <factory> | redeliver <factory> <successor-node> [source-node] | requests <factory> | respond <factory> <request-id> | wake <factory> <request-id> | proposals <factory> | review-proposal <factory> <proposal-id> | retire-constraint <factory> <constraint-id> | resolve-conflict <factory> <proposal-id>]");
+				throw new Error("Usage: /factory [list | inspect <factory> [version] | queue <factory> [--open | --all] [--json] | metrics <factory> [--json] | outcome <factory> <input-id> <merged|reverted|abandoned|escaped-defect> [note] | receipt <factory> <reference> | viewer [stop | status] | publish | update <factory> | restore <factory> <version> | add <factory> | resume <factory> | takeover <factory> | stop <factory> | discard <factory> <input-id> | delete <factory> | submit <factory> [reference] | launch <factory> | retry <factory> <input-id> <previous-attempt-id> | cancel <factory> | settle <factory> | clear <factory> | redeliver <factory> <successor-node> [source-node] | requests <factory> | respond <factory> <request-id> | wake <factory> <request-id> | proposals <factory> | review-proposal <factory> <proposal-id> | retire-constraint <factory> <constraint-id> | resolve-conflict <factory> <proposal-id>]");
+		} finally {
+			void 0;
+		}
+	};
+
+	pi.registerCommand("factory", {
+		description: "Discover, inspect, publish, update or restore versions, explicitly resume management, submit plain-text briefs, launch the FIFO head, retry an unreleased launch, discard an unstarted input or pending restart, cancel a run, settle a finished one or clear an uncertain hold, record post-settlement outcomes, view metrics, or recover receipts for a software factory",
+		getArgumentCompletions: getFactoryArgumentCompletions,
+		async handler(args, ctx) {
+			activate("factory_inspect");
+			invalidateCompletionCache();
+			try {
+				const tokens = typeof args === "string" ? args.trim().split(/\s+/).filter(Boolean) : [];
+				await executeFactoryCommand(tokens, ctx, daemonWatchCtx ? { watchCtx: daemonWatchCtx } : {});
 			} catch (error) { ctx.ui.notify(errorMessage(error), "error"); } finally {
 				invalidateCompletionCache();
 				// Observe durable evidence only; never resume management to enable a tool.
@@ -2894,6 +3092,26 @@ export default function (pi: ExtensionAPI) {
 		activeAuthority = undefined;
 		graphs.reset();
 		applyExtensionDefaults(import.meta.url, ctx);
+		if (daemonMode) {
+			daemonSessionCtx = ctx;
+			daemonWatchCtx = createDaemonWatchContext(ctx);
+			if (!daemonServer) {
+				const { env, home } = service.getEnvironment();
+				const socketPath = resolveDaemonSocketPath(env, home);
+				try {
+					daemonServer = await createDaemonControlServer({
+						socketPath,
+						onRequest: handleDaemonControlRequest,
+						onError: err => {
+							process.stderr.write(`[factory-daemon] [error] control server: ${err.message}\n`);
+						},
+					});
+				} catch (error) {
+					process.stderr.write(`[factory-daemon] [error] ${errorMessage(error)}\n`);
+					process.exit(1);
+				}
+			}
+		}
 	});
 	// Pi applies transcript tool names while registering tools, including tools registered by later session_start hooks.
 	// Reconcile after those hooks to preserve their restored names. Pi 1.7.0 can still clear pending names for later resources_discover hooks.
@@ -2935,6 +3153,13 @@ export default function (pi: ExtensionAPI) {
 		observedTerminalRuns.clear();
 		inFlightWaitCounts.clear();
 		stopWatchingRequests();
+		if (daemonServer) {
+			const server = daemonServer;
+			daemonServer = undefined;
+			try { await server.close(); } catch { /* best-effort close during shutdown */ }
+		}
+		daemonSessionCtx = undefined;
+		daemonWatchCtx = undefined;
 		revokeManagerAuthority(activeAuthority);
 		activeAuthority = undefined;
 		activeBinding = undefined;

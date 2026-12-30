@@ -32,7 +32,9 @@ import {
 	decodeStoredInputRow,
 	deleteTargetChangedError,
 	ensureCurrentSchema,
+	FACTORY_STORAGE_VERSION,
 	hasAcceptedInputs,
+	insertDaemonMember,
 	inspectCoordContinuityReadOnly,
 	isFactoryStopped,
 	loadFactoryVersionCatalog,
@@ -43,6 +45,7 @@ import {
 	requireVerifiedManager,
 	resolveBoundVersion,
 	schemaVersion,
+	selectDaemonMember,
 	selectDeletion,
 	selectFactoryHold,
 	selectManager,
@@ -55,6 +58,7 @@ import {
 	validateToken,
 	verifyEstablishedState,
 	verifyStoredFactory,
+	type AddFactoryResult,
 	type AttemptSummary,
 	type CommitBoundary,
 	type DeleteFactoryResult,
@@ -64,6 +68,7 @@ import {
 	type SchemaVer,
 } from "./storage.ts";
 
+export type AddFactory = { action: "add"; factory_id: string; authority: ManagerAuthority };
 export type Resume = { action: "resume"; factory_id: string; authority: ManagerAuthority };
 export type StopFactory = { action: "stop"; factory_id: string; authority: ManagerAuthority };
 export type Takeover = { action: "takeover"; factory_id: string; authority: ManagerAuthority; confirmed_manager_incarnation_id: string };
@@ -313,6 +318,92 @@ export function takeoverFactory(ctx: ManagementContext, request: Takeover): Resu
 			...(constraintSyncErrors.length > 0 ? { constraint_sync_errors: constraintSyncErrors } : {}),
 		};
 	} finally { if (inTx && db) try { db.exec("ROLLBACK"); } catch {} db?.close(); }
+}
+
+export function addFactory(ctx: ManagementContext, request: AddFactory): AddFactoryResult {
+	const { path, atCommit } = ctx;
+	const factoryId = validateToken(request.factory_id, "factory_id");
+	const authRecord = requireAuthority(request.authority);
+	const db = openWritableDb(path, false);
+	if (!db) throw new Error(`Factory not found: ${factoryId}`);
+	let inTx = false;
+	try {
+		db.exec("BEGIN IMMEDIATE");
+		inTx = true;
+		const { factoryRow } = assertFactoryMutable(db, factoryId);
+		ensureCurrentSchema(db);
+		const currentVersion = loadFactoryVersionCatalog(db, FACTORY_STORAGE_VERSION, factoryRow, { strictHistory: true }).currentVersion;
+		const { manager: existingManager } = verifyEstablishedState(
+			factoryRow,
+			selectState(db, factoryId),
+			selectManager(db, factoryId),
+			hasAcceptedInputs(db, factoryId),
+		);
+		if (existingManager && !authorityMatches(existingManager, authRecord)) {
+			let alive = true;
+			let livenessError: string | undefined;
+			try {
+				alive = priorManagerCanStillRun(existingManager);
+			} catch (error) {
+				livenessError = errorMessage(error);
+			}
+			if (livenessError) {
+				throw new Error(
+					`Cannot add factory "${factoryRow.name}" (${factoryRow.factory_id}): cannot verify whether prior manager PID ${existingManager.pid} is still alive (${livenessError})`,
+				);
+			}
+			if (alive) {
+				throw new Error(
+					`Cannot add factory "${factoryRow.name}" (${factoryRow.factory_id}): currently managed by live Pi session (PID ${existingManager.pid}, incarnation ${existingManager.incarnation_id}). Hand it back or close that session first.`,
+				);
+			}
+			throw new Error(
+				`Cannot add factory "${factoryRow.name}" (${factoryRow.factory_id}): has a prior manager record (PID ${existingManager.pid}, incarnation ${existingManager.incarnation_id}) that is no longer running; take over management before adding.`,
+			);
+		}
+		if (!existingManager) {
+			const manager: Omit<StoredManager, "record_digest"> = {
+				factory_id: factoryId,
+				incarnation_id: authRecord.incarnation_id,
+				authority_digest: authRecord.secret_digest,
+				pi_session_id: authRecord.pi_session_id,
+				pi_session_file: authRecord.pi_session_file,
+				pid: authRecord.pid,
+				resumed_at: new Date().toISOString(),
+			};
+			db.prepare(
+				"INSERT INTO factory_managers (factory_id, incarnation_id, authority_digest, pi_session_id, pi_session_file, pid, resumed_at, record_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+			).run(factoryId, manager.incarnation_id, manager.authority_digest, manager.pi_session_id, manager.pi_session_file, manager.pid, manager.resumed_at, managerRecordDigest(manager));
+			const state = buildStateRow(factoryId, 1, 0);
+			db.prepare("UPDATE factory_state SET established = ?, last_input_position = ?, record_digest = ? WHERE factory_id = ?").run(state.established, state.last_input_position, state.record_digest, factoryId);
+		}
+		const existingMember = selectDaemonMember(db, factoryId, FACTORY_STORAGE_VERSION);
+		if (!existingMember) {
+			insertDaemonMember(db, factoryId);
+		}
+		// Intentionally preserve factory_controls.stopped; adding never clears a stop fence.
+		const stopped = isFactoryStopped(db, factoryId, FACTORY_STORAGE_VERSION);
+		atCommit?.("before_commit");
+		try {
+			db.exec("COMMIT");
+			inTx = false;
+			atCommit?.("after_commit");
+		} catch (error) {
+			throw new Error(`Add outcome uncertain for "${factoryRow.name}" (${factoryRow.factory_id}); inspect with pi-factory status ${factoryRow.factory_id}: ${error}`);
+		}
+		const constraintSyncErrors = reconcilePendingConstraintWrites(path, db, factoryId);
+		return {
+			factory: summary(factoryRow, "managed", currentVersion),
+			added: true,
+			already_managed: !!existingManager,
+			already_member: !!existingMember,
+			stopped,
+			...(constraintSyncErrors.length > 0 ? { constraint_sync_errors: constraintSyncErrors } : {}),
+		};
+	} finally {
+		if (inTx && db) try { db.exec("ROLLBACK"); } catch { /* already closed or rolled back */ }
+		db?.close();
+	}
 }
 
 export function resumeFactory(ctx: ManagementContext, request: Resume): ResumeResult {

@@ -353,6 +353,7 @@ Folder: `bootstrap/`
 | [factory-web-viewer-attention.test.ts](bootstrap/factory-web-viewer-attention.test.ts) | Attention items |
 | [factory-web-viewer-factories.test.ts](bootstrap/factory-web-viewer-factories.test.ts) | Factory list summaries from the API |
 | [factory-daemon-status.test.ts](bootstrap/factory-daemon-status.test.ts) | Plain-Node `pi-factory status` CLI tests (wrapper, list, detail, graph, queue, requests, attention, damaged/uncertain) |
+| [factory-daemon-control.test.ts](bootstrap/factory-daemon-control.test.ts) | Real `pi-factory serve` / `add` daemon control socket tests (permissions, confirmations, stopped preservation, live-manager refusal, down vs lost connection, worker and trust refusals) |
 | [factory-web-viewer-cards.test.ts](bootstrap/factory-web-viewer-cards.test.ts) | Factory cards and sidebar status |
 | [factory-web-viewer-deletion.test.ts](bootstrap/factory-web-viewer-deletion.test.ts) | Deleted and damaged factories |
 | [factory-web-viewer-queue.test.ts](bootstrap/factory-web-viewer-queue.test.ts) | Queue and receipts |
@@ -480,7 +481,8 @@ Folder: `factory/`
 | [viewer-command.ts](factory/viewer-command.ts) | `/factory viewer`: start, stop and status of the detached server |
 | [viewer/cli.ts](factory/viewer/cli.ts) | Entry point of the viewer process |
 | [viewer/server.ts](factory/viewer/server.ts) | Loopback-only, GET-only HTTP server |
-| [cli.ts](factory/cli.ts) | Entry point of the plain-Node `pi-factory` CLI (invoked by the root `pi-factory` wrapper) |
+| [cli.ts](factory/cli.ts) | Entry point of the plain-Node `pi-factory` CLI (`status`, `serve`, `add`; invoked by the root `pi-factory` wrapper) |
+| [daemon.ts](factory/daemon.ts) | Daemon control socket server/client, protocol framing, lockfile, `pi --mode rpc` wrapper, confirmation prompt, and worker-session guard |
 | [status.ts](factory/status.ts) | Read-only terminal status projection and formatter reusing viewer snapshot, queue table, and Run graph renderers |
 
 ### F6. Viewer data and client

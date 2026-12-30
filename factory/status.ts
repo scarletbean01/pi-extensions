@@ -6,6 +6,7 @@ import {
 	type GraphViewNode,
 } from "../bootstrap/graph-view.ts";
 import type { DirectionRequestView } from "../bootstrap/factory-requests.ts";
+import type { DaemonStatusInfo } from "./daemon.ts";
 import { defaultFactoryStorePath, type Inspection, type ReleasedFactoryRun } from "./operations.ts";
 import { validateToken } from "./storage.ts";
 import { buildQueueView, formatQueueTable, type QueueView } from "./queue.ts";
@@ -57,6 +58,7 @@ export interface StatusDeletedRow {
 }
 
 export interface StatusListResult {
+	daemon?: DaemonStatusInfo;
 	factories: StatusFactoryRow[];
 	damaged: StatusDamagedRow[];
 	deleted: StatusDeletedRow[];
@@ -81,6 +83,7 @@ export interface StatusPendingRequest {
 }
 
 export interface StatusDetailResult {
+	daemon?: DaemonStatusInfo;
 	factory: {
 		factory_id: string;
 		name: string;
@@ -337,7 +340,7 @@ function lookupKnownManagement(reader: ViewerReader, factoryId: string): Factory
 	return null;
 }
 
-export function readFactoryStatusList(reader: ViewerReader): StatusListResult {
+export function readFactoryStatusList(reader: ViewerReader, daemon?: DaemonStatusInfo): StatusListResult {
 	const all = reader.op({ action: "list", all: true, include_damaged: true });
 	const { blockedPaths } = reader;
 	const factories: StatusFactoryRow[] = [];
@@ -404,13 +407,15 @@ export function readFactoryStatusList(reader: ViewerReader): StatusListResult {
 		}
 	}
 
-	return { factories, damaged, deleted };
+	return { ...(daemon ? { daemon } : {}), factories, damaged, deleted };
 }
 
 function damagedDetailResult(
 	entry: { factory_id: string; name: string; current_version: string; management: FactoryManagement; explanation: string },
+	daemon?: DaemonStatusInfo,
 ): StatusDetailResult {
 	return {
+		...(daemon ? { daemon } : {}),
 		factory: {
 			factory_id: entry.factory_id,
 			name: entry.name,
@@ -445,7 +450,7 @@ function damagedDetailResult(
 	};
 }
 
-export function readFactoryStatusDetail(reader: ViewerReader, rawTarget: string): StatusDetailResult {
+export function readFactoryStatusDetail(reader: ViewerReader, rawTarget: string, daemon?: DaemonStatusInfo): StatusDetailResult {
 	const { blockedPaths } = reader;
 	let factoryId: string;
 	let factoryName: string;
@@ -470,7 +475,7 @@ export function readFactoryStatusDetail(reader: ViewerReader, rawTarget: string)
 					current_version: match.current_version,
 					management: null,
 					explanation: match.deletion_error,
-				});
+				}, daemon);
 			}
 		}
 		throw error;
@@ -486,7 +491,7 @@ export function readFactoryStatusDetail(reader: ViewerReader, rawTarget: string)
 			current_version: "unknown",
 			management,
 			explanation: error instanceof Error ? error.message : String(error),
-		});
+		}, daemon);
 	}
 	const deletion = projectViewerDeletion(ev.inspection.deletion ?? undefined, blockedPaths) ?? null;
 	const controlError = ev.inspection.control_error ?? null;
@@ -494,6 +499,7 @@ export function readFactoryStatusDetail(reader: ViewerReader, rawTarget: string)
 	const graph = ev.live.graph;
 	const nodes = graph.evidence === "available" ? graph.nodes : [];
 	return {
+		...(daemon ? { daemon } : {}),
 		factory: {
 			factory_id: ev.inspection.factory.factory_id,
 			name: ev.inspection.factory.name,
@@ -638,16 +644,24 @@ function formatFactoryStateLabel(row: StatusFactoryRow): string {
 	return row.uncertain && state !== "uncertain" ? `${label} [uncertain]` : label;
 }
 
+function formatDaemonStatusLine(daemon: DaemonStatusInfo): string {
+	if (daemon.running) {
+		return daemon.pid !== undefined ? `Daemon: running (pid ${daemon.pid})` : "Daemon: running";
+	}
+	return daemon.error ? `Daemon: down (${stripTerminalControl(daemon.error)})` : "Daemon: down";
+}
+
 export function formatStatusList(result: StatusListResult, options: { all?: boolean } = {}): string {
 	const showDeleted = options.all === true;
 	const visibleDeleted = showDeleted ? result.deleted : [];
+	const header = result.daemon ? [formatDaemonStatusLine(result.daemon)] : [];
 	if (result.factories.length === 0 && result.damaged.length === 0 && visibleDeleted.length === 0) {
 		if (result.deleted.length > 0) {
-			return `No active factories published (${result.deleted.length} deleted; pass --all to show).`;
+			return [...header, `No active factories published (${result.deleted.length} deleted; pass --all to show).`].join("\n");
 		}
-		return "No factories published.";
+		return [...header, "No factories published."].join("\n");
 	}
-	const lines: string[] = [];
+	const lines: string[] = [...header];
 	for (const row of result.factories) {
 		const baseMgmt = formatManagementLabel(row.management);
 		const mgmt = row.control_error
@@ -756,6 +770,7 @@ export function formatStatusDetail(detail: StatusDetailResult, width = 100): str
 	const rawState = stripTerminalControl(detail.state);
 	const stateLabel = detail.uncertain && detail.state !== "uncertain" ? `${rawState} [uncertain]` : rawState;
 	const lines: string[] = [
+		...(detail.daemon ? [formatDaemonStatusLine(detail.daemon)] : []),
 		`Factory: ${stripTerminalControl(f.name)} (${f.factory_id})`,
 		`Version: ${stripTerminalControl(f.current_version)}  Management: ${mgmt}  Stopped: ${stopped}  State: ${stateLabel}`,
 		`Reason: ${stripTerminalControl(detail.reason)}`,
