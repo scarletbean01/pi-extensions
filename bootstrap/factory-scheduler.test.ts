@@ -29,7 +29,7 @@ function fixture(t: test.TestContext) {
 	return { factory, factoryId, authority, target, resume, inspect, submit, finish, dbPath, coordinationPath };
 }
 
-test("the real scheduler dispatches the waiting FIFO head only after resume and proven settlement, without closing tabs", async t => {
+test("the real scheduler dispatches the waiting FIFO head only after resume and proven settlement, closing tabs after settlement", async t => {
 	const f = fixture(t);
 	const attempted: Array<string | undefined> = [];
 	const launched: string[] = [];

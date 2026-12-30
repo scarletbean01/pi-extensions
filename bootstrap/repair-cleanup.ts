@@ -2541,6 +2541,77 @@ export async function advanceFactoryRun(
 }
 
 /**
+ * Post-commit Factory terminal cleanup for a settled factory-managed run.
+ * Closes recorded root, fallback, and succession Host terminals via `host.closeNode` while leaving
+ * `manifest.status` as `"applied"` and retaining all session evidence. Defers to
+ * `releaseFactoryCheckoutHolds` when a no-PID surviving-writer hold is still active.
+ */
+export async function closeFactoryRunTerminals(
+	deps: RepairCleanupDeps,
+	taskId: string,
+	cwd: string,
+): Promise<{ closed: number; errors: string[] }> {
+	if (!isFactoryManagedRun(deps, taskId, cwd)) {
+		throw new Error("Factory terminal cleanup requires a factory-managed run");
+	}
+	return withRunLock(join(deps.store.indexRoot, taskId), async () => {
+		const loaded = deps.store.load(taskId, cwd, true);
+		const manifest = observeManifest(deps, loaded);
+		if (manifest.session_dir_removed) return { closed: 0, errors: [] };
+		if (hasNoProcessIdUncertainHold({ projectCwd: manifest.project_cwd, sessionDir: manifest.session_dir, runId: manifest.task_id })) {
+			return { closed: 0, errors: [] };
+		}
+		if (!manifest.factory_managed) return { closed: 0, errors: ["Missing factory_managed metadata"] };
+		const evidence = inspectFactoryReleaseState({
+			taskId: manifest.task_id,
+			token: manifest.token,
+			sessionDir: manifest.session_dir,
+			primaryMeta: manifest.factory_managed,
+		});
+		if (evidence.kind !== "released" || evidence.attempt_state !== "settled") {
+			return { closed: 0, errors: ["Factory attempt is not settled"] };
+		}
+		const errors: string[] = [];
+		let succRecords: ReturnType<typeof readNodeSuccessions> = [];
+		try {
+			succRecords = readNodeSuccessions(manifest.session_dir, manifest.task_id);
+		} catch (error) {
+			errors.push(`Node successions unreadable: ${errorMessage(error)}`);
+		}
+		const host = deps.hostForManifest(manifest);
+		const discoveryContext = host.createDiscoveryContext?.();
+		let manifestChanged = false;
+		let closed = 0;
+		for (const entry of manifest.pane_manifest) {
+			const res = await closeRecordedEntryTerminal(host, manifest, entry, undefined, discoveryContext);
+			if (res.error) { errors.push(res.error); continue; }
+			if (res.closed && entry.status !== "closed") {
+				entry.status = "closed";
+				manifestChanged = true;
+				closed++;
+			}
+		}
+		if (manifest.review_plan) {
+			for (const loop of manifest.review_plan.loops) {
+				if (!loop.fallback?.instance_id) continue;
+				let esc: EscalationRecord | undefined;
+				try { esc = readEscalation(manifest.session_dir, manifest.task_id, loop); }
+				catch (error) { errors.push(`${loop.fallback.instance_id}: ${errorMessage(error)}`); continue; }
+				if (!esc) continue;
+				const res = await closeRecordedFallbackTerminal(host, manifest, loop, esc, undefined, discoveryContext);
+				if (res.error) errors.push(res.error);
+			}
+		}
+		for (const succ of succRecords) {
+			const res = await closeRecordedSuccessionTerminal(host, manifest, succ, undefined, discoveryContext);
+			if (res.error) errors.push(res.error);
+		}
+		if (manifestChanged) deps.store.save(manifest);
+		return { closed, errors };
+	});
+}
+
+/**
  * Post-commit Factory hold retirement for no-PID uncertain holds (`never_ready` / `unusable_pgid`).
  * Does nothing (and never touches the Host) unless the run actually has a no-PID surviving-writer hold.
  * Retires only after verifying every recorded terminal is closed, no ready PID is live/unreadable,

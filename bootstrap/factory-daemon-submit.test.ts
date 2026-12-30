@@ -8,13 +8,14 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { sendDaemonRequest } from "../factory/daemon.ts";
-import { factoryOperations } from "../factory/operations.ts";
-import type { GenerateRequest } from "./lifecycle.ts";
+import { createManagerAuthority, factoryOperations, revokeManagerAuthority } from "../factory/operations.ts";
+import { BootstrapService, type GenerateRequest } from "./lifecycle.ts";
 import { serviceFixture } from "./test-support/chain-fixture.ts";
 import { setupFakeHcOnPath } from "./test-support/fake-hc-path.ts";
 import { gate, probeCommand } from "./test-harness.ts";
@@ -59,6 +60,35 @@ function runCli(
 		cwd: options.cwd,
 		input: options.input,
 		timeout: options.timeout ?? 30_000,
+	});
+}
+
+function runCliAsync(
+	args: string[],
+	env: NodeJS.ProcessEnv,
+	options: { cwd?: string; input?: string | Buffer; timeoutMs?: number } = {},
+): Promise<{ status: number | null; stdout: string; stderr: string }> {
+	const timeoutMs = options.timeoutMs ?? 20_000;
+	return new Promise((resolveDone, rejectDone) => {
+		const child = spawn(PI_FACTORY_BIN, args, {
+			env,
+			cwd: options.cwd,
+			stdio: [options.input !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
+		});
+		let stdout = "";
+		let stderr = "";
+		const timer = setTimeout(() => {
+			try { child.kill("SIGKILL"); } catch { /* already dead */ }
+			rejectDone(new Error(`CLI timed out after ${timeoutMs}ms: pi-factory ${args.join(" ")}\nstdout: ${stdout}\nstderr: ${stderr}`));
+		}, timeoutMs);
+		timer.unref?.();
+		child.stdout.on("data", chunk => { stdout += chunk.toString(); });
+		child.stderr.on("data", chunk => { stderr += chunk.toString(); });
+		child.once("error", err => { clearTimeout(timer); rejectDone(err); });
+		child.once("exit", code => { clearTimeout(timer); resolveDone({ status: code, stdout, stderr }); });
+		if (options.input !== undefined && child.stdin) {
+			child.stdin.end(options.input);
+		}
 	});
 }
 
@@ -262,7 +292,7 @@ test("pi-factory submit accepts file or stdin unchanged, handles references idem
 	const setup = setupFactoryEnv(t);
 	if (!gate(t, await probeCommand("pi", ["--version"], setup.env))) return;
 
-	// Stop the factory after adding so queued inputs stay queued while we test submit semantics.
+	// Publish and add an active factory to exercise file/stdin preservation, idempotency, conflict/validation rejection, and eventual settlement.
 	const published = setup.ops({
 		action: "publish",
 		name: "submit-fac",
@@ -354,7 +384,35 @@ test("pi-factory submit accepts file or stdin unchanged, handles references idem
 	assert.notEqual(badUtf8Res.status, 0);
 	assert.match(badUtf8Res.stderr, /utf-8/i);
 
-	// Wait for the factory's commands to finish so teardown is clean.
+	// Verify lost connection after sending with an omitted reference prints the client-generated sub-<uuid> for safe retry.
+	const lostSocket = join(setup.stateDir, "lost.sock");
+	let capturedRef: string | undefined;
+	const lostServer = createServer(socket => {
+		socket.setEncoding("utf8");
+		let buf = "";
+		socket.on("data", chunk => {
+			buf += chunk;
+			const nl = buf.indexOf("\n");
+			if (nl !== -1) {
+				const parsed = JSON.parse(buf.slice(0, nl)) as { action?: string; args?: string[] };
+				if (parsed.action === "submit") capturedRef = parsed.args?.[1];
+				socket.destroy();
+			}
+		});
+	});
+	await new Promise<void>(r => lostServer.listen(lostSocket, () => r()));
+	t.after(() => new Promise<void>(r => lostServer.close(() => r())));
+
+	const lostRes = await runCliAsync(["submit", "submit-fac"], {
+		...setup.env,
+		PI_FACTORY_DAEMON_SOCKET: lostSocket,
+	}, { input: "unclear outcome brief\n" });
+	assert.equal(lostRes.status, 4, `expected exit 4, got ${lostRes.status}: ${lostRes.stderr}`);
+	assert.ok(capturedRef && /^sub-[0-9a-f-]{36}$/.test(capturedRef), `expected client-generated sub-<uuid>, got ${capturedRef}`);
+	assert.match(lostRes.stderr, new RegExp(capturedRef!));
+	assert.match(lostRes.stderr, new RegExp(`--reference ${capturedRef!}`));
+
+	// Wait for the factory's commands to finish and settle cleanly.
 	await waitFor(() => {
 		const st = JSON.parse(runCli(["status", published.name, "--json"], setup.env).stdout) as {
 			queue?: { inputs: Array<{ disposition: string }> };
@@ -401,13 +459,7 @@ test("command node factory launches and settles unattended via fake hc, status s
 	const submitRes = runCli(["submit", "unattended-cmd", "run-1"], setup.env, { input: "Unattended work\n" });
 	assert.equal(submitRes.status, 0, submitRes.stderr);
 
-	// Step 1: status shows queued right after submit (before watcher's 3s tick).
-	const queuedText = runCli(["status", "unattended-cmd"], setup.env);
-	assert.equal(queuedText.status, 0, queuedText.stderr);
-	assert.match(queuedText.stdout, /run-1/);
-	assert.match(queuedText.stdout, /queued/i);
-
-	// Step 2: watcher automatically launches the command node via fake `hc` and status shows running.
+	// Step 1: watcher automatically launches run-1 via fake `hc` and status shows running.
 	await waitFor(() => existsSync(startedFile), `command node did not start\ndaemon stderr:\n${daemon.stderr()}`, 25_000);
 	await waitFor(() => {
 		const res = runCli(["status", "unattended-cmd", "--json"], setup.env);
@@ -415,12 +467,23 @@ test("command node factory launches and settles unattended via fake hc, status s
 		return detail.state === "running" && detail.nodes.some(n => n.id === "check" && n.status === "running");
 	}, `status did not report running\ndaemon stderr:\n${daemon.stderr()}`, 15_000);
 
+	// Step 2: while run-1 holds the factory slot, submit run-2 and verify exact `queued` disposition in status JSON (no watcher race).
+	const submit2Res = runCli(["submit", "unattended-cmd", "run-2"], setup.env, { input: "Queued behind run-1\n" });
+	assert.equal(submit2Res.status, 0, submit2Res.stderr);
+	assert.match(submit2Res.stdout, /Queue position:\s*2/);
+	const heldStatus = JSON.parse(runCli(["status", "unattended-cmd", "--json"], setup.env).stdout) as {
+		state: string;
+		queue: { inputs: Array<{ reference: string; disposition: string }> } | null;
+	};
+	assert.equal(heldStatus.state, "running");
+	assert.equal(heldStatus.queue?.inputs.find(i => i.reference === "run-2")?.disposition, "queued");
+
 	const runningText = runCli(["status", "unattended-cmd"], setup.env);
 	assert.equal(runningText.status, 0, runningText.stderr);
 	assert.match(runningText.stdout, /running/i);
 	assert.match(runningText.stdout, /check/);
 
-	// Step 3: let command node finish and confirm daemon settles it unattended.
+	// Step 3: release the gate and confirm daemon settles both run-1 and run-2 unattended, closing their fake hc terminals.
 	writeFileSync(gateFile, "go");
 	await waitFor(() => existsSync(doneFile), "command node did not finish");
 	await waitFor(() => {
@@ -432,13 +495,15 @@ test("command node factory launches and settles unattended via fake hc, status s
 		return detail.state === "ended"
 			&& detail.summary?.outcome === "succeeded"
 			&& detail.summary?.settlement === "settled"
-			&& detail.queue?.inputs.some(i => i.reference === "run-1" && i.disposition === "settled") === true;
-	}, `daemon did not settle run\ndaemon stderr:\n${daemon.stderr()}`, 25_000);
+			&& detail.queue?.inputs.some(i => i.reference === "run-1" && i.disposition === "settled") === true
+			&& detail.queue?.inputs.some(i => i.reference === "run-2" && i.disposition === "settled") === true;
+	}, `daemon did not settle both runs\ndaemon stderr:\n${daemon.stderr()}`, 30_000);
 
 	const settledText = runCli(["status", "unattended-cmd"], setup.env);
 	assert.equal(settledText.status, 0, settledText.stderr);
 	assert.match(settledText.stdout, /State:\s*ended/i);
 	assert.match(settledText.stdout, /run-1/);
+	assert.match(settledText.stdout, /run-2/);
 	assert.match(settledText.stdout, /settled/i);
 
 	// Launch notice arrived in daemon stderr log (proving short-lived `resume` control context did NOT replace watcher).
@@ -453,21 +518,18 @@ test("command node factory launches and settles unattended via fake hc, status s
 		"watcher launch notice must not leak into an earlier control request's messages",
 	);
 
-	// Verify node terminal behavior matches Pi sessions: factory-managed runs intentionally do NOT run
-	// automatic cleanup (`evaluateAutomaticCleanup` and `statusWithCleanup` return early for managed runs;
-	// docs/factory-settlement.md specifies normal runs settle with tabs open).
+	// Post-settlement terminal cleanup closed and removed both fake `hc` terminals while retaining run evidence.
 	const calls = setup.fakeHc.readCalls();
 	assert.ok(calls.some(c => c.args[0] === "server" && c.args[1] === "status"), "fake hc answered server status");
-	assert.ok(calls.some(c => c.args[0] === "run"), "fake hc launched node");
-	assert.equal(calls.some(c => c.args[0] === "rm"), false, "factory-managed settlement does not auto-remove hc terminals");
-	const terminals = setup.fakeHc.readTerminals();
-	assert.equal(terminals.length, 1);
-	await waitFor(() => setup.fakeHc.readTerminals()[0]?.state === "finished", "command terminal did not finish");
+	const runCalls = calls.filter(c => c.args[0] === "run");
+	const rmCalls = calls.filter(c => c.args[0] === "rm");
+	assert.equal(runCalls.length, 2, `expected 2 hc run calls, got ${runCalls.length}`);
+	assert.equal(rmCalls.length, 2, `expected 2 hc rm calls after settlement, got ${rmCalls.length}`);
+	assert.equal(setup.fakeHc.readTerminals().length, 0, "settled runs must leave zero fake hc terminals open");
 	const inspected = await sendDaemonRequest(daemon.socketPath, { action: "inspect", args: ["unattended-cmd"] });
 	assert.equal(inspected.ok, true);
-	const attempt = (inspected.data as { attempts: Array<{ settlement?: { capacity_release: string; resource_closure: { state: string } } }> }).attempts[0];
+	const attempt = (inspected.data as { attempts: Array<{ settlement?: { capacity_release: string } }> }).attempts[0];
 	assert.equal(attempt?.settlement?.capacity_release, "released");
-	assert.equal(attempt?.settlement?.resource_closure.state, "unknown");
 
 	// Also verify watcher alert goes to daemon log when a command node fails (without leaking into control requests).
 	const failFac = setup.ops({
@@ -548,4 +610,72 @@ test("one daemon runs factories in two different checkouts", { timeout: 90_000 }
 	assert.match(log, new RegExp(`Factory ${facB.factory_id} launched FIFO input`));
 
 	await daemon.stop();
+});
+
+test("post-settlement terminal cleanup closes hc terminals, keeps manifest applied, and surfaces close errors without rolling back settlement", { timeout: 60_000 }, async t => {
+	const f = serviceFixture(t, ["builder"]);
+	const fakeHc = setupFakeHcOnPath(f.root);
+	t.after(() => fakeHc.cleanup());
+	let failRm = false;
+	const hcEnv: NodeJS.ProcessEnv = {
+		PATH: `${fakeHc.binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+		HOME: f.home,
+		PI_BOOTSTRAP_HOST: "hc",
+	};
+	const hcService = new BootstrapService({
+		extensionDir: REPO_ROOT,
+		stateDir: f.stateDir,
+		home: f.home,
+		env: hcEnv,
+		exec: async (cmd, args, opts) => {
+			if (failRm && cmd === "hc" && args[0] === "rm") {
+				return { code: 1, stdout: "", stderr: JSON.stringify({ error: { kind: "unavailable", message: "simulated hc rm failure" } }) };
+			}
+			return new Promise(resolveExec => {
+				const child = spawn(cmd, args, { env: opts?.env ?? hcEnv, stdio: ["ignore", "pipe", "pipe"] });
+				let stdout = "";
+				let stderr = "";
+				child.stdout.on("data", c => { stdout += c.toString(); });
+				child.stderr.on("data", c => { stderr += c.toString(); });
+				child.once("close", code => resolveExec({ code, stdout, stderr }));
+			});
+		},
+	});
+	const ops = factoryOperations(join(f.root, "factories.sqlite"), hcService, { coordinationPath: join(f.root, "coord.sqlite") });
+	const auth = createManagerAuthority({ pi_session_id: "cleanup-regression" });
+	t.after(() => revokeManagerAuthority(auth));
+
+	// Success case: settled run removes its fake hc terminal, marks pane closed, and keeps manifest.status === "applied".
+	const okFac = ops({ action: "publish", name: "cleanup-ok", draft: commandDraft(f.cwd, "process.exit(0)"), sessionModel });
+	ops({ action: "resume", factory_id: okFac.factory_id, authority: auth });
+	ops({ action: "submit", factory_id: okFac.factory_id, reference: "ok-1", brief: "Clean up ok", authority: auth });
+	const launchedOk = await ops({ action: "launch", factory_id: okFac.factory_id, authority: auth });
+	await waitFor(() => hcService.status(launchedOk.task_id, f.cwd).outcome.terminal, "ok command did not finish");
+	const settledOk = await ops({ action: "settle_run", factory_id: okFac.factory_id, authority: auth });
+	assert.equal(settledOk.settled, true);
+	assert.equal(settledOk.retirement_diagnostics, undefined);
+	assert.equal(fakeHc.readTerminals().length, 0, "ok run terminal must be removed on settlement");
+	const okManifest = hcService.status(launchedOk.task_id, f.cwd).manifest;
+	assert.equal(okManifest.status, "applied", "manifest.status must remain applied");
+	assert.equal(okManifest.pane_manifest[0]?.status, "closed", "pane entry must be marked closed");
+
+	// Failure case: close failure surfaces in retirement_diagnostics without rolling back settlement.
+	failRm = true;
+	const failFac = ops({ action: "publish", name: "cleanup-err", draft: commandDraft(f.cwd, "process.exit(0)"), sessionModel });
+	ops({ action: "resume", factory_id: failFac.factory_id, authority: auth });
+	ops({ action: "submit", factory_id: failFac.factory_id, reference: "err-1", brief: "Clean up failure", authority: auth });
+	const launchedErr = await ops({ action: "launch", factory_id: failFac.factory_id, authority: auth });
+	await waitFor(() => hcService.status(launchedErr.task_id, f.cwd).outcome.terminal, "err command did not finish");
+	const settledErr = await ops({ action: "settle_run", factory_id: failFac.factory_id, authority: auth });
+	assert.equal(settledErr.settled, true, "settlement must remain committed when terminal close fails");
+	assert.ok(
+		settledErr.retirement_diagnostics?.some(d => d.task_id === launchedErr.task_id && /simulated hc rm failure/i.test(d.reason)),
+		`expected close failure diagnostic, got ${JSON.stringify(settledErr.retirement_diagnostics)}`,
+	);
+	const errManifest = hcService.status(launchedErr.task_id, f.cwd).manifest;
+	assert.equal(errManifest.status, "applied");
+	assert.notEqual(errManifest.pane_manifest[0]?.status, "closed");
+	const afterErr = ops({ action: "inspect", factory_id: failFac.factory_id });
+	assert.equal(afterErr.capacity.factory_slot, "free");
+	assert.equal(afterErr.capacity.checkout_slot, "free");
 });

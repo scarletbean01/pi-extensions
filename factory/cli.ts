@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,6 +22,7 @@ import {
 	formatStatusList,
 	readFactoryStatusDetail,
 	readFactoryStatusList,
+	stripTerminalControl,
 } from "./status.ts";
 import { createViewerReader } from "./viewer/server.ts";
 
@@ -248,16 +250,6 @@ async function runServe(rest: string[]): Promise<number> {
 	});
 }
 
-function stripDisplayControl(value: string): string {
-	return value
-		.toWellFormed()
-		.replace(/[\r\n\t\u2028\u2029]+/g, " ")
-		.replace(/[\x00-\x1f\x7f-\x9f]/g, "")
-		.replace(/[\u202a-\u202e\u2066-\u2069\p{Cf}]/gu, "")
-		.replace(/\s+/g, " ")
-		.trim();
-}
-
 async function readSubmitBrief(filePath: string | undefined): Promise<string> {
 	let raw: Buffer;
 	if (filePath !== undefined && filePath !== "-") {
@@ -303,12 +295,12 @@ function isSubmitReceipt(value: unknown): value is SubmitReceiptData {
 
 function formatSubmitReceipt(target: string, receipt: SubmitReceiptData): string {
 	return [
-		`Submitted to ${stripDisplayControl(target)} (${stripDisplayControl(receipt.factory_id)})`,
-		`Reference: ${stripDisplayControl(receipt.reference)}`,
-		`Input ID: ${stripDisplayControl(receipt.input_id)}`,
-		`Bound version: ${stripDisplayControl(receipt.bound_version)}`,
+		`Submitted to ${stripTerminalControl(target)} (${stripTerminalControl(receipt.factory_id)})`,
+		`Reference: ${stripTerminalControl(receipt.reference)}`,
+		`Input ID: ${stripTerminalControl(receipt.input_id)}`,
+		`Bound version: ${stripTerminalControl(receipt.bound_version)}`,
 		`Queue position: ${receipt.queue_position}`,
-		`Disposition: ${stripDisplayControl(receipt.disposition)}`,
+		`Disposition: ${stripTerminalControl(receipt.disposition)}`,
 	].join("\n");
 }
 
@@ -389,14 +381,27 @@ async function runSubmit(rest: string[]): Promise<number> {
 		process.stderr.write(`Refusing to run changing command "submit" from inside a Bootstrap worker session.\n`);
 		return DAEMON_EXIT_CODES.error;
 	}
-	const reference = flagRef ?? positionalRef;
+	const reference = flagRef ?? positionalRef ?? `sub-${randomUUID()}`;
 	const brief = await readSubmitBrief(filePath);
 	const socketPath = resolveDaemonSocketPath(process.env);
-	const res = await sendDaemonRequest(socketPath, {
-		action: "submit",
-		args: reference !== undefined ? [target, reference] : [target],
-		answers: { brief },
-	});
+	let res: DaemonResponse;
+	try {
+		res = await sendDaemonRequest(socketPath, {
+			action: "submit",
+			args: [target, reference],
+			answers: { brief },
+		});
+	} catch (error) {
+		if (error instanceof DaemonConnectionLostError) {
+			const safeRef = stripTerminalControl(reference);
+			process.stderr.write(
+				`${error.message}\nSubmission reference: ${safeRef}\n`
+				+ `To retry safely without creating a duplicate input, re-run with --reference ${safeRef} and the exact same brief.\n`,
+			);
+			return DAEMON_EXIT_CODES.connectionLost;
+		}
+		throw error;
+	}
 	if (!res.ok) {
 		writeMessages(res.messages, process.stderr);
 		process.stderr.write(`${res.error}\n`);

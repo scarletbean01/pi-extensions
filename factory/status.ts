@@ -126,7 +126,7 @@ export { resolveFactoryStatePath };
  * Strip terminal control, bidi, and zero-width characters for safe local display
  * while preserving local filesystem paths, routes, and full text content.
  */
-function stripTerminalControl(value: string): string {
+export function stripTerminalControl(value: string): string {
 	return value
 		.toWellFormed()
 		.replace(/[\r\n\t\u2028\u2029]+/g, " ")

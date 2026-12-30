@@ -54,6 +54,7 @@ import {
 	broadcastSteeringNote as broadcastRunSteeringNote, cancel as cancelDirectRun, type AutoReportResult,
 	cancelFactoryRun as cancelManagedRun, cancelSteeringNote as cancelRunSteeringNote,
 	recoverFactoryNodeHold as recoverManagedNodeHold, releaseFactoryCheckoutHolds as releaseManagedCheckoutHolds,
+	closeFactoryRunTerminals as closeManagedRunTerminals,
 	cancelSteeringNotesBulk as cancelRunSteeringNotesBulk,
 	cleanup as cleanupRun, closeOwnedEntries, persistPreReleaseCancel,
 	reconcileRun, recover as recoverRun, report as persistReport,
@@ -513,6 +514,10 @@ export class BootstrapService {
 
 	async releaseFactoryCheckoutHolds(taskId: string, cwd: string): Promise<{ kept: Array<{ node_id: string; instance_id: string; pid?: number; process_group_id?: number; reason: "writer_alive" | "process_group_alive" | "unverified_writer" }>; errors: string[] }> {
 		return releaseManagedCheckoutHolds(this.repairCleanupDeps(), taskId, cwd);
+	}
+
+	async closeFactoryRunTerminals(taskId: string, cwd: string): Promise<{ closed: number; errors: string[] }> {
+		return closeManagedRunTerminals(this.repairCleanupDeps(), taskId, cwd);
 	}
 
 	checkoutObservationNoPidHoldRunIds(cwd: string): ReadonlySet<string> | undefined {

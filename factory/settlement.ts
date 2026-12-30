@@ -1104,6 +1104,30 @@ function attemptHasUncertainRecovery(attempt: StoredAttempt): boolean {
 	}
 }
 
+async function closeSettledAttemptTerminals(
+	bootstrap: FactoryBootstrapService,
+	target: { attempt_id: string; task_id: string; canonical_checkout: string },
+	keptDiagnostics: RetirementDiagnostic[],
+): Promise<void> {
+	if (!bootstrap.closeFactoryRunTerminals) return;
+	try {
+		const result = await bootstrap.closeFactoryRunTerminals(target.task_id, target.canonical_checkout);
+		for (const err of result.errors) {
+			keptDiagnostics.push({
+				attempt_id: target.attempt_id,
+				task_id: target.task_id,
+				reason: `post-settlement terminal cleanup failed: ${err}`,
+			});
+		}
+	} catch (error) {
+		keptDiagnostics.push({
+			attempt_id: target.attempt_id,
+			task_id: target.task_id,
+			reason: `post-settlement terminal cleanup failed: ${errorMessage(error)}`,
+		});
+	}
+}
+
 async function retireAttemptCheckoutHolds(
 	bootstrap: FactoryBootstrapService,
 	target: { attempt_id: string; task_id: string; canonical_checkout: string },
@@ -1636,6 +1660,7 @@ export async function settleRun(ctx: SettlementContext, request: SettleRun): Pro
 		inTx = false;
 		atLaunchCommit?.("settle_after_commit");
 		await retireAttemptCheckoutHolds(bootstrap, attempt, keptDiagnostics);
+		await closeSettledAttemptTerminals(bootstrap, attempt, keptDiagnostics);
 		await retryPriorReleasedCheckoutHolds(bootstrap, view, keptDiagnostics, attempt.task_id);
 		return {
 			settled: true,
