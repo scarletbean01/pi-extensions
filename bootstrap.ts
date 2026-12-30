@@ -42,6 +42,7 @@ import { INPUT_OUTCOME_KINDS, isInputOutcomeKind, VERSION_PATTERN } from "./boot
 import {
 	assertFactoryStoreNotDeletedIgnoringHotJournal,
 	createManagerAuthority,
+	defaultFactoryStorePath,
 	factoryOperations,
 	formatDeletedFactoryError,
 	inspectAddManagerConflict,
@@ -250,7 +251,17 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	const { env: initEnv, home: initHome } = service.getEnvironment();
-	const factoryStore = resolveFactoryStatePath(initEnv, initHome);
+	let factoryStoreError: string | undefined;
+	let factoryStore: string;
+	try {
+		factoryStore = resolveFactoryStatePath(initEnv, initHome);
+	} catch (error) {
+		factoryStoreError = errorMessage(error);
+		factoryStore = defaultFactoryStorePath(initEnv, initHome);
+	}
+	const assertFactoryStoreConfigured = () => {
+		if (factoryStoreError) throw new Error(factoryStoreError);
+	};
 	const factory = factoryOperations(factoryStore, service);
 	const metricsFactory = factoryOperations(factoryStore, {
 		store: service.store,
@@ -513,6 +524,7 @@ export default function (pi: ExtensionAPI) {
 		}, { additionalProperties: false }),
 		async execute(_id, params) {
 			try {
+				assertFactoryStoreConfigured();
 				if (!isRecord(params)) throw new Error("factory_inspect requires an object parameter");
 				for (const key of Object.keys(params)) {
 					if (!ALLOWED_FACTORY_INSPECT_KEYS.has(key)) throw new Error(`factory_inspect does not accept parameter "${key}"`);
@@ -602,6 +614,7 @@ export default function (pi: ExtensionAPI) {
 				if (inAgentSession()) {
 					throw new Error("factory_propose_constraint cannot run from a Bootstrap worker session");
 				}
+				assertFactoryStoreConfigured();
 				if (!isRecord(params)) throw new Error("factory_propose_constraint requires an object parameter");
 				for (const key of Object.keys(params)) {
 					if (!ALLOWED_FACTORY_PROPOSE_KEYS.has(key)) throw new Error(`factory_propose_constraint does not accept parameter "${key}"`);
@@ -807,6 +820,7 @@ export default function (pi: ExtensionAPI) {
 
 	type FactoryCommandOptions = { watchCtx?: ExtensionContext };
 	const executeFactoryCommand = async (tokens: string[], ctx: ExtensionContext, options: FactoryCommandOptions = {}): Promise<unknown> => {
+		assertFactoryStoreConfigured();
 		const [action, ...rest] = tokens;
 		if (!action || action === "list") {
 			if (rest.length > 1 || (rest.length === 1 && rest[0] !== "--all")) {
@@ -836,9 +850,15 @@ export default function (pi: ExtensionAPI) {
 			assertProjectTrusted(ctx, piAgentDir(env, home), view.definition?.project_cwd, "Factory add");
 			const capturedBinding = currentBinding(ctx);
 			const authority = ensureAuthority(ctx);
+			let confirmedDeadIncarnationId: string | undefined;
+			let managerNote = "";
 			if (view.factory.management === "managed") {
 				const conflict = inspectAddManagerConflict(factoryStore, factoryId, authority);
-				if (conflict) throw new Error(conflict.message);
+				if (conflict) {
+					if (conflict.kind !== "dead") throw new Error(conflict.message);
+					confirmedDeadIncarnationId = conflict.incarnation_id;
+					managerNote = `This replaces the dead previous manager (PID ${conflict.pid}, incarnation ${conflict.incarnation_id}) and reconciles any proven non-release attempts. `;
+				}
 			}
 			const checkout = view.definition?.project_cwd ?? "unknown";
 			const stopNote = view.stopped
@@ -846,11 +866,16 @@ export default function (pi: ExtensionAPI) {
 				: "Queued and running work is untouched; a stopped factory remains stopped.";
 			const confirmed = await ctx.ui.confirm(
 				"Add factory to daemon?",
-				`Add ${factoryName} (${factoryId}) at ${view.factory.current_version} (checkout ${checkout}) to daemon management. ${stopNote}`,
+				`Add ${factoryName} (${factoryId}) at ${view.factory.current_version} (checkout ${checkout}) to daemon management. ${managerNote}${stopNote}`,
 			);
 			if (!confirmed) return undefined;
 			assertLiveAuthority(ctx, authority, capturedBinding);
-			const added = factory({ action: "add", factory_id: factoryId, authority });
+			const added = factory({
+				action: "add",
+				factory_id: factoryId,
+				authority,
+				...(confirmedDeadIncarnationId ? { confirmed_manager_incarnation_id: confirmedDeadIncarnationId } : {}),
+			});
 			watchRequests(options.watchCtx ?? ctx, factoryId, authority);
 			ctx.ui.notify(JSON.stringify(added, null, 2), "info");
 			return added;
@@ -871,7 +896,7 @@ export default function (pi: ExtensionAPI) {
 			setStatus() { /* daemon control requests never mutate interactive status lines */ },
 			async confirm(title: string, message: string): Promise<boolean> {
 				const digest = confirmationDigest({ title, message });
-				if (req.confirmed === true && (req.confirmation_digest === undefined || req.confirmation_digest === digest)) {
+				if (req.confirmed === true && req.confirmation_digest === digest) {
 					return true;
 				}
 				throw new ConfirmationRequiredError({ title, message, digest });
@@ -3104,6 +3129,10 @@ export default function (pi: ExtensionAPI) {
 		graphs.reset();
 		applyExtensionDefaults(import.meta.url, ctx);
 		if (daemonMode) {
+			if (factoryStoreError) {
+				process.stderr.write(`[factory-daemon] [error] ${factoryStoreError}\n`);
+				process.exit(1);
+			}
 			daemonSessionCtx = ctx;
 			daemonWatchCtx = createDaemonWatchContext(ctx);
 			if (!daemonServer) {
@@ -3132,7 +3161,7 @@ export default function (pi: ExtensionAPI) {
 		try {
 			// Discovery is read-only and must not create a factory store in ordinary sessions.
 			try {
-				if (pathEntryExists(factoryStore)) {
+				if (!factoryStoreError && pathEntryExists(factoryStore)) {
 					const factories = factory({ action: "list", busy_timeout_ms: 200 });
 					if (factories.length) desired.add("factory_inspect");
 				}

@@ -699,6 +699,9 @@ export type AddFactoryResult = {
 	already_managed: boolean;
 	already_member: boolean;
 	stopped: boolean;
+	replaced_manager_incarnation_id?: string;
+	retirement_diagnostics?: Array<{ attempt_id: string; task_id: string; reason: string }>;
+	restart_skipped?: Array<{ attempt_id: string; input_id: string; task_id: string; reason: string }>;
 	constraint_sync_errors?: string[];
 };
 export type CommitBoundary = (phase: "before_commit" | "after_commit" | "constraints_after_file_write") => void;

@@ -40,6 +40,7 @@ import {
 	loadFactoryVersionCatalog,
 	loadReadCatalog,
 	missingManagerCorruptionError,
+	openPassiveReadTransaction,
 	openWritableDb,
 	openWritableWithOptionalCoord,
 	requireVerifiedManager,
@@ -68,7 +69,12 @@ import {
 	type SchemaVer,
 } from "./storage.ts";
 
-export type AddFactory = { action: "add"; factory_id: string; authority: ManagerAuthority };
+export type AddFactory = {
+	action: "add";
+	factory_id: string;
+	authority: ManagerAuthority;
+	confirmed_manager_incarnation_id?: string;
+};
 export type Resume = { action: "resume"; factory_id: string; authority: ManagerAuthority };
 export type StopFactory = { action: "stop"; factory_id: string; authority: ManagerAuthority };
 export type Takeover = { action: "takeover"; factory_id: string; authority: ManagerAuthority; confirmed_manager_incarnation_id: string };
@@ -372,8 +378,8 @@ export function inspectAddManagerConflict(
 ): AddManagerConflict | undefined {
 	const factoryId = validateToken(factoryIdToken, "factory_id");
 	const authRecord = requireAuthority(authority);
-	const db = openWritableDb(path, false);
-	if (!db) throw new Error(`Factory not found: ${factoryId}`);
+	if (!databaseExists(path)) throw new Error(`Factory not found: ${factoryId}`);
+	const db = openPassiveReadTransaction(path);
 	try {
 		const { factoryRow } = assertFactoryMutable(db, factoryId);
 		const version = schemaVersion(db);
@@ -386,33 +392,66 @@ export function inspectAddManagerConflict(
 		);
 		return classifyAddManagerConflict(factoryRow, manager, authRecord);
 	} finally {
+		try { db.exec("ROLLBACK"); } catch { /* ignore */ }
 		db.close();
 	}
 }
 
 export function addFactory(ctx: ManagementContext, request: AddFactory): AddFactoryResult {
-	const { path, atCommit } = ctx;
+	const { path, coordPath, bootstrap, atCommit } = ctx;
 	const factoryId = validateToken(request.factory_id, "factory_id");
 	const authRecord = requireAuthority(request.authority);
-	const db = openWritableDb(path, false);
-	if (!db) throw new Error(`Factory not found: ${factoryId}`);
+	if (!databaseExists(path)) throw new Error(`Factory not found: ${factoryId}`);
+	let opened = openWritableWithOptionalCoord(path, coordPath, factoryId);
+	let db: DatabaseSync | undefined = opened.db;
+	let hasCoord = opened.hasCoord;
 	let inTx = false;
 	try {
+		if (!hasCoord && databaseExists(coordPath)) {
+			db.close();
+			db = undefined;
+			opened = openWritableWithOptionalCoord(path, coordPath, factoryId);
+			db = opened.db;
+			hasCoord = opened.hasCoord;
+		}
 		db.exec("BEGIN IMMEDIATE");
 		inTx = true;
-		const { factoryRow } = assertFactoryMutable(db, factoryId);
-		ensureCurrentSchema(db);
-		const currentVersion = loadFactoryVersionCatalog(db, FACTORY_STORAGE_VERSION, factoryRow, { strictHistory: true }).currentVersion;
-		const { manager: existingManager } = verifyEstablishedState(
-			factoryRow,
-			selectState(db, factoryId),
-			selectManager(db, factoryId),
-			hasAcceptedInputs(db, factoryId),
-		);
+		const { factoryRow, version: schema } = assertFactoryMutable(db, factoryId);
+		const existingManager = schema >= 2
+			? verifyEstablishedState(
+				factoryRow,
+				selectState(db, factoryId),
+				selectManager(db, factoryId),
+				hasAcceptedInputs(db, factoryId),
+			).manager
+			: undefined;
 		const conflict = classifyAddManagerConflict(factoryRow, existingManager, authRecord);
-		if (conflict) throw new Error(conflict.message);
-		if (!existingManager) {
-			const manager: Omit<StoredManager, "record_digest"> = {
+		if (conflict && conflict.kind !== "dead") {
+			throw new Error(conflict.message);
+		}
+		let currentVersion: string;
+		const restartSkipped: RestartSkippedDiagnostic[] = [];
+		let keptDiagnostics: Array<{ attempt_id: string; task_id: string; reason: string }> = [];
+		let replacedManagerIncarnationId: string | undefined;
+		if (conflict?.kind === "dead" && existingManager) {
+			if (
+				typeof request.confirmed_manager_incarnation_id !== "string"
+				|| request.confirmed_manager_incarnation_id !== request.confirmed_manager_incarnation_id.trim()
+				|| request.confirmed_manager_incarnation_id !== existingManager.incarnation_id
+			) {
+				throw new Error(
+					`Cannot add factory "${factoryRow.name}" (${factoryRow.factory_id}): dead prior manager incarnation (${existingManager.incarnation_id}) was not confirmed; inspect again.`,
+				);
+			}
+			// Validate strict retained history and reconcile proven non-release attempts before replacing authority or upgrading schema.
+			currentVersion = schema >= 5
+				? loadFactoryVersionCatalog(db, schema, factoryRow, { strictHistory: true }).currentVersion
+				: "v1";
+			keptDiagnostics = schema >= 4
+				? reconcileProvenNonRelease(db, factoryId, realpathSync(path), coordPath, factoryRow.name, bootstrap, hasCoord, entry => restartSkipped.push(entry))
+				: [];
+			ensureCurrentSchema(db);
+			const replacement: Omit<StoredManager, "record_digest"> = {
 				factory_id: factoryId,
 				incarnation_id: authRecord.incarnation_id,
 				authority_digest: authRecord.secret_digest,
@@ -421,11 +460,42 @@ export function addFactory(ctx: ManagementContext, request: AddFactory): AddFact
 				pid: authRecord.pid,
 				resumed_at: new Date().toISOString(),
 			};
-			db.prepare(
-				"INSERT INTO factory_managers (factory_id, incarnation_id, authority_digest, pi_session_id, pi_session_file, pid, resumed_at, record_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-			).run(factoryId, manager.incarnation_id, manager.authority_digest, manager.pi_session_id, manager.pi_session_file, manager.pid, manager.resumed_at, managerRecordDigest(manager));
-			const state = buildStateRow(factoryId, 1, 0);
-			db.prepare("UPDATE factory_state SET established = ?, last_input_position = ?, record_digest = ? WHERE factory_id = ?").run(state.established, state.last_input_position, state.record_digest, factoryId);
+			const updateResult = db.prepare(
+				"UPDATE factory_managers SET incarnation_id=?, authority_digest=?, pi_session_id=?, pi_session_file=?, pid=?, resumed_at=?, record_digest=? WHERE factory_id=? AND incarnation_id=?",
+			).run(
+				replacement.incarnation_id,
+				replacement.authority_digest,
+				replacement.pi_session_id,
+				replacement.pi_session_file,
+				replacement.pid,
+				replacement.resumed_at,
+				managerRecordDigest(replacement),
+				factoryId,
+				existingManager.incarnation_id,
+			);
+			if (Number(updateResult.changes) !== 1) {
+				throw new Error("Add lost an exclusive manager takeover race; inspect and retry explicitly");
+			}
+			replacedManagerIncarnationId = existingManager.incarnation_id;
+		} else {
+			ensureCurrentSchema(db);
+			currentVersion = loadFactoryVersionCatalog(db, FACTORY_STORAGE_VERSION, factoryRow, { strictHistory: true }).currentVersion;
+			if (!existingManager) {
+				const manager: Omit<StoredManager, "record_digest"> = {
+					factory_id: factoryId,
+					incarnation_id: authRecord.incarnation_id,
+					authority_digest: authRecord.secret_digest,
+					pi_session_id: authRecord.pi_session_id,
+					pi_session_file: authRecord.pi_session_file,
+					pid: authRecord.pid,
+					resumed_at: new Date().toISOString(),
+				};
+				db.prepare(
+					"INSERT INTO factory_managers (factory_id, incarnation_id, authority_digest, pi_session_id, pi_session_file, pid, resumed_at, record_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+				).run(factoryId, manager.incarnation_id, manager.authority_digest, manager.pi_session_id, manager.pi_session_file, manager.pid, manager.resumed_at, managerRecordDigest(manager));
+				const state = buildStateRow(factoryId, 1, 0);
+				db.prepare("UPDATE factory_state SET established = ?, last_input_position = ?, record_digest = ? WHERE factory_id = ?").run(state.established, state.last_input_position, state.record_digest, factoryId);
+			}
 		}
 		const existingMember = selectDaemonMember(db, factoryId, FACTORY_STORAGE_VERSION);
 		if (!existingMember) {
@@ -441,13 +511,19 @@ export function addFactory(ctx: ManagementContext, request: AddFactory): AddFact
 		} catch (error) {
 			throw new Error(`Add outcome uncertain for "${factoryRow.name}" (${factoryRow.factory_id}); inspect with pi-factory status ${factoryRow.factory_id}: ${error}`);
 		}
+		if (hasCoord) {
+			try { db.exec("DETACH DATABASE coord"); } catch { /* best-effort detach after commit */ }
+		}
 		const constraintSyncErrors = reconcilePendingConstraintWrites(path, db, factoryId);
 		return {
 			factory: summary(factoryRow, "managed", currentVersion),
 			added: true,
-			already_managed: !!existingManager,
+			already_managed: !!existingManager && !replacedManagerIncarnationId,
 			already_member: !!existingMember,
 			stopped,
+			...(replacedManagerIncarnationId ? { replaced_manager_incarnation_id: replacedManagerIncarnationId } : {}),
+			...(keptDiagnostics.length > 0 ? { retirement_diagnostics: keptDiagnostics } : {}),
+			...(restartSkipped.length > 0 ? { restart_skipped: restartSkipped } : {}),
 			...(constraintSyncErrors.length > 0 ? { constraint_sync_errors: constraintSyncErrors } : {}),
 		};
 	} finally {

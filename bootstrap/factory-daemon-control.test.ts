@@ -397,12 +397,64 @@ setInterval(() => {}, 1000);
 	holder.kill("SIGKILL");
 	await new Promise<void>(r => holder.once("exit", () => r()));
 
-	// After the live manager exits, add must distinctly report a dead previous manager (not live).
-	const refusedDead = runCli(["add", "live-managed", "--yes"], stoppedSetup.env);
-	assert.notEqual(refusedDead.status, 0);
-	assert.match(refusedDead.stderr, /no longer running/i);
-	assert.match(refusedDead.stderr, /take over/i);
-	assert.doesNotMatch(refusedDead.stderr, /currently managed by live Pi session/i);
+	// After the live manager exits, add replaces the proven-dead previous manager atomically:
+	// preflight mentions replacement (without modifying DB bytes), and --yes succeeds.
+	const preDeadBytes = readFileSync(stoppedSetup.statePath);
+	const preDeadNoYes = runCli(["add", "live-managed"], stoppedSetup.env);
+	assert.equal(preDeadNoYes.status, 2, `stderr: ${preDeadNoYes.stderr}`);
+	assert.match(preDeadNoYes.stderr, /replaces the dead previous manager/i);
+	assert.deepEqual(readFileSync(stoppedSetup.statePath), preDeadBytes, "pre-confirmation add must not modify DB");
+
+	const tookOverLive = runCli(["add", "live-managed", "--yes"], stoppedSetup.env);
+	assert.equal(tookOverLive.status, 0, `stderr: ${tookOverLive.stderr}`);
+	const tookOverParsed = JSON.parse(tookOverLive.stdout) as {
+		added: boolean;
+		already_managed: boolean;
+		stopped: boolean;
+		replaced_manager_incarnation_id?: string;
+	};
+	assert.equal(tookOverParsed.added, true);
+	assert.equal(tookOverParsed.already_managed, false);
+	assert.equal(tookOverParsed.stopped, false);
+	assert.ok(tookOverParsed.replaced_manager_incarnation_id, "must report replaced dead manager incarnation");
+
+	// Dead manager on a STOPPED factory is also replaced while preserving stopped: true.
+	const deadStopped = stoppedSetup.ops({ action: "publish", name: "dead-stopped", draft: commandDraft(stoppedSetup.f.cwd), sessionModel });
+	const stoppedHolderPath = join(stoppedSetup.f.root, "dead-stopped-holder.ts");
+	writeFileSync(stoppedHolderPath, `
+import { createManagerAuthority } from ${JSON.stringify(join(REPO_ROOT, "factory/authority.ts"))};
+import { resumeFactory, stopFactory } from ${JSON.stringify(join(REPO_ROOT, "factory/management.ts"))};
+const auth = createManagerAuthority({ pi_session_id: "dead-stopped-session" });
+resumeFactory({
+  path: ${JSON.stringify(stoppedSetup.statePath)},
+  coordPath: ${JSON.stringify(stoppedSetup.coordinationPath)},
+  bootstrap: { prepareDefinition: () => { throw new Error("unused"); } },
+}, { action: "resume", factory_id: ${JSON.stringify(deadStopped.factory_id)}, authority: auth });
+stopFactory({ path: ${JSON.stringify(stoppedSetup.statePath)} }, { action: "stop", factory_id: ${JSON.stringify(deadStopped.factory_id)}, authority: auth });
+`);
+	const stoppedHolder = spawnSync(process.execPath, [stoppedHolderPath], { encoding: "utf8", timeout: 15_000 });
+	assert.equal(stoppedHolder.status, 0, `stoppedHolder stderr: ${stoppedHolder.stderr}`);
+
+	const preDeadStopped = runCli(["add", "dead-stopped"], stoppedSetup.env);
+	assert.equal(preDeadStopped.status, 2);
+	assert.match(preDeadStopped.stderr, /replaces the dead previous manager/i);
+	assert.match(preDeadStopped.stderr, /currently stopped/i);
+
+	const tookOverStopped = runCli(["add", "dead-stopped", "--yes"], stoppedSetup.env);
+	assert.equal(tookOverStopped.status, 0, `stderr: ${tookOverStopped.stderr}`);
+	const parsedDeadStopped = JSON.parse(tookOverStopped.stdout) as {
+		added: boolean;
+		stopped: boolean;
+		replaced_manager_incarnation_id?: string;
+	};
+	assert.equal(parsedDeadStopped.added, true);
+	assert.equal(parsedDeadStopped.stopped, true);
+	assert.ok(parsedDeadStopped.replaced_manager_incarnation_id);
+	const deadStoppedStatus = JSON.parse(runCli(["status", "dead-stopped", "--json"], stoppedSetup.env).stdout) as {
+		factory: { management: string; stopped: boolean | null };
+	};
+	assert.equal(deadStoppedStatus.factory.management, "managed");
+	assert.equal(deadStoppedStatus.factory.stopped, true);
 	await daemon.stop();
 });
 
@@ -675,6 +727,16 @@ test("confirmation digest rejects stale v1 confirmation after factory updates to
 	const stillUnmanaged = JSON.parse(runCli(["status", "cmd-factory", "--json"], env).stdout) as { factory: { management: string } };
 	assert.equal(stillUnmanaged.factory.management, "unmanaged");
 
+	// Confirming with confirmed: true and NO confirmation_digest must be rejected (D2).
+	const noDigest = await sendDaemonRequest(daemon.socketPath, {
+		action: "add",
+		args: ["cmd-factory"],
+		confirmed: true,
+	});
+	assert.equal(noDigest.ok, false);
+	assert.ok(noDigest.confirmation_required?.digest, "missing digest must require confirmation");
+	assert.match(noDigest.confirmation_required.message, /at v2 /);
+
 	// Confirming with the matching v2 digest succeeds.
 	const okAdd = await sendDaemonRequest(daemon.socketPath, {
 		action: "add",
@@ -857,4 +919,41 @@ exit 0
 	assert.match(workerEnv.stderr, /Bootstrap worker session/i);
 
 	await daemon.stop();
+});
+
+test("empty FACTORY_STATE_PATH does not break non-daemon Pi loading and fails only factory commands/CLI", { timeout: 60_000 }, async t => {
+	const root = mkdtempSync(join(tmpdir(), "pi-fd-empty-state-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const env = makeDaemonEnv(root, { FACTORY_STATE_PATH: "" });
+	if (!gate(t, await probeCommand("pi", ["--version"], env))) return;
+	const checkout = join(root, "checkout");
+	mkdirSync(checkout, { recursive: true });
+
+	// CLI commands that need the factory store fail non-zero cleanly.
+	const statusRes = runCli(["status"], env);
+	assert.notEqual(statusRes.status, 0);
+	assert.match(statusRes.stderr, /FACTORY_STATE_PATH cannot be empty/i);
+	const serveRes = runCli(["serve"], env);
+	assert.notEqual(serveRes.status, 0);
+	assert.match(serveRes.stderr, /FACTORY_STATE_PATH cannot be empty/i);
+
+	// Non-daemon Pi session still loads cleanly with empty FACTORY_STATE_PATH.
+	const piProc = spawn("pi", [
+		"--no-extensions", "--no-skills", "--no-prompt-templates", "--no-mcp", "--no-context-files",
+		"--offline", "--no-session", "--mode", "rpc", "-e", BOOTSTRAP_EXT,
+	], { cwd: checkout, env, stdio: ["pipe", "pipe", "pipe"] });
+	let stdout = "";
+	let stderr = "";
+	piProc.stdout.on("data", c => { stdout += c.toString(); });
+	piProc.stderr.on("data", c => { stderr += c.toString(); });
+	t.after(() => { try { piProc.kill("SIGTERM"); } catch { /* ignore */ } });
+	await new Promise(r => setTimeout(r, 1_500));
+	assert.equal(piProc.exitCode, null, `non-daemon Pi must load cleanly with empty FACTORY_STATE_PATH\nstderr: ${stderr}`);
+
+	// Sending /factory list reports the empty FACTORY_STATE_PATH error without crashing Pi.
+	piProc.stdin.write(JSON.stringify({ id: "cmd1", type: "prompt", message: "/factory list" }) + "\n");
+	await waitFor(() => /FACTORY_STATE_PATH cannot be empty/i.test(stdout) || piProc.exitCode !== null, `expected FACTORY_STATE_PATH error in RPC output\nstdout: ${stdout}\nstderr: ${stderr}`);
+	assert.equal(piProc.exitCode, null, `Pi must remain alive after failed /factory list\nstderr: ${stderr}`);
+	piProc.kill("SIGTERM");
+	await new Promise<void>(r => piProc.once("exit", () => r()));
 });
