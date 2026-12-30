@@ -424,7 +424,7 @@ test("opening an older v12 database migrates to v13 only through the normal expl
 	assert.throws(() => f.open()({ action: "inspect", factory_id: fac.factory_id }), /deletion table is missing/i);
 	await assert.rejects(() => f.open()({ action: "delete", factory_id: fac.factory_id, authority: auth, confirm: async () => true }), /deletion table is missing/i);
 
-	// Future version 20 fails closed
+	// Future version 21 fails closed
 	const future = new DatabaseSync(f.dbPath);
 	future.exec("PRAGMA user_version = 21;");
 	future.close();
@@ -2904,7 +2904,7 @@ test("older-build refusal: deleting upgrades v12 to v13 atomically and exact-all
 	});
 	assert.equal(relFuture.kind, "uncertain");
 	assert.match(relFuture.reason, /unsupported.*21/i);
-	assert.throws(() => findOpenRequest(f.dbPath, run.attempt_id, "build", "build.1"), /version 20/i);
+	assert.throws(() => findOpenRequest(f.dbPath, run.attempt_id, "build", "build.1"), /version 21/i);
 });
 
 test("requests, proposals, and publication_target report deletion markers, and list include_damaged isolates damaged deletion records per row", async t => {
