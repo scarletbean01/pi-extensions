@@ -1,6 +1,8 @@
+import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import type { GenerateRequest } from "../bootstrap/lifecycle.ts";
 import { normalizeRestartPolicy, resolveInlinePersonas } from "../bootstrap/planning.ts";
-import { isRecord } from "../bootstrap/session-store.ts";
+import { errorMessage, isRecord } from "../bootstrap/session-store.ts";
 
 // Unlike bootstrap_generate, a draft reaches the planner directly from JSON, not Pi's tool schema.
 // Reject unrecognized settings instead of publishing a definition that silently omits them.
@@ -21,6 +23,30 @@ function settings(value: unknown, keys: string, label: string): Record<string, u
 		if (setting === null) throw new Error(`${label}.${key} cannot be null; omit it to use the default`);
 	}
 	return value;
+}
+
+export function readFactoryFile(path: string): { name: string; draft: GenerateRequest } {
+	try {
+		// Do not let an invalid file such as a FIFO block the daemon's control loop.
+		const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+		let text: string;
+		try {
+			if (!fstatSync(fd).isFile()) throw new Error("expected a regular file");
+			text = new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(fd));
+		} finally { closeSync(fd); }
+		let value: unknown;
+		try { value = JSON.parse(text); }
+		catch (error) { throw new Error(`invalid JSON: ${errorMessage(error)}`); }
+		const { name, draft } = settings(value, "name draft", "Factory file");
+		if (typeof name !== "string") throw new Error("name must be a string");
+		validateDraftShape(draft);
+		if (typeof draft.project_cwd !== "string" || !draft.project_cwd.trim()) {
+			throw new Error("draft.project_cwd must be a non-empty checkout path");
+		}
+		return { name, draft: { ...draft, project_cwd: resolve(dirname(path), draft.project_cwd) } };
+	} catch (error) {
+		throw new Error(`Factory file ${JSON.stringify(path)}: ${errorMessage(error)}`);
+	}
 }
 
 export function validateDraftShape(draft: unknown): asserts draft is GenerateRequest {

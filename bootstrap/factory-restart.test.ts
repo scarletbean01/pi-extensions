@@ -708,7 +708,7 @@ test("repeated and concurrent scheduler advances and takeover produce exactly on
 	assert.equal(f.open()({ action: "inspect", factory_id: fac.factory_id }).attempts.length, 2);
 });
 
-test("storage upgrades v14/v15/v16 -> v17/v18 on explicit write only; read-only commands and evidence checks accept v16/v17; missing table & v19 fail closed", async t => {
+test("storage upgrades v14/v15/v16 -> v17/v18 on explicit write only; read-only commands and evidence checks accept v16/v17; missing table & future versions fail closed", async t => {
 	const f = restartFixture(t);
 	const fac = f.publish("migrate-fac", { ...f.draft, restart: true });
 	const auth = f.makeAuthority();
@@ -834,11 +834,11 @@ test("storage upgrades v14/v15/v16 -> v17/v18 on explicit write only; read-only 
 	corrupt.close();
 	assert.throws(() => f.open()({ action: "inspect", factory_id: fac.factory_id }), new RegExp(MISSING_RESTART_TABLE_ERROR.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 
-	// Unsupported future version 20 fails closed (older-build refusal pattern)
+	// Unsupported future version 21 fails closed (older-build refusal pattern)
 	const future = new DatabaseSync(f.dbPath);
-	future.exec("PRAGMA user_version = 20;");
+	future.exec("PRAGMA user_version = 21;");
 	future.close();
-	assert.throws(() => f.open()({ action: "inspect", factory_id: fac.factory_id }), /unsupported.*20/i);
+	assert.throws(() => f.open()({ action: "inspect", factory_id: fac.factory_id }), /unsupported.*21/i);
 });
 
 test("superseded proven_not_released attempt followed by settled run and automatic restart stays valid with zero uncertainty", async t => {

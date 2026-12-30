@@ -336,7 +336,7 @@ test("pi-factory add manages an unmanaged factory, persists membership, requires
 	const db = new DatabaseSync(statePath, { readOnly: true });
 	try {
 		const ver = Number((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
-		assert.equal(ver, 19);
+		assert.equal(ver, 20);
 		const member = db.prepare("SELECT factory_id FROM factory_daemon_members WHERE factory_id = ?").get(published.factory_id) as { factory_id: string } | undefined;
 		assert.equal(member?.factory_id, published.factory_id);
 	} finally {
@@ -1225,7 +1225,7 @@ test("release with a running run preserves capacity holds and leaves evidence th
 	assert.equal(afterSettle.queue.find(q => q.input_id === second.input_id)?.disposition, "queued");
 });
 
-test("v18 stores remain readable without migration and migrate to v19 on explicit release; damaged v19 release evidence fails closed", { timeout: 30_000 }, async t => {
+test("v18 stores remain readable without migration and migrate to v20 on explicit release; damaged release evidence fails closed", { timeout: 30_000 }, async t => {
 	const f = serviceFixture(t);
 	const dbPath = join(f.stateDir, "factories.sqlite");
 	const coordPath = join(f.stateDir, "factory-coordination.sqlite");
@@ -1263,12 +1263,12 @@ test("v18 stores remain readable without migration and migrate to v19 on explici
 		roBefore.close();
 	}
 
-	// Explicit valid release upgrades v18 -> v19.
+	// Explicit valid release upgrades v18 -> v20.
 	const released = ops({ action: "release", factory_id: published.factory_id, authority: daemonAuth, remove_daemon_member: true });
 	assert.equal(released.released, true);
 	const roAfter = new DatabaseSync(dbPath, { readOnly: true });
 	try {
-		assert.equal(roAfter.prepare("PRAGMA user_version").get()?.user_version, 19);
+		assert.equal(roAfter.prepare("PRAGMA user_version").get()?.user_version, 20);
 	} finally {
 		roAfter.close();
 	}
@@ -1285,7 +1285,7 @@ test("v18 stores remain readable without migration and migrate to v19 on explici
 	assert.throws(() => ops({ action: "inspect", factory_id: published.factory_id }), /release evidence mismatch/i);
 	assert.equal(listDaemonMembersForTakeover(dbPath).corrupt.length, 1);
 
-	// Missing factory_manager_releases table in v19 fails closed.
+	// Missing factory_manager_releases table in v20 fails closed.
 	const dropDb = new DatabaseSync(dbPath);
 	try {
 		dropDb.exec("DROP TABLE factory_manager_releases");

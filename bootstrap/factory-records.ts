@@ -43,6 +43,7 @@ export const MISSING_DELETION_TABLE_ERROR = "Factory deletion table is missing; 
 export const MISSING_OUTCOME_TABLE_ERROR = "Factory input outcome table is missing; restore the original evidence";
 export const MISSING_RESTART_TABLE_ERROR = "Factory restart table is missing; restore the original evidence";
 export const MISSING_DAEMON_MEMBERS_TABLE_ERROR = "Factory daemon membership table is missing; restore the original evidence";
+export const MISSING_APPLY_PUBLICATIONS_TABLE_ERROR = "Factory apply publication table is missing; restore the original evidence";
 export const MISSING_MANAGER_RELEASES_TABLE_ERROR = "Factory manager release table is missing; restore the original evidence";
 export const RESTART_MIN_LIMIT = 1;
 export const RESTART_MAX_LIMIT = 3;
@@ -53,14 +54,10 @@ export type RestartState = (typeof RESTART_STATES)[number];
 const VALID_RESTART_TRIGGERS = new Set<string>(RESTART_TRIGGERS);
 const VALID_RESTART_STATES = new Set<string>(RESTART_STATES);
 /**
- * Current factory SQLite storage version (v19): adds `factory_manager_releases` so a
- * live manager (such as the **Factory daemon** on `pi-factory remove`) can durably
- * release management while preserving state, queued inputs, attempts, holds, and stop
- * fences.
- * v14 through v18 stores remain readable without migration on read-only paths and
- * migrate forward to v19 on the first explicit write.
+ * v20 adds provenance for versions published by `pi-factory apply`. Older stores
+ * remain readable without migration on read-only paths.
  */
-export const FACTORY_STORAGE_VERSION = 19 as const;
+export const FACTORY_STORAGE_VERSION = 20 as const;
 export const INPUT_OUTCOME_KINDS = ["merged", "reverted", "abandoned", "escaped-defect"] as const;
 export type InputOutcomeKind = (typeof INPUT_OUTCOME_KINDS)[number];
 

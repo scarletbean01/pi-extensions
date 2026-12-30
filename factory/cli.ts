@@ -50,6 +50,7 @@ function usage(): string {
 		"  pi-factory status [<factory>] [--json] [--all]",
 		"  pi-factory monitor [<factory>] [--interval <seconds>] [--all]",
 		"  pi-factory serve",
+		"  pi-factory apply <file>",
 		"  pi-factory add <factory> [--yes]",
 		"  pi-factory remove <factory> [--yes]",
 		"  pi-factory stop <factory> [--yes]",
@@ -229,6 +230,27 @@ async function runConfirmedDaemonCommand(
 		}
 	}
 	return DAEMON_EXIT_CODES.ok;
+}
+
+async function runApply(args: string[]): Promise<number> {
+	const help = "Usage: pi-factory apply <file>";
+	let parsed;
+	try {
+		parsed = parseArgs({ args, options: { help: { type: "boolean", short: "h" } }, allowPositionals: true });
+	} catch (error) {
+		process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n${help}\n`);
+		return DAEMON_EXIT_CODES.usage;
+	}
+	if (parsed.values.help) {
+		process.stdout.write(`${help}\n`);
+		return DAEMON_EXIT_CODES.ok;
+	}
+	const [file] = parsed.positionals;
+	if (!file || parsed.positionals.length !== 1) {
+		process.stderr.write(`${help}\n`);
+		return DAEMON_EXIT_CODES.usage;
+	}
+	return runConfirmedDaemonCommand("apply", [resolve(file)], false);
 }
 
 async function runAdd(rest: string[]): Promise<number> {
@@ -1067,6 +1089,7 @@ async function main(argv: string[]): Promise<number> {
 	}
 	if (subcommand === "status") return runStatus(rest);
 	if (subcommand === "serve") return runServe(rest);
+	if (subcommand === "apply") return runApply(rest);
 	if (subcommand === "add") return runAdd(rest);
 	if (subcommand === "remove") return runRemove(rest);
 	if (subcommand === "stop") return runStop(rest);

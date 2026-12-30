@@ -4,7 +4,7 @@
 
 **Blocked by:** 02
 
-**Status:** ready-for-agent
+**Status:** ready-for-review
 
 - [ ] A Factory file holds the factory name and the publish draft, using the same graph, Persona and limit fields as a **Factory blueprint**.
 - [ ] A relative checkout path resolves against the file's own directory.

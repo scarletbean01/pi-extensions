@@ -24,6 +24,7 @@ import {
 	MISSING_DAEMON_MEMBERS_TABLE_ERROR,
 	MISSING_DELETION_TABLE_ERROR,
 	MISSING_MANAGER_RELEASES_TABLE_ERROR,
+	MISSING_APPLY_PUBLICATIONS_TABLE_ERROR,
 	MISSING_OUTCOME_TABLE_ERROR,
 	MISSING_RESTART_TABLE_ERROR,
 	parseVersionToken,
@@ -952,6 +953,17 @@ export const FACTORY_MANAGER_RELEASES_TABLE_SQL = `
 	) STRICT;
 `;
 
+const FACTORY_APPLY_PUBLICATIONS_TABLE_SQL = `
+	CREATE TABLE IF NOT EXISTS factory_apply_publications (
+		factory_id TEXT NOT NULL,
+		version TEXT NOT NULL,
+		version_record_digest TEXT NOT NULL,
+		record_digest TEXT NOT NULL,
+		PRIMARY KEY (factory_id, version),
+		FOREIGN KEY (factory_id, version) REFERENCES factory_versions(factory_id, version)
+	) STRICT;
+`;
+
 export const COORD_META_TABLE_SQL = `
 	CREATE TABLE coord.coord_meta (
 		id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -1150,18 +1162,14 @@ export function hasTable(db: DatabaseSync, name: string): boolean {
 	return Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(name));
 }
 
-/**
- * Current factory SQLite storage version (v19): adds `factory_manager_releases` so a
- * live manager can durably release management while preserving all factory records.
- */
 export { FACTORY_STORAGE_VERSION };
-export type SchemaVer = 0 | 1 | 2 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | typeof FACTORY_STORAGE_VERSION;
+export type SchemaVer = 0 | 1 | 2 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | typeof FACTORY_STORAGE_VERSION;
 export function schemaVersion(db: DatabaseSync): SchemaVer {
 	const version = db.prepare("PRAGMA user_version").get()?.user_version;
 	if (version === 3) {
 		throw new Error("Unsupported path-only factory launch schema version 3 without physical checkout identity; refusing unsafe rekeying or clearance");
 	}
-	if (version !== 0 && version !== 1 && version !== 2 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== 17 && version !== 18 && version !== FACTORY_STORAGE_VERSION) throw new Error(`Unsupported factory storage version ${version}`);
+	if (version !== 0 && version !== 1 && version !== 2 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== 17 && version !== 18 && version !== 19 && version !== FACTORY_STORAGE_VERSION) throw new Error(`Unsupported factory storage version ${version}`);
 	if (version === 0 && db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) {
 		throw new Error("Factory storage corruption detected: version-zero database has a nonempty schema");
 	}
@@ -1195,6 +1203,9 @@ export function schemaVersion(db: DatabaseSync): SchemaVer {
 	}
 	if (version >= 19 && !hasTable(db, "factory_manager_releases")) {
 		throw new Error(MISSING_MANAGER_RELEASES_TABLE_ERROR);
+	}
+	if (version >= 20 && !hasTable(db, "factory_apply_publications")) {
+		throw new Error(MISSING_APPLY_PUBLICATIONS_TABLE_ERROR);
 	}
 	return version;
 }
@@ -1417,7 +1428,8 @@ export function ensureCurrentSchema(db: DatabaseSync): void {
 	if (schemaVersion(db) === 14) db.exec(`${FACTORY_RESTARTS_TABLE_SQL}\nPRAGMA user_version = 17;`);
 	if (schemaVersion(db) === 15 || schemaVersion(db) === 16) migrateRestartsTableToV17(db);
 	if (schemaVersion(db) === 17) db.exec(`${FACTORY_DAEMON_MEMBERS_TABLE_SQL}\nPRAGMA user_version = 18;`);
-	if (schemaVersion(db) === 18) db.exec(`${FACTORY_MANAGER_RELEASES_TABLE_SQL}\nPRAGMA user_version = ${FACTORY_STORAGE_VERSION};`);
+	if (schemaVersion(db) === 18) db.exec(`${FACTORY_MANAGER_RELEASES_TABLE_SQL}\nPRAGMA user_version = 19;`);
+	if (schemaVersion(db) === 19) db.exec(`${FACTORY_APPLY_PUBLICATIONS_TABLE_SQL}\nPRAGMA user_version = ${FACTORY_STORAGE_VERSION};`);
 }
 
 export function ensureV4Schema(db: DatabaseSync): SchemaVer {
@@ -1726,15 +1738,15 @@ export function resolveBoundVersion(
 }
 
 /** Run controls and release gates also accept legacy runs, without migrating their storage. */
-export function assertLaunchStorageSchema(db: DatabaseSync, gate: string): 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | typeof FACTORY_STORAGE_VERSION {
+export function assertLaunchStorageSchema(db: DatabaseSync, gate: string): 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | typeof FACTORY_STORAGE_VERSION {
 	const version = schemaVersion(db);
-	if (version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== 17 && version !== 18 && version !== FACTORY_STORAGE_VERSION) throw new Error(`Factory storage version mismatch at ${gate}`);
+	if (version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== 17 && version !== 18 && version !== 19 && version !== FACTORY_STORAGE_VERSION) throw new Error(`Factory storage version mismatch at ${gate}`);
 	return version;
 }
 
 export function verifyBoundVersionAtGate(
 	db: DatabaseSync,
-	schemaVer: 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | typeof FACTORY_STORAGE_VERSION,
+	schemaVer: 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | typeof FACTORY_STORAGE_VERSION,
 	factoryRow: StoredFactory,
 	boundVersion: string,
 	checkout: string,
@@ -2181,6 +2193,13 @@ const DELETION_TABLE_COLUMNS = [
 	"pid",
 	"record_digest",
 ] as const;
+
+export function insertApplyPublication(db: DatabaseSync, version: StoredFactoryVersion): void {
+	const fields = [version.factory_id, version.version, version.record_digest] as const;
+	db.prepare(
+		"INSERT INTO factory_apply_publications (factory_id, version, version_record_digest, record_digest) VALUES (?, ?, ?, ?)",
+	).run(...fields, digest(JSON.stringify(fields)));
+}
 
 export function selectDaemonMember(db: DatabaseSync, factoryId: string, version: SchemaVer): StoredDaemonMember | undefined {
 	if (version < 18) return undefined;

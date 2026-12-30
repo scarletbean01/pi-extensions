@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { buildFactoryPointerRow, buildFactoryVersionRow, buildStateRow, parseVersionToken, type StoredFactory } from "../bootstrap/factory-records.ts";
+import { isDeepStrictEqual } from "node:util";
+import type { DatabaseSync } from "node:sqlite";
+import { buildFactoryPointerRow, buildFactoryVersionRow, buildStateRow, managerRecordDigest, parseVersionToken, type StoredFactory } from "../bootstrap/factory-records.ts";
 import { errorMessage, isRecord } from "../bootstrap/session-store.ts";
 import type { GenerateRequest } from "../bootstrap/lifecycle.ts";
 import { resolveDelegateAuth } from "../bootstrap/delegate-config.ts";
 import { validateDraftShape } from "./draft.ts";
-import { authorityMatches, requireAuthority } from "./authority.ts";
+import { authorityMatches, priorManagerCanStillRun, requireAuthority, type ManagerAuthority } from "./authority.ts";
 import {
 	assertFactoryMutable,
 	digest,
@@ -12,6 +14,8 @@ import {
 	ensureV6Schema,
 	hasAcceptedInputs,
 	insertInitialControl,
+	insertDaemonMember,
+	insertApplyPublication,
 	loadFactoryVersionCatalog,
 	openWritableDb,
 	resolveBoundVersion,
@@ -30,6 +34,7 @@ import {
 	type FactoryBootstrapService,
 	type Publish,
 	type Restore,
+	type SchemaVer,
 	type Update,
 	type UpdateResult,
 } from "./storage.ts";
@@ -62,7 +67,29 @@ function assertNoSilentAuthFlip(draft: GenerateRequest, current: Definition, fac
 	}
 }
 
+export interface ApplyPublication {
+	authority: ManagerAuthority;
+	assertAuthority: () => void;
+	name: string;
+	draft: GenerateRequest;
+}
+
+export interface ApplyResult {
+	action: "create" | "update" | "no-op";
+	factory: Factory;
+	version: string;
+}
+
 export function publishFactory(ctx: PublicationContext, request: Publish): Factory {
+	return publishDraft(ctx, request).factory;
+}
+
+export function applyFactory(ctx: PublicationContext, request: ApplyPublication): ApplyResult {
+	// No interactive session model: the regular publication resolver requires an explicit model for every Pi agent.
+	return publishDraft(ctx, { action: "publish", name: request.name, draft: request.draft }, request);
+}
+
+function publishDraft(ctx: PublicationContext, request: Publish, apply?: ApplyPublication): ApplyResult {
 	const { path, bootstrap, atCommit } = ctx;
 	if (typeof request.name !== "string") throw new Error("Factory name must be a string");
 	const name = request.name.trim();
@@ -77,29 +104,64 @@ export function publishFactory(ctx: PublicationContext, request: Publish): Facto
 	try {
 		db.exec("BEGIN IMMEDIATE");
 		inTx = true;
-		ensureCurrentSchema(db);
-		const existing = db.prepare("SELECT factory_id, name, definition, digest FROM factories WHERE name = ?").get(name) as StoredFactory | undefined;
+		const schema = schemaVersion(db);
+		const existing = schema === 0 ? undefined : db.prepare("SELECT factory_id, name, definition, digest FROM factories WHERE name = ?").get(name) as StoredFactory | undefined;
+		const commit = () => {
+			atCommit?.("before_commit");
+			apply?.assertAuthority();
+			try {
+				db.exec("COMMIT");
+				inTx = false;
+				atCommit?.("after_commit");
+			} catch (error) {
+				const id = existing?.factory_id ?? identity.factory_id;
+				const inspect = apply ? `pi-factory status ${id}` : "/factory list";
+				throw new Error(`Publication outcome uncertain for "${name}" (${id}); inspect with ${inspect} before retrying: ${error}`);
+			}
+		};
 		if (existing) {
-			const deletion = selectDeletion(db, existing.factory_id, schemaVersion(db));
+			const deletion = selectDeletion(db, existing.factory_id, schema);
+			if (apply && !deletion) {
+				const result = applyToExisting(db, existing, schema, apply, definition, definitionDigest);
+				if (result.action !== "no-op") commit();
+				return result;
+			}
 			if (deletion) {
 				throw new Error(
 					`Factory name "${name}" is reserved by deleted factory "${existing.name}" (${existing.factory_id}), deleted at ${deletion.deleted_at}; deleted factory names cannot be reused.`,
 				);
 			}
-			const currentVersion = selectPointer(db, existing.factory_id)?.current_version ?? "v1";
+			const currentVersion = schema >= 5 ? selectPointer(db, existing.factory_id)?.current_version ?? "v1" : "v1";
 			throw new Error(`Factory "${name}" is already published; its ${currentVersion} is unchanged`);
 		}
+		ensureCurrentSchema(db);
+		const authority = apply ? requireAuthority(apply.authority) : undefined;
 		db.prepare("INSERT INTO factories (factory_id, name, definition, digest) VALUES (?, ?, ?, ?)").run(identity.factory_id, name, definition, definitionDigest);
-		insertInitialControl(db, identity.factory_id, new Date().toISOString());
-		const initialState = buildStateRow(identity.factory_id, 0, 0);
+		const nowIso = new Date().toISOString();
+		insertInitialControl(db, identity.factory_id, nowIso);
+		const initialState = buildStateRow(identity.factory_id, authority ? 1 : 0, 0);
 		db.prepare("INSERT INTO factory_state (factory_id, established, last_input_position, record_digest) VALUES (?, ?, ?, ?)").run(
 			initialState.factory_id,
 			initialState.established,
 			initialState.last_input_position,
 			initialState.record_digest,
 		);
+		if (authority) {
+			const manager = {
+				factory_id: identity.factory_id,
+				incarnation_id: authority.incarnation_id,
+				authority_digest: authority.secret_digest,
+				pi_session_id: authority.pi_session_id,
+				pi_session_file: authority.pi_session_file,
+				pid: authority.pid,
+				resumed_at: nowIso,
+			};
+			db.prepare(
+				"INSERT INTO factory_managers (factory_id, incarnation_id, authority_digest, pi_session_id, pi_session_file, pid, resumed_at, record_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+			).run(manager.factory_id, manager.incarnation_id, manager.authority_digest, manager.pi_session_id, manager.pi_session_file, manager.pid, manager.resumed_at, managerRecordDigest(manager));
+			insertDaemonMember(db, identity.factory_id, nowIso);
+		}
 		{
-			const nowIso = new Date().toISOString();
 			const v1 = buildFactoryVersionRow({
 				factory_id: identity.factory_id,
 				version: "v1",
@@ -112,6 +174,7 @@ export function publishFactory(ctx: PublicationContext, request: Publish): Facto
 			db.prepare(
 				"INSERT INTO factory_versions (factory_id, version, version_num, definition, digest, restored_from_version, created_at, record_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
 			).run(v1.factory_id, v1.version, v1.version_num, v1.definition, v1.digest, v1.restored_from_version, v1.created_at, v1.record_digest);
+			if (apply) insertApplyPublication(db, v1);
 			const ptr = buildFactoryPointerRow({
 				factory_id: identity.factory_id,
 				current_version: "v1",
@@ -123,19 +186,64 @@ export function publishFactory(ctx: PublicationContext, request: Publish): Facto
 				"INSERT INTO factory_pointers (factory_id, current_version, current_version_num, definition_digest, updated_at, record_digest) VALUES (?, ?, ?, ?, ?, ?)",
 			).run(ptr.factory_id, ptr.current_version, ptr.current_version_num, ptr.definition_digest, ptr.updated_at, ptr.record_digest);
 		}
-		atCommit?.("before_commit");
-		try {
-			db.exec("COMMIT");
-			inTx = false;
-			atCommit?.("after_commit");
-		} catch (error) {
-			throw new Error(`Publication outcome uncertain for "${name}" (${identity.factory_id}); inspect with /factory list before retrying: ${error}`);
-		}
-		return summary(identity);
+		commit();
+		return { action: "create", factory: summary(identity, authority ? "managed" : "unmanaged"), version: "v1" };
 	} finally {
 		if (inTx) try { db.exec("ROLLBACK"); } catch { /* already closed or rolled back */ }
 		db.close();
 	}
+}
+
+function applyToExisting(db: DatabaseSync, factory: StoredFactory, schema: SchemaVer, request: ApplyPublication, definition: string, definitionDigest: string): ApplyResult {
+	const live = requireAuthority(request.authority);
+	const id = factory.factory_id;
+	const { manager } = schema >= 2 ? verifyEstablishedState(factory, selectState(db, id), selectManager(db, id), hasAcceptedInputs(db, id)) : { manager: undefined };
+	const active = manager && !selectManagerRelease(db, id, manager, schema) ? manager : undefined;
+	// Hold the write lock from the ownership check through publication so another session cannot resume in between.
+	if (active && !authorityMatches(active, live) && priorManagerCanStillRun(active)) {
+		throw new Error(`Cannot apply factory "${factory.name}": managed by a live Pi session (PID ${active.pid}). Hand it back or close that session first.`);
+	}
+	request.assertAuthority();
+	const catalog = loadFactoryVersionCatalog(db, schema, factory, { strictHistory: true });
+	const current = catalog.rawByVersion.get(catalog.currentVersion)!;
+	const management = active ? "managed" : "unmanaged";
+	// Compare JSON values rather than serialization order (for example, reordered output properties).
+	if (current.digest === definitionDigest || isDeepStrictEqual(JSON.parse(current.definition), JSON.parse(definition))) {
+		return { action: "no-op", factory: summary(factory, management, catalog.currentVersion), version: catalog.currentVersion };
+	}
+	assertNoSilentAuthFlip(request.draft, catalog.currentDefinition, factory.name);
+	ensureCurrentSchema(db);
+	const version = appendVersion(db, factory.factory_id, catalog.currentNum + 1, definition, definitionDigest, null);
+	insertApplyPublication(db, version);
+	return { action: "update", factory: summary(factory, management, version.version), version: version.version };
+}
+
+function appendVersion(db: DatabaseSync, factoryId: string, nextNum: number, definition: string, definitionDigest: string, restoredFrom: string | null) {
+	const nextVersion = `v${nextNum}`;
+	const nowIso = new Date().toISOString();
+	const row = buildFactoryVersionRow({
+		factory_id: factoryId,
+		version: nextVersion,
+		version_num: nextNum,
+		definition,
+		digest: definitionDigest,
+		restored_from_version: restoredFrom,
+		created_at: nowIso,
+	});
+	db.prepare(
+		"INSERT INTO factory_versions (factory_id, version, version_num, definition, digest, restored_from_version, created_at, record_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+	).run(row.factory_id, row.version, row.version_num, row.definition, row.digest, row.restored_from_version, row.created_at, row.record_digest);
+	const ptr = buildFactoryPointerRow({
+		factory_id: factoryId,
+		current_version: nextVersion,
+		current_version_num: nextNum,
+		definition_digest: definitionDigest,
+		updated_at: nowIso,
+	});
+	db.prepare(
+		"UPDATE factory_pointers SET current_version = ?, current_version_num = ?, definition_digest = ?, updated_at = ?, record_digest = ? WHERE factory_id = ?",
+	).run(ptr.current_version, ptr.current_version_num, ptr.definition_digest, ptr.updated_at, ptr.record_digest, ptr.factory_id);
+	return row;
 }
 
 export function updateOrRestoreFactory(ctx: PublicationContext, request: Update | Restore): UpdateResult {
@@ -205,31 +313,7 @@ export function updateOrRestoreFactory(ctx: PublicationContext, request: Update 
 			publication = { definition: source.raw.definition, digest: source.raw.digest };
 		}
 		const { definition, digest: definitionDigest } = publication!;
-		const nextNum = catalog.currentNum + 1;
-		const nextVersion = `v${nextNum}`;
-		const nowIso = new Date().toISOString();
-		const nextRow = buildFactoryVersionRow({
-			factory_id: factoryRow.factory_id,
-			version: nextVersion,
-			version_num: nextNum,
-			definition,
-			digest: definitionDigest,
-			restored_from_version: restoreFrom ?? null,
-			created_at: nowIso,
-		});
-		db.prepare(
-			"INSERT INTO factory_versions (factory_id, version, version_num, definition, digest, restored_from_version, created_at, record_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-		).run(nextRow.factory_id, nextRow.version, nextRow.version_num, nextRow.definition, nextRow.digest, nextRow.restored_from_version, nextRow.created_at, nextRow.record_digest);
-		const nextPointer = buildFactoryPointerRow({
-			factory_id: factoryRow.factory_id,
-			current_version: nextVersion,
-			current_version_num: nextNum,
-			definition_digest: definitionDigest,
-			updated_at: nowIso,
-		});
-		db.prepare(
-			"UPDATE factory_pointers SET current_version = ?, current_version_num = ?, definition_digest = ?, updated_at = ?, record_digest = ? WHERE factory_id = ?",
-		).run(nextPointer.current_version, nextPointer.current_version_num, nextPointer.definition_digest, nextPointer.updated_at, nextPointer.record_digest, nextPointer.factory_id);
+		const { version: nextVersion, created_at: nowIso } = appendVersion(db, factoryId, catalog.currentNum + 1, definition, definitionDigest, restoreFrom ?? null);
 		atCommit?.("before_commit");
 		assertPublicationAuthority("commit boundary");
 		try {

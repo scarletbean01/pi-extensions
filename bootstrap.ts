@@ -3,7 +3,7 @@ import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@m
 import { Type } from "@sinclair/typebox";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { piAgentDir } from "./bootstrap/bootstrap-utils.ts";
 import { MissingSteeringSessionError, scrubSteeringNoteText, STEERING_DISPLAY_MAX_CHARS } from "./bootstrap/steering.ts";
@@ -36,6 +36,8 @@ import {
 } from "./factory/daemon.ts";
 import { buildQueueView, formatQueueTable } from "./factory/queue.ts";
 import { createFactoryQueueScheduler } from "./factory/scheduler.ts";
+import { readFactoryFile } from "./factory/draft.ts";
+import { applyFactory } from "./factory/publication.ts";
 import { formatFactoryMetricsJson, formatFactoryMetricsReport, projectFactoryMetrics } from "./factory/telemetry.ts";
 import { listTemplates, materializeTemplate } from "./factory/templates.ts";
 import { getFactoryViewerStatus, startFactoryViewer, stopFactoryViewer } from "./factory/viewer-command.ts";
@@ -915,6 +917,28 @@ export default function (pi: ExtensionAPI) {
 			const { factoryId } = resolveFactoryTarget(rest[0]);
 			const result = factory({ action: "inspect", factory_id: factoryId, assessCheckout: true, ...(rest[1] !== undefined ? { version: rest[1] } : {}) });
 			ctx.ui.notify(JSON.stringify(result, null, 2), "info");
+			return result;
+		}
+		if (action === "apply") {
+			if (!daemonMode || !options.controlRequest) throw new Error("Use pi-factory apply <file> to apply a Factory file through the daemon");
+			if (inAgentSession()) throw new Error("Factory publication cannot run from a Bootstrap worker session");
+			if (rest.length !== 1 || !isAbsolute(rest[0])) throw new Error("Apply requires one absolute Factory file path");
+			const file = readFactoryFile(rest[0]);
+			const { env, home } = service.getEnvironment();
+			const checkout = file.draft.project_cwd;
+			let canonicalCheckout: string;
+			try { canonicalCheckout = realpathSync(checkout); }
+			catch (error) { throw new Error(`draft.project_cwd: ${errorMessage(error)}`); }
+			assertProjectTrusted(ctx, piAgentDir(env, home), canonicalCheckout, "Factory apply");
+			const capturedBinding = currentBinding(ctx);
+			const authority = ensureAuthority(ctx);
+			const result = applyFactory({ path: factoryStore, bootstrap: service }, {
+				...file,
+				draft: { ...file.draft, project_cwd: canonicalCheckout },
+				authority,
+				assertAuthority: () => assertLiveAuthority(ctx, authority, capturedBinding),
+			});
+			if (result.action === "create") watchRequests(options.watchCtx ?? ctx, result.factory.factory_id, authority);
 			return result;
 		}
 		if (action === "add") {

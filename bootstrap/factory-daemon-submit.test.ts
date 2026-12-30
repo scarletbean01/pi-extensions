@@ -194,6 +194,143 @@ function setupFactoryEnv(t: TestContext) {
 	return { f, fakeHc, ops, stateDir, statePath, coordDir, coordinationPath, daemonCwd, env };
 }
 
+test("pi-factory apply creates, updates and no-ops without rebinding accepted inputs", { timeout: 90_000 }, async t => {
+	const setup = setupFactoryEnv(t);
+	if (!gate(t, await probeCommand("pi", ["--version"], setup.env))) return;
+	const { f, env, ops, statePath, daemonCwd } = setup;
+	const daemon = await startDaemon(t, env, daemonCwd);
+	const directory = join(f.cwd, "automation");
+	mkdirSync(directory);
+	const file = join(directory, "factory.json");
+	const draft = commandDraft("..", "setTimeout(() => {}, 60_000)");
+	const write = (name: string, value: unknown) => writeFileSync(file, JSON.stringify({ name, draft: value }));
+	const apply = () => runCli(["apply", "automation/factory.json"], env, { cwd: f.cwd });
+	const expectApply = (action: string, version: string) => {
+		const res = apply();
+		assert.equal(res.status, 0, `${res.stderr}\n${daemon.stderr()}`);
+		assert.match(res.stdout, new RegExp(action, "i"));
+		assert.match(res.stdout, new RegExp(version));
+	};
+
+	writeFileSync(file, "{");
+	const malformed = apply();
+	assert.notEqual(malformed.status, 0);
+	assert.match(malformed.stderr, /JSON/i);
+	assert.equal(existsSync(statePath), false);
+	write("declared", draft);
+	expectApply("create", "v1");
+	const factory = ops({ action: "list" }).find(row => row.name === "declared")!;
+	assert.equal(factory.management, "managed");
+	const created = ops({ action: "inspect", factory_id: factory.factory_id });
+	assert.equal(created.definition?.project_cwd, f.cwd);
+	assert.deepEqual(created.queue, []);
+	const first = runCli(["submit", "declared", "first"], env, { input: "Keep the slot occupied\n" });
+	assert.equal(first.status, 0, first.stderr);
+	const submission = runCli(["submit", "declared", "held"], env, { input: "Keep v1\n" });
+	assert.equal(submission.status, 0, submission.stderr);
+	assert.match(submission.stdout, /Bound version: v1/);
+	const stop = runCli(["stop", "declared", "--yes"], env);
+	assert.equal(stop.status, 0, stop.stderr);
+
+	write("declared", { ...draft, restart: { max_restarts: 1 } });
+	expectApply("update", "v2");
+	expectApply("no-op", "v2");
+	write("declared", { ...draft, queued_inputs: [] });
+	const invalid = apply();
+	assert.notEqual(invalid.status, 0);
+	assert.match(invalid.stderr, /queued_inputs/);
+	const detail = ops({ action: "inspect", factory_id: factory.factory_id });
+	assert.equal(detail.factory.current_version, "v2");
+	const db = new DatabaseSync(statePath, { readOnly: true });
+	try {
+		assert.deepEqual(db.prepare("SELECT version FROM factory_apply_publications WHERE factory_id = ? ORDER BY version").all(factory.factory_id).map(row => row.version), ["v1", "v2"]);
+		const inputs = db.prepare("SELECT reference, bound_version, disposition FROM factory_inputs WHERE factory_id = ? ORDER BY queue_position").all(factory.factory_id);
+		assert.deepEqual(inputs.map(row => [row.reference, row.bound_version]), [["first", "v1"], ["held", "v1"]]);
+		assert.equal(inputs[1]?.disposition, "queued");
+	} finally { db.close(); }
+});
+
+test("pi-factory apply resolves Persona files and model aliases and refuses a live manager", { timeout: 90_000 }, async t => {
+	const setup = setupFactoryEnv(t);
+	if (!gate(t, await probeCommand("pi", ["--version"], setup.env))) return;
+	const { f, env, ops, statePath, daemonCwd } = setup;
+	const file = join(f.cwd, "factory.json");
+	const persona = join(f.cwd, ".pi", "agents", "builder.md");
+	const config = join(f.cwd, ".pi", "bootstrap.json");
+	const draft: GenerateRequest = {
+		project_cwd: f.cwd, topology: "graph", task: "Build", agents: [{ node_id: "build", persona: "builder", sub_task: "Build" }],
+	};
+	const liveDraft = commandDraft(f.cwd, "process.exit(0)");
+	const live = ops({ action: "publish", name: "interactive", draft: liveDraft });
+	const authority = createManagerAuthority({ pi_session_id: "test-interactive", pid: process.pid });
+	t.after(() => revokeManagerAuthority(authority));
+	ops({ action: "resume", factory_id: live.factory_id, authority });
+	const manual = ops({ action: "publish", name: "manual", draft: liveDraft });
+	const db = new DatabaseSync(statePath);
+	try { db.exec("DROP TABLE factory_apply_publications; PRAGMA user_version = 19;"); }
+	finally { db.close(); }
+	const daemon = await startDaemon(t, env, daemonCwd);
+	const apply = (name: string, definition: GenerateRequest) => {
+		writeFileSync(file, JSON.stringify({ name, draft: definition }));
+		return runCli(["apply", file], env);
+	};
+	const success = (name: string, definition: GenerateRequest, action: string, version: string) => {
+		const res = apply(name, definition);
+		assert.equal(res.status, 0, `${res.stderr}\n${daemon.stderr()}`);
+		const result = JSON.parse(res.stdout);
+		assert.equal(result.action, action);
+		assert.equal(result.version, version);
+	};
+
+	for (const definition of [liveDraft, { ...liveDraft, task: "Changed" }]) {
+		const refused = apply("interactive", definition);
+		assert.notEqual(refused.status, 0);
+		assert.match(refused.stderr, /managed by a live Pi session/);
+	}
+	assert.equal(ops({ action: "inspect", factory_id: live.factory_id }).factory.current_version, "v1");
+	const missing = apply("models", draft);
+	assert.notEqual(missing.status, 0);
+	assert.match(missing.stderr, /Node build.*model.*missing/i);
+	assert.equal(ops({ action: "list" }).some(row => row.name === "models"), false);
+	success("manual", liveDraft, "no-op", "v1");
+	const old = new DatabaseSync(statePath, { readOnly: true });
+	try { assert.equal(old.prepare("PRAGMA user_version").get()?.user_version, 19); }
+	finally { old.close(); }
+
+	const writeAlias = (model: string) => writeFileSync(config, JSON.stringify({ modelAliases: { chosen: { model, thinking: "low" } } }));
+	const writePersona = (prompt: string) => writeFileSync(persona, `---\nname: builder\nmodel: chosen\n---\n${prompt}\n`);
+	writeAlias("test/model-one");
+	writePersona("Original instructions");
+	success("models", draft, "create", "v1");
+	writePersona("Changed instructions");
+	success("models", draft, "update", "v2");
+	writeAlias("test/model-two");
+	success("models", draft, "update", "v3");
+	success("models", draft, "no-op", "v3");
+	success("manual", { ...liveDraft, task: "Update an unmanaged manual publication" }, "update", "v2");
+	assert.equal(ops({ action: "inspect", factory_id: manual.factory_id }).factory.management, "unmanaged");
+	ops({ action: "resume", factory_id: manual.factory_id, authority });
+	await ops({ action: "delete", factory_id: manual.factory_id, authority, confirm: async () => true });
+	const reserved = apply("manual", liveDraft);
+	assert.notEqual(reserved.status, 0);
+	assert.match(reserved.stderr, /deleted factory names cannot be reused/);
+	await daemon.stop();
+	const restarted = await startDaemon(t, env, daemonCwd);
+	success("models", draft, "no-op", "v3");
+	const models = ops({ action: "list" }).find(row => row.name === "models")!;
+	const view = ops({ action: "inspect", factory_id: models.factory_id });
+	assert.equal(view.factory.management, "managed", restarted.stderr());
+	const current = view.definition?.agents[0];
+	assert.equal(current && "model" in current && current.model, "test/model-two");
+	const reopened = new DatabaseSync(statePath, { readOnly: true });
+	try {
+		const recorded = reopened.prepare("SELECT version FROM factory_apply_publications WHERE factory_id = ? ORDER BY version");
+		assert.deepEqual(recorded.all(models.factory_id).map(row => row.version), ["v1", "v2", "v3"]);
+		assert.deepEqual(recorded.all(manual.factory_id).map(row => row.version), ["v2"]);
+		assert.deepEqual(recorded.all(live.factory_id), []);
+	} finally { reopened.close(); }
+});
+
 test("fake hc executable on PATH answers HcHost contract and runs background processes", { timeout: 30_000 }, async t => {
 	const root = mkdtempSync(join(tmpdir(), "pi-fake-hc-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
