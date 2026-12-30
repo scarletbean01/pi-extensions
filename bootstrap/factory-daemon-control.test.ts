@@ -1901,3 +1901,151 @@ process.exit(0);
 
 	await daemon.stop();
 });
+
+test("pi-factory retry waits past the 30s default request timeout while a valid launch is still starting", { timeout: 120_000 }, async t => {
+	const root = mkdtempSync(join(tmpdir(), "pi-fd-retry-slow-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const fakeHc = setupFakeHcOnPath(root);
+	t.after(fakeHc.cleanup);
+	const slowHcBin = join(root, "slow-hc-bin");
+	mkdirSync(slowHcBin, { recursive: true });
+	writeFileSync(
+		join(slowHcBin, "hc"),
+		`#!/usr/bin/env node
+const { spawnSync } = require("node:child_process");
+const args = process.argv.slice(2);
+if (args[0] === "run") {
+  let cmdIdx = -1;
+  for (let i = 1; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") { cmdIdx = i + 1; break; }
+    if (a === "--name" || a === "--cwd" || a === "--label") { i++; continue; }
+    if (a.startsWith("-")) continue;
+    cmdIdx = i;
+    break;
+  }
+  if (cmdIdx !== -1) {
+    args.splice(cmdIdx, 0, "/bin/sh", "-c", 'sleep 32; exec "$@"', "_");
+  }
+}
+const res = spawnSync(${JSON.stringify(fakeHc.executablePath)}, args, { stdio: "inherit" });
+process.exit(res.status ?? 1);
+`,
+		{ mode: 0o755 },
+	);
+	const env = makeDaemonEnv(root, {
+		PATH: `${slowHcBin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+		HERDR_ENV: undefined,
+		HERDR_PANE_ID: undefined,
+		PI_BOOTSTRAP_HOST: "hc",
+	});
+	if (!gate(t, await probeCommand("pi", ["--version"], env))) return;
+
+	const checkout = join(root, "checkout");
+	mkdirSync(checkout, { recursive: true });
+	const marker = join(root, "slow-retried.marker");
+	const statePath = join(env.PI_FACTORY_STATE_DIR!, "factories.sqlite");
+	const coordPath = join(env.PI_FACTORY_COORDINATION_DIR!, "factory-coordination.sqlite");
+
+	const fake = serviceFixture(t);
+	const ops = factoryOperations(statePath, fake.service, { coordinationPath: coordPath });
+	const published = ops({
+		action: "publish",
+		name: "retry-slow-cli",
+		draft: commandDraftForControl(
+			checkout,
+			`const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(marker)}, "slow-retried\\n");`,
+		),
+		sessionModel,
+	});
+
+	const holderPath = join(root, "slow-non-release-holder.ts");
+	const outPath = join(root, "slow-non-release-out.json");
+	const seedStateDir = join(root, "seed-bootstrap-state");
+	const seedBinDir = join(root, "seed-bin");
+	mkdirSync(seedStateDir, { recursive: true });
+	mkdirSync(seedBinDir, { recursive: true });
+	writeFileSync(join(seedBinDir, "pi"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+	writeFileSync(join(seedBinDir, "herdr"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+	writeFileSync(holderPath, `
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createManagerAuthority, factoryOperations } from ${JSON.stringify(join(REPO_ROOT, "factory/operations.ts"))};
+import { BootstrapService } from ${JSON.stringify(join(REPO_ROOT, "bootstrap/lifecycle.ts"))};
+import { atomicJson, readJson, readyPath, type WorkerConfig } from ${JSON.stringify(join(REPO_ROOT, "bootstrap/session-store.ts"))};
+const tabs: Array<{ tab_id: string; pane_id: string; terminal_id: string; label: string; cwd: string }> = [];
+let seq = 0;
+const exec = async (_cmd: string, args: string[]) => {
+  const ok = (value: unknown = "") => ({ code: 0, stdout: typeof value === "string" ? value : JSON.stringify({ result: value }), stderr: "" });
+  if (args[0] === "pane" && args[1] === "get") return ok({ pane: { workspace_id: "origin-workspace" } });
+  if (args[0] === "tab" && args[1] === "create") {
+    seq++;
+    const tab = { tab_id: "t" + seq, pane_id: "p" + seq, terminal_id: "term" + seq, label: args[args.indexOf("--label") + 1], cwd: args[args.indexOf("--cwd") + 1] };
+    tabs.push(tab);
+    return ok({ tab: { tab_id: tab.tab_id }, root_pane: { pane_id: tab.pane_id, terminal_id: tab.terminal_id } });
+  }
+  if (args[0] === "pane" && args[1] === "run") {
+    const tab = tabs.find(item => item.pane_id === args[2])!;
+    const [task, instance] = tab.label.split(":");
+    const sessionDir = join(${JSON.stringify(checkout)}, ".pi", "agent-sessions", task);
+    const config = readJson<WorkerConfig>(join(sessionDir, instance + ".config.json"));
+    const ready = { task_id: task, token: config.token, instance_id: instance, name: instance, pid: process.pid, session_id: "session-" + instance, endpoint: "/tmp/fake-coms", model: config.expected_model };
+    atomicJson(readyPath(sessionDir, instance), ready);
+    const registryDir = join(config.coms_dir, "projects", config.coms_project, "agents");
+    mkdirSync(registryDir, { recursive: true });
+    atomicJson(join(registryDir, instance + ".json"), ready);
+    return ok();
+  }
+  if (args[0] === "api" && args[1] === "snapshot") return ok({ workspaces: [{ workspace_id: "origin-workspace" }], tabs, panes: tabs });
+  if (args[0] === "workspace" && args[1] === "list") return ok({ workspaces: [{ workspace_id: "origin-workspace" }] });
+  if (args[0] === "tab" && args[1] === "list") return ok({ tabs });
+  if (args[0] === "pane" && args[1] === "list") return ok({ panes: tabs });
+  if ((args[0] === "tab" || args[0] === "pane") && args[1] === "close") return ok();
+  throw new Error("Unexpected herdr command: " + args.join(" "));
+};
+const service = new BootstrapService({
+  exec,
+  extensionDir: ${JSON.stringify(REPO_ROOT)},
+  stateDir: ${JSON.stringify(seedStateDir)},
+  home: ${JSON.stringify(env.HOME!)},
+  pollMs: 5,
+  env: { PATH: ${JSON.stringify(seedBinDir)}, HERDR_ENV: "1", HERDR_PANE_ID: "caller" },
+});
+const failing = factoryOperations(${JSON.stringify(statePath)}, service, {
+  coordinationPath: ${JSON.stringify(coordPath)},
+  atLaunchCommit: phase => { if (phase === "release_before_commit") throw new Error("injected non-release"); },
+});
+const auth = createManagerAuthority({ pi_session_id: "dead-slow-owner" });
+failing({ action: "resume", factory_id: ${JSON.stringify(published.factory_id)}, authority: auth });
+const receipt = failing({ action: "submit", factory_id: ${JSON.stringify(published.factory_id)}, reference: "retry-slow-1", brief: "slow launch brief", authority: auth });
+try {
+  await failing({ action: "launch", factory_id: ${JSON.stringify(published.factory_id)}, authority: auth });
+} catch {}
+const insp = failing({ action: "inspect", factory_id: ${JSON.stringify(published.factory_id)} });
+const prior = insp.attempts.find(a => a.input_id === receipt.input_id);
+writeFileSync(${JSON.stringify(outPath)}, JSON.stringify({ input_id: receipt.input_id, attempt_id: prior?.attempt_id }));
+process.exit(0);
+`);
+	const seedRes = spawnSync(process.execPath, [holderPath], { env, encoding: "utf8", timeout: 30_000 });
+	assert.equal(seedRes.status, 0, `seed failed:\nstdout: ${seedRes.stdout}\nstderr: ${seedRes.stderr}`);
+	const seeded = JSON.parse(readFileSync(outPath, "utf8")) as { input_id: string; attempt_id: string };
+
+	writeFileSync(join(env.PI_CODING_AGENT_DIR!, "trust.json"), JSON.stringify({ [checkout]: true }), "utf8");
+	const daemon = await startDaemon(t, env, checkout);
+
+	const addRes = runCli(["add", "retry-slow-cli", "--yes"], env);
+	assert.equal(addRes.status, 0, `add stderr: ${addRes.stderr}`);
+
+	const startedAt = Date.now();
+	const retryRes = runCli(["retry", "retry-slow-cli", seeded.input_id, seeded.attempt_id, "--yes"], env, { timeout: 60_000 });
+	const elapsedMs = Date.now() - startedAt;
+	assert.equal(retryRes.status, 0, `retry exited ${retryRes.status} after ${elapsedMs}ms\nstderr: ${retryRes.stderr}\ndaemon stderr: ${daemon.stderr()}`);
+	assert.ok(elapsedMs >= 31_000, `expected launch to exceed 30s default timeout, elapsed=${elapsedMs}ms`);
+	const retryPayload = JSON.parse(retryRes.stdout) as { input_id: string; attempt_id: string; task_id: string; release_authorized: boolean };
+	assert.equal(retryPayload.input_id, seeded.input_id);
+	assert.notEqual(retryPayload.attempt_id, seeded.attempt_id);
+	assert.equal(retryPayload.release_authorized, true);
+
+	await waitFor(() => existsSync(marker), `slow retried launch did not run\ndaemon stderr: ${daemon.stderr()}`, 30_000);
+	await daemon.stop();
+});

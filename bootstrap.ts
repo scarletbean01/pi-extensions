@@ -697,7 +697,11 @@ export default function (pi: ExtensionAPI) {
 					);
 				}
 				if (conflict?.kind === "unknown") {
-					throw new Error(conflict.message);
+					const prefix = `Cannot add factory "${factoryName}" (${factoryId}): `;
+					const detail = conflict.message.startsWith(prefix) ? conflict.message.slice(prefix.length) : conflict.message;
+					throw new Error(
+						`Cannot ${action} factory "${factoryName}" (${factoryId}): ${detail}. Check whether prior manager PID ${conflict.pid} (incarnation ${conflict.incarnation_id}) is still running; if it exited, run \`pi-factory add ${factoryId}\` (or \`/factory takeover ${factoryId}\` in an interactive Pi session), otherwise run \`/factory ${action} ${factoryId}\` in that session.`,
+					);
 				}
 				throw new Error(
 					`${msg} (this daemon does not manage it). Close or hand back the managing Pi session and run \`pi-factory add ${factoryId}\`, or run \`/factory ${action} ${factoryId}\` in that session.`,
@@ -1633,7 +1637,7 @@ export default function (pi: ExtensionAPI) {
 					const assertAuthorityAndTrust = (projectCwd?: string) => { assertLiveAuthority(ctx, authority, capturedBinding); assertProjectTrusted(ctx, agentDir, projectCwd); };
 					assertAuthorityAndTrust();
 					const launched = await factory({ action: "retry_launch", factory_id: factoryId, authority, input_id: inputId, previous_attempt_id: previousAttemptId, confirmed: true, assertAuthorityAndTrust });
-					if (!inAgentSession()) { try { await graphs.attach(launched.task_id, ctx, service.status(launched.task_id, ctx.cwd), { pruneFinished: true }); } catch { /* launch already committed */ } }
+					if (!daemonMode && !inAgentSession()) { try { await graphs.attach(launched.task_id, ctx, service.status(launched.task_id, ctx.cwd), { pruneFinished: true }); } catch { /* launch already committed */ } }
 					if (launched.restart) {
 						const r = launched.restart;
 						ctx.ui.notify(`Launched restart ${r.restart_seq}/${r.max_restarts} (${r.remaining_restarts} remaining) for input ${launched.input_id} as run ${launched.task_id} (from ${r.from_attempt_id}: ${r.reason}).`, "info");

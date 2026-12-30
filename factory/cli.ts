@@ -7,6 +7,7 @@ import { setTimeout as delay, setImmediate as yieldToSignals } from "node:timers
 import { fileURLToPath } from "node:url";
 import {
 	DAEMON_EXIT_CODES,
+	DEFAULT_RETRY_REQUEST_TIMEOUT_MS,
 	DaemonConnectionLostError,
 	DaemonDownError,
 	isBootstrapWorkerSession,
@@ -150,6 +151,7 @@ async function runConfirmedDaemonCommand(
 	action: string,
 	args: string[],
 	yes: boolean,
+	confirmedTimeoutMs?: number,
 ): Promise<number> {
 	if (isBootstrapWorkerSession(process.env)) {
 		process.stderr.write(`Refusing to run changing command "${action}" from inside a Bootstrap worker session.\n`);
@@ -174,7 +176,7 @@ async function runConfirmedDaemonCommand(
 				args,
 				confirmed: true,
 				confirmation_digest: prompt.digest,
-			});
+			}, confirmedTimeoutMs);
 			continue;
 		}
 		if (!process.stdin.isTTY || !process.stderr.isTTY) {
@@ -199,7 +201,7 @@ async function runConfirmedDaemonCommand(
 			args,
 			confirmed: true,
 			confirmation_digest: prompt.digest,
-		});
+		}, confirmedTimeoutMs);
 	}
 	if (!res.ok) {
 		writeMessages(res.messages, process.stderr);
@@ -291,7 +293,7 @@ async function runRetry(rest: string[]): Promise<number> {
 		process.stderr.write(`Usage: pi-factory retry <factory> <input-id> <previous-attempt-id> [--yes]\n`);
 		return DAEMON_EXIT_CODES.usage;
 	}
-	return runConfirmedDaemonCommand("retry", positional, yes);
+	return runConfirmedDaemonCommand("retry", positional, yes, DEFAULT_RETRY_REQUEST_TIMEOUT_MS);
 }
 
 async function runTargetConfirmedCommand(action: "add" | "remove" | "stop" | "cancel", rest: string[]): Promise<number> {

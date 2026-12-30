@@ -31,6 +31,8 @@ export const MAX_UNIX_SOCKET_PATH_BYTES = 107;
 const MAX_CONTROL_MESSAGE_BYTES = 16 * 1024 * 1024;
 const DEFAULT_PROBE_TIMEOUT_MS = 1_500;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+/** Covers max ready_timeout_ms (300_000ms) plus per-node host launch startup (up to 32 nodes * 30_000ms) and commit overhead. */
+export const DEFAULT_RETRY_REQUEST_TIMEOUT_MS = 300_000 + 32 * 30_000 + 60_000;
 const DEFAULT_REQUEST_READ_TIMEOUT_MS = 10_000;
 const INITIAL_RESTART_DELAY_MS = 250;
 const MAX_RESTART_DELAY_MS = 5_000;
