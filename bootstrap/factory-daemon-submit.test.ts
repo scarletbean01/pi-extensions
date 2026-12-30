@@ -22,6 +22,7 @@ import { openPassiveReadTransaction } from "../factory/storage.ts";
 import { createFactoryQueueScheduler } from "../factory/scheduler.ts";
 import { FACTORY_TERMINALS_CLOSED_FILE } from "./checkout-observation.ts";
 import { buildDaemonMemberRow, buildStateRow, managerRecordDigest } from "./factory-records.ts";
+import { requestVersion } from "./factory-requests.ts";
 import { BootstrapService, type GenerateRequest } from "./lifecycle.ts";
 import { commitEscalationLocked, updateEscalation } from "./review-loop.ts";
 import { commitNodeSuccession, updateNodeSuccession } from "./succession-store.ts";
@@ -204,9 +205,9 @@ test("pi-factory apply creates, updates and no-ops without rebinding accepted in
 	const file = join(directory, "factory.json");
 	const draft = commandDraft("..", "setTimeout(() => {}, 60_000)");
 	const write = (name: string, value: unknown) => writeFileSync(file, JSON.stringify({ name, draft: value }));
-	const apply = () => runCli(["apply", "automation/factory.json"], env, { cwd: f.cwd });
+	const apply = (yes = false) => runCli(["apply", "automation/factory.json", ...(yes ? ["--yes"] : [])], env, { cwd: f.cwd });
 	const expectApply = (action: string, version: string) => {
-		const res = apply();
+		const res = apply(action !== "no-op");
 		assert.equal(res.status, 0, `${res.stderr}\n${daemon.stderr()}`);
 		assert.match(res.stdout, new RegExp(action, "i"));
 		assert.match(res.stdout, new RegExp(version));
@@ -218,6 +219,12 @@ test("pi-factory apply creates, updates and no-ops without rebinding accepted in
 	assert.match(malformed.stderr, /JSON/i);
 	assert.equal(existsSync(statePath), false);
 	write("declared", draft);
+	const createPrompt = apply();
+	assert.equal(createPrompt.status, 2);
+	assert.match(createPrompt.stderr, /Factory: declared\nCheckout: .*\nCurrent version: none\nNext version: v1/);
+	assert.ok(createPrompt.stderr.includes(JSON.stringify(f.cwd)));
+	assert.match(createPrompt.stderr, /non-interactive.*--yes/);
+	assert.equal(existsSync(statePath), false);
 	expectApply("create", "v1");
 	const factory = ops({ action: "list" }).find(row => row.name === "declared")!;
 	assert.equal(factory.management, "managed");
@@ -233,7 +240,30 @@ test("pi-factory apply creates, updates and no-ops without rebinding accepted in
 	assert.equal(stop.status, 0, stop.stderr);
 
 	write("declared", { ...draft, restart: { max_restarts: 1 } });
+	const updatePrompt = apply();
+	assert.equal(updatePrompt.status, 2);
+	assert.match(updatePrompt.stderr, /Factory: declared .*\nCheckout: .*\nCurrent version: v1\nNext version: v2/);
+	assert.equal(ops({ action: "inspect", factory_id: factory.factory_id }).factory.current_version, "v1");
+	const request = { action: "apply", args: [file] };
+	const preview = await sendDaemonRequest(daemon.socketPath, request);
+	assert.ok(!preview.ok && preview.confirmation_required);
+	write("declared", { ...draft, restart: { max_restarts: 2 } });
+	const stale = await sendDaemonRequest(daemon.socketPath, {
+		...request, confirmed: true, confirmation_digest: preview.confirmation_required.digest,
+	});
+	assert.ok(!stale.ok && stale.confirmation_required);
+	assert.notEqual(stale.confirmation_required.digest, preview.confirmation_required.digest);
+	assert.equal(stale.confirmation_required.message, preview.confirmation_required.message);
+	assert.equal(ops({ action: "inspect", factory_id: factory.factory_id }).factory.current_version, "v1");
+	write("declared", { ...draft, restart: { max_restarts: 1 } });
 	expectApply("update", "v2");
+	write("declared", { ...draft, restart: { max_restarts: 2 } });
+	const changedCurrent = await sendDaemonRequest(daemon.socketPath, {
+		...request, confirmed: true, confirmation_digest: stale.confirmation_required.digest,
+	});
+	assert.ok(!changedCurrent.ok && changedCurrent.confirmation_required);
+	assert.match(changedCurrent.confirmation_required.message, /Current version: v2\nNext version: v3/);
+	write("declared", { ...draft, restart: { max_restarts: 1 } });
 	expectApply("no-op", "v2");
 	write("declared", { ...draft, queued_inputs: [] });
 	const invalid = apply();
@@ -270,12 +300,12 @@ test("pi-factory apply resolves Persona files and model aliases and refuses a li
 	try { db.exec("DROP TABLE factory_apply_publications; PRAGMA user_version = 19;"); }
 	finally { db.close(); }
 	const daemon = await startDaemon(t, env, daemonCwd);
-	const apply = (name: string, definition: GenerateRequest) => {
+	const apply = (name: string, definition: GenerateRequest, yes = false) => {
 		writeFileSync(file, JSON.stringify({ name, draft: definition }));
-		return runCli(["apply", file], env);
+		return runCli(["apply", file, ...(yes ? ["--yes"] : [])], env);
 	};
 	const success = (name: string, definition: GenerateRequest, action: string, version: string) => {
-		const res = apply(name, definition);
+		const res = apply(name, definition, action !== "no-op");
 		assert.equal(res.status, 0, `${res.stderr}\n${daemon.stderr()}`);
 		const result = JSON.parse(res.stdout);
 		assert.equal(result.action, action);
@@ -329,6 +359,13 @@ test("pi-factory apply resolves Persona files and model aliases and refuses a li
 		assert.deepEqual(recorded.all(manual.factory_id).map(row => row.version), ["v2"]);
 		assert.deepEqual(recorded.all(live.factory_id), []);
 	} finally { reopened.close(); }
+	await restarted.stop();
+	const damaged = new DatabaseSync(statePath);
+	try {
+		assert.equal(requestVersion(damaged), 20);
+		damaged.exec("DROP TABLE factory_apply_publications;");
+		assert.throws(() => requestVersion(damaged), /apply publication table is missing/);
+	} finally { damaged.close(); }
 });
 
 test("fake hc executable on PATH answers HcHost contract and runs background processes", { timeout: 30_000 }, async t => {

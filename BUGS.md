@@ -777,6 +777,14 @@ Priorities:
 - **What happens:** it repeats the `registerHooks` stubs for typebox and the Pi packages, as many test files do.
 - **Fix:** share them from `test-support/` when next touched.
 
+### BUG-232: Direction requests miss the apply provenance schema check
+- **Where:** `bootstrap/factory-requests.ts`. **Found:** factory daemon ticket 08 review 1.
+- **Fix (implemented):** refuse v20 stores missing `factory_apply_publications` in `requestVersion`.
+
+### BUG-233: Direction and alignment docs name the previous storage version
+- **Where:** `docs/factory-direction.md` and `docs/factory-alignment-roadmap.md`. **Found:** factory daemon ticket 08 review 1.
+- **Fix (implemented):** update the current version to v20.
+
 ## Known limits (no fix requested)
 
 - A model with no credential configured at all is rejected before the run starts, so no cause is recorded. The README says so. (03 review 1)
@@ -803,4 +811,5 @@ Priorities:
 - **16:** BUG-180 to 193 and all blocking findings are fixed.
 - **17:** BUG-18, 65 to 68, 76, 08, 09, 19, 47, 50, 194 to 197 are fixed.
 - **11:** BUG-111 to 130 and all blocking findings are fixed.
+- **Factory daemon ticket 08, review 1:** BUG-232 (direction-request schema check omitted the v20 apply provenance table) and BUG-233 (stale v19 references in the direction and alignment docs) are fixed.
 - **Status performance review 1:** BUG-222 (inspection scanning the checkout for a waiting direction request) and BUG-223 (a remembered record skipping the symlink check) are fixed.

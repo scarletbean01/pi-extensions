@@ -138,7 +138,7 @@ The two code blueprints avoid putting a command decision and an agent decision i
 
 ### Apply a Factory file from the terminal
 
-With `pi-factory serve` running, save a UTF-8 JSON file and run `pi-factory apply <file>`. For example, save this as `.pi/factory.json` in a checkout:
+With `pi-factory serve` running, save a UTF-8 JSON file and run `pi-factory apply <file> [--yes]`. Creating or updating a factory prompts with the factory, checkout, current version and next version; use `--yes` in a script without a terminal. An unchanged file does not prompt. For example, save this as `.pi/factory.json` in a checkout:
 
 ```json
 {

@@ -24,7 +24,6 @@ import {
 	MISSING_DAEMON_MEMBERS_TABLE_ERROR,
 	MISSING_DELETION_TABLE_ERROR,
 	MISSING_MANAGER_RELEASES_TABLE_ERROR,
-	MISSING_APPLY_PUBLICATIONS_TABLE_ERROR,
 	MISSING_OUTCOME_TABLE_ERROR,
 	MISSING_RESTART_TABLE_ERROR,
 	parseVersionToken,
@@ -1203,9 +1202,6 @@ export function schemaVersion(db: DatabaseSync): SchemaVer {
 	}
 	if (version >= 19 && !hasTable(db, "factory_manager_releases")) {
 		throw new Error(MISSING_MANAGER_RELEASES_TABLE_ERROR);
-	}
-	if (version >= 20 && !hasTable(db, "factory_apply_publications")) {
-		throw new Error(MISSING_APPLY_PUBLICATIONS_TABLE_ERROR);
 	}
 	return version;
 }

@@ -67,7 +67,18 @@ function assertNoSilentAuthFlip(draft: GenerateRequest, current: Definition, fac
 	}
 }
 
+interface ApplyFacts {
+	name: string;
+	factoryId?: string;
+	checkout: string;
+	currentVersion?: string;
+	currentDigest?: string;
+	nextVersion: string;
+	nextDigest: string;
+}
+
 export interface ApplyPublication {
+	assertConfirmed: (facts: ApplyFacts) => void;
 	authority: ManagerAuthority;
 	assertAuthority: () => void;
 	name: string;
@@ -99,7 +110,12 @@ function publishDraft(ctx: PublicationContext, request: Publish, apply?: ApplyPu
 	const definition = JSON.stringify(prepared);
 	const definitionDigest = digest(definition);
 	const identity = { factory_id: randomUUID(), name };
-	const db = openWritableDb(path, true)!;
+	const createFacts = { name, checkout: prepared.project_cwd, nextVersion: "v1", nextDigest: definitionDigest };
+	const db = (apply ? openWritableDb(path, false) : undefined) ?? (() => {
+		// Do not create a store just to ask for confirmation. Recheck below after acquiring the write lock.
+		apply?.assertConfirmed(createFacts);
+		return openWritableDb(path, true)!;
+	})();
 	let inTx = false;
 	try {
 		db.exec("BEGIN IMMEDIATE");
@@ -122,7 +138,7 @@ function publishDraft(ctx: PublicationContext, request: Publish, apply?: ApplyPu
 		if (existing) {
 			const deletion = selectDeletion(db, existing.factory_id, schema);
 			if (apply && !deletion) {
-				const result = applyToExisting(db, existing, schema, apply, definition, definitionDigest);
+				const result = applyToExisting(db, existing, schema, apply, definition, createFacts);
 				if (result.action !== "no-op") commit();
 				return result;
 			}
@@ -134,6 +150,7 @@ function publishDraft(ctx: PublicationContext, request: Publish, apply?: ApplyPu
 			const currentVersion = schema >= 5 ? selectPointer(db, existing.factory_id)?.current_version ?? "v1" : "v1";
 			throw new Error(`Factory "${name}" is already published; its ${currentVersion} is unchanged`);
 		}
+		apply?.assertConfirmed(createFacts);
 		ensureCurrentSchema(db);
 		const authority = apply ? requireAuthority(apply.authority) : undefined;
 		db.prepare("INSERT INTO factories (factory_id, name, definition, digest) VALUES (?, ?, ?, ?)").run(identity.factory_id, name, definition, definitionDigest);
@@ -194,7 +211,7 @@ function publishDraft(ctx: PublicationContext, request: Publish, apply?: ApplyPu
 	}
 }
 
-function applyToExisting(db: DatabaseSync, factory: StoredFactory, schema: SchemaVer, request: ApplyPublication, definition: string, definitionDigest: string): ApplyResult {
+function applyToExisting(db: DatabaseSync, factory: StoredFactory, schema: SchemaVer, request: ApplyPublication, definition: string, proposed: ApplyFacts): ApplyResult {
 	const live = requireAuthority(request.authority);
 	const id = factory.factory_id;
 	const { manager } = schema >= 2 ? verifyEstablishedState(factory, selectState(db, id), selectManager(db, id), hasAcceptedInputs(db, id)) : { manager: undefined };
@@ -208,12 +225,17 @@ function applyToExisting(db: DatabaseSync, factory: StoredFactory, schema: Schem
 	const current = catalog.rawByVersion.get(catalog.currentVersion)!;
 	const management = active ? "managed" : "unmanaged";
 	// Compare JSON values rather than serialization order (for example, reordered output properties).
-	if (current.digest === definitionDigest || isDeepStrictEqual(JSON.parse(current.definition), JSON.parse(definition))) {
+	if (current.digest === proposed.nextDigest || isDeepStrictEqual(JSON.parse(current.definition), JSON.parse(definition))) {
 		return { action: "no-op", factory: summary(factory, management, catalog.currentVersion), version: catalog.currentVersion };
 	}
 	assertNoSilentAuthFlip(request.draft, catalog.currentDefinition, factory.name);
+	const nextNum = catalog.currentNum + 1;
+	request.assertConfirmed({
+		...proposed, name: factory.name, factoryId: id, currentVersion: catalog.currentVersion,
+		currentDigest: current.digest, nextVersion: `v${nextNum}`,
+	});
 	ensureCurrentSchema(db);
-	const version = appendVersion(db, factory.factory_id, catalog.currentNum + 1, definition, definitionDigest, null);
+	const version = appendVersion(db, id, nextNum, definition, proposed.nextDigest, null);
 	insertApplyPublication(db, version);
 	return { action: "update", factory: summary(factory, management, version.version), version: version.version };
 }
