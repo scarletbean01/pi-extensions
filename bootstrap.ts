@@ -668,6 +668,45 @@ export default function (pi: ExtensionAPI) {
 		assertFactoryStoreNotDeletedIgnoringHotJournal(factoryStore, factoryId);
 	};
 
+	const assertDaemonManagesFactory = (factoryId: string, factoryName: string, authority: ManagerAuthority, action: string) => {
+		if (!daemonMode) return;
+		try {
+			factory({ action: "verify_manager", factory_id: factoryId, authority, subject: action });
+		} catch (error) {
+			const msg = errorMessage(error);
+			if (/is unmanaged; explicitly resume management with \/factory resume /i.test(msg)) {
+				throw new Error(
+					`Factory "${factoryName}" (${factoryId}) is not managed by this daemon. Hand it to the daemon with \`pi-factory add ${factoryId}\` first, or run \`/factory ${action} ${factoryId}\` in an interactive Pi session.`,
+				);
+			}
+			if (/management authority mismatch/i.test(msg)) {
+				let conflict: ReturnType<typeof inspectAddManagerConflict> | undefined;
+				try {
+					conflict = inspectAddManagerConflict(factoryStore, factoryId, authority);
+				} catch {
+					throw error;
+				}
+				if (conflict?.kind === "live") {
+					throw new Error(
+						`Factory "${factoryName}" (${factoryId}) is managed by a live Pi session (PID ${conflict.pid}, incarnation ${conflict.incarnation_id}), not this daemon. Close or hand back that session and run \`pi-factory add ${factoryId}\`, or run \`/factory ${action} ${factoryId}\` in that session.`,
+					);
+				}
+				if (conflict?.kind === "dead") {
+					throw new Error(
+						`Factory "${factoryName}" (${factoryId}) has a dead prior manager (PID ${conflict.pid}, incarnation ${conflict.incarnation_id}) and is not managed by this daemon. Run \`pi-factory add ${factoryId}\` to take it over into the daemon, or run \`/factory takeover ${factoryId}\` in an interactive Pi session.`,
+					);
+				}
+				if (conflict?.kind === "unknown") {
+					throw new Error(conflict.message);
+				}
+				throw new Error(
+					`${msg} (this daemon does not manage it). Close or hand back the managing Pi session and run \`pi-factory add ${factoryId}\`, or run \`/factory ${action} ${factoryId}\` in that session.`,
+				);
+			}
+			throw error;
+		}
+	};
+
 	/** Shared preamble of the manager commands that act on a factory's current run: usage, worker-session and UI guards, then binding and authority. */
 	const beginManagerCommand = (ctx: any, rest: string[], opts: { usage: string; args: number | [number, number]; subject: string; needsUi: boolean; allowDeleted?: boolean }) => {
 		const [min, max] = Array.isArray(opts.args) ? opts.args : [opts.args, opts.args];
@@ -1446,9 +1485,10 @@ export default function (pi: ExtensionAPI) {
 					if (rest.length !== 1) throw new Error("Usage: /factory resume <factory>");
 					if (inAgentSession()) throw new Error("Factory management cannot run from a Bootstrap worker session");
 					if (!ctx.hasUI) throw new Error("Factory resume requires an interactive Pi session with a UI; use /factory resume <factory> interactively");
-					const { factoryId } = resolveFactoryTarget(rest[0]);
+					const { factoryId, factoryName } = resolveFactoryTarget(rest[0]);
 					assertNotDeleted(factoryId);
 					const authority = ensureAuthority(ctx);
+					assertDaemonManagesFactory(factoryId, factoryName, authority, "resume");
 					const resumed = factory({ action: "resume", factory_id: factoryId, authority });
 					if (daemonMode) clearDaemonTakeoverFailure(factoryId);
 					watchRequests(options.watchCtx ?? ctx, factoryId, authority);
@@ -1475,7 +1515,8 @@ export default function (pi: ExtensionAPI) {
 					return result;
 				}
 				if (action === "stop") {
-					const { factoryId, capturedBinding, authority } = beginManagerCommand(ctx, rest, { usage: "/factory stop <factory>", args: 1, subject: "stop", needsUi: true });
+					const { factoryId, factoryName, capturedBinding, authority } = beginManagerCommand(ctx, rest, { usage: "/factory stop <factory>", args: 1, subject: "stop", needsUi: true });
+					assertDaemonManagesFactory(factoryId, factoryName, authority, "stop");
 					const view = factory({ action: "inspect", factory_id: factoryId });
 					const confirmed = await ctx.ui.confirm("Stop factory admissions and launches?", `Stop ${view.factory.name} (${factoryId}). Queued inputs, running work, holds, run controls and direction requests are preserved. New submissions and launch starts are fenced; an attempt already across its start boundary is not undone.`);
 					if (!confirmed) return;
@@ -1567,12 +1608,13 @@ export default function (pi: ExtensionAPI) {
 					if (rest.length !== 3) throw new Error("Usage: /factory retry <factory> <input-id> <previous-attempt-id>");
 					if (inAgentSession()) throw new Error("Factory launch retry cannot run from a Bootstrap worker session");
 					if (!ctx.hasUI) throw new Error("Factory launch retry requires an interactive Pi session with a UI");
-					const { factoryId } = resolveFactoryTarget(rest[0]);
+					const { factoryId, factoryName } = resolveFactoryTarget(rest[0]);
 					assertNotDeleted(factoryId);
 					const inputId = validateFactoryToken(rest[1], "input_id");
 					const previousAttemptId = validateFactoryToken(rest[2], "attempt_id");
 					const capturedBinding = currentBinding(ctx);
 					const authority = ensureAuthority(ctx);
+					assertDaemonManagesFactory(factoryId, factoryName, authority, "retry");
 					const before = factory({ action: "inspect", factory_id: factoryId });
 					const attempt = before.attempts.find(item => item.attempt_id === previousAttemptId && item.input_id === inputId);
 					if (!attempt?.retry_eligibility?.eligible) throw new Error(attempt?.retry_eligibility?.reason ?? "Exact attempt is not eligible for retry");
@@ -1603,6 +1645,7 @@ export default function (pi: ExtensionAPI) {
 				}
 				if (action === "cancel") {
 					const { factoryId, factoryName, capturedBinding, authority } = beginManagerCommand(ctx, rest, { usage: "/factory cancel <factory>", args: 1, subject: "cancellation", needsUi: true });
+					assertDaemonManagesFactory(factoryId, factoryName, authority, "cancel");
 					const view = factory({ action: "inspect", factory_id: factoryId });
 					const held = heldReleasedAttempt(view);
 					if (!held) throw new Error("No released run holds this factory's capacity");

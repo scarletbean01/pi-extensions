@@ -1398,3 +1398,506 @@ test("pi-factory remove hands a factory back while the daemon keeps running and 
 
 	await restarted.stop();
 });
+
+test("pi-factory stop, resume, cancel, retry refuse worker sessions, down daemon, usage errors, and unmanaged or foreign-managed factories", { timeout: 90_000 }, async t => {
+	const root = mkdtempSync(join(tmpdir(), "pi-fd-ctrl-refuse-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const env = makeDaemonEnv(root);
+	if (!gate(t, await probeCommand("pi", ["--version"], env))) return;
+
+	const checkout = join(root, "checkout");
+	mkdirSync(checkout, { recursive: true });
+	const statePath = join(env.PI_FACTORY_STATE_DIR!, "factories.sqlite");
+	const coordPath = join(env.PI_FACTORY_COORDINATION_DIR!, "factory-coordination.sqlite");
+
+	// Worker session refusal for all four commands.
+	const workerEnv = { ...env, PI_BOOTSTRAP_WORKER: "1" };
+	for (const args of [
+		["stop", "x", "--yes"],
+		["resume", "x"],
+		["cancel", "x", "--yes"],
+		["retry", "x", "inp-1", "att-1", "--yes"],
+	]) {
+		const res = runCli(args, workerEnv);
+		assert.notEqual(res.status, 0, `worker should refuse ${args.join(" ")}`);
+		assert.match(res.stderr, /Bootstrap worker session/i);
+	}
+
+	// Usage validation.
+	assert.equal(runCli(["stop"], env).status, 2);
+	assert.equal(runCli(["resume"], env).status, 2);
+	assert.equal(runCli(["resume", "x", "--yes"], env).status, 2);
+	assert.equal(runCli(["cancel"], env).status, 2);
+	assert.equal(runCli(["retry", "x", "inp-1"], env).status, 2);
+
+	// Down daemon exits 3 for all four commands.
+	for (const args of [
+		["stop", "x", "--yes"],
+		["resume", "x"],
+		["cancel", "x", "--yes"],
+		["retry", "x", "inp-1", "att-1", "--yes"],
+	]) {
+		const res = runCli(args, env);
+		assert.equal(res.status, 3, `down daemon should exit 3 for ${args.join(" ")}, stderr: ${res.stderr}`);
+		assert.match(res.stderr, /daemon.*not running|down/i);
+	}
+
+	// Publish unmanaged-never, unmanaged-released (stopped), and live-pi factories.
+	const fake = serviceFixture(t);
+	const ops = factoryOperations(statePath, fake.service, { coordinationPath: coordPath });
+	const neverManaged = ops({
+		action: "publish",
+		name: "unmanaged-never",
+		draft: commandDraftForControl(checkout, "process.exit(0);"),
+		sessionModel,
+	});
+	const releasedStopped = ops({
+		action: "publish",
+		name: "unmanaged-released",
+		draft: commandDraftForControl(checkout, "process.exit(0);"),
+		sessionModel,
+	});
+	const preAuth = createManagerAuthority({ pi_session_id: "pre-release" });
+	ops({ action: "resume", factory_id: releasedStopped.factory_id, authority: preAuth });
+	ops({ action: "stop", factory_id: releasedStopped.factory_id, authority: preAuth });
+	ops({ action: "release", factory_id: releasedStopped.factory_id, authority: preAuth });
+	revokeManagerAuthority(preAuth);
+
+	const livePi = ops({
+		action: "publish",
+		name: "live-pi",
+		draft: commandDraftForControl(checkout, "process.exit(0);"),
+		sessionModel,
+	});
+	const livePiAuth = createManagerAuthority({ pi_session_id: "live-pi-owner" });
+	t.after(() => revokeManagerAuthority(livePiAuth));
+	ops({ action: "resume", factory_id: livePi.factory_id, authority: livePiAuth });
+
+	writeFileSync(join(env.PI_CODING_AGENT_DIR!, "trust.json"), JSON.stringify({ [checkout]: true }), "utf8");
+	const daemon = await startDaemon(t, env, checkout);
+
+	// Unmanaged (never managed and released) must be refused BEFORE prompting, with what to do.
+	for (const fac of [neverManaged, releasedStopped]) {
+		for (const [cmd, args] of [
+			["stop", ["stop", fac.name]],
+			["resume", ["resume", fac.name]],
+			["cancel", ["cancel", fac.name]],
+			["retry", ["retry", fac.name, "inp-1", "att-1"]],
+		] as const) {
+			const res = runCli([...args], env);
+			assert.equal(res.status, 1, `${cmd} on ${fac.name} should refuse (exit 1, not 2), stderr: ${res.stderr}`);
+			assert.match(res.stderr, /not managed by this daemon/i, `${cmd} on ${fac.name}: ${res.stderr}`);
+			assert.match(res.stderr, new RegExp(`pi-factory add ${fac.factory_id}`), `${cmd} on ${fac.name}: ${res.stderr}`);
+		}
+		const after = JSON.parse(runCli(["status", fac.name, "--json"], env).stdout) as {
+			factory: { management: string; stopped: boolean | null };
+		};
+		assert.equal(after.factory.management, "unmanaged", `${fac.name} must stay unmanaged (resume must not claim it)`);
+	}
+	const releasedAfter = JSON.parse(runCli(["status", "unmanaged-released", "--json"], env).stdout) as {
+		factory: { stopped: boolean | null };
+	};
+	assert.equal(releasedAfter.factory.stopped, true, "refused resume must not clear stop on released factory");
+
+	// Live Pi manager must also be refused before prompting, with what to do.
+	for (const [cmd, args] of [
+		["stop", ["stop", livePi.name]],
+		["resume", ["resume", livePi.name]],
+		["cancel", ["cancel", livePi.name]],
+		["retry", ["retry", livePi.name, "inp-1", "att-1"]],
+	] as const) {
+		const res = runCli([...args], env);
+		assert.equal(res.status, 1, `${cmd} on live-pi should refuse (exit 1), stderr: ${res.stderr}`);
+		assert.match(res.stderr, /managed by a live Pi session/i, `${cmd} on live-pi: ${res.stderr}`);
+		assert.match(res.stderr, new RegExp(`pi-factory add ${livePi.factory_id}`), `${cmd} on live-pi: ${res.stderr}`);
+	}
+	assert.equal(ops({ action: "verify_manager", factory_id: livePi.factory_id, authority: livePiAuth }).management, "managed");
+
+	await daemon.stop();
+});
+
+test("pi-factory stop and resume match /factory confirmations, fence submissions and launches, and leave durable records", { timeout: 90_000 }, async t => {
+	const root = mkdtempSync(join(tmpdir(), "pi-fd-stop-resume-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const fakeHc = setupFakeHcOnPath(root);
+	t.after(fakeHc.cleanup);
+	const env = makeDaemonEnv(root, {
+		PATH: `${fakeHc.binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+		HERDR_ENV: undefined,
+		HERDR_PANE_ID: undefined,
+		PI_BOOTSTRAP_HOST: "hc",
+	});
+	if (!gate(t, await probeCommand("pi", ["--version"], env))) return;
+
+	const checkout = join(root, "checkout");
+	mkdirSync(checkout, { recursive: true });
+	const marker = join(root, "launched.marker");
+	const statePath = join(env.PI_FACTORY_STATE_DIR!, "factories.sqlite");
+	const coordPath = join(env.PI_FACTORY_COORDINATION_DIR!, "factory-coordination.sqlite");
+
+	const fake = serviceFixture(t);
+	const ops = factoryOperations(statePath, fake.service, { coordinationPath: coordPath });
+	const published = ops({
+		action: "publish",
+		name: "stop-resume-cli",
+		draft: commandDraftForControl(
+			checkout,
+			`const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(marker)}, "ran\\n");`,
+		),
+		sessionModel,
+	});
+	// Seed one queued input while stopped so we prove stop fences launches before resume.
+	const preAuth = createManagerAuthority({ pi_session_id: "seed-stopped-queue" });
+	ops({ action: "resume", factory_id: published.factory_id, authority: preAuth });
+	ops({ action: "submit", factory_id: published.factory_id, reference: "queued-1", brief: "Wait until resumed", authority: preAuth });
+	ops({ action: "stop", factory_id: published.factory_id, authority: preAuth });
+	ops({ action: "release", factory_id: published.factory_id, authority: preAuth });
+	revokeManagerAuthority(preAuth);
+
+	writeFileSync(join(env.PI_CODING_AGENT_DIR!, "trust.json"), JSON.stringify({ [checkout]: true }), "utf8");
+	const daemon = await startDaemon(t, env, checkout);
+
+	// Add preserves stopped state and fences launching the queued input.
+	assert.equal(runCli(["add", "stop-resume-cli", "--yes"], env).status, 0);
+	await new Promise(r => setTimeout(r, 1_500));
+	assert.equal(existsSync(marker), false, "stopped factory must not launch queued input");
+
+	// Submitting while stopped is fenced.
+	const fencedSubmit = runCli(["submit", "stop-resume-cli", "fenced-ref"], env, { input: "blocked brief" });
+	assert.notEqual(fencedSubmit.status, 0);
+	assert.match(fencedSubmit.stderr, /stopped/i);
+
+	// Confirm stop requires --yes in non-TTY with exact /factory stop facts.
+	const stopNoYes = runCli(["stop", "stop-resume-cli"], env);
+	assert.equal(stopNoYes.status, 2);
+	assert.match(stopNoYes.stderr, /Stop factory admissions and launches\?/);
+	assert.match(stopNoYes.stderr, /New submissions and launch starts are fenced/);
+
+	// Verify durable factory_controls row matches /factory stop (stopped = 1).
+	const readStoppedRow = () => {
+		const db = new DatabaseSync(statePath, { readOnly: true });
+		try {
+			return db.prepare("SELECT stopped FROM factory_controls WHERE factory_id = ?").get(published.factory_id) as { stopped: number } | undefined;
+		} finally {
+			db.close();
+		}
+	};
+	assert.equal(readStoppedRow()?.stopped, 1);
+
+	// Resume clears stop durably and triggers automatic launch of queued-1.
+	const resumeRes = runCli(["resume", "stop-resume-cli"], env);
+	assert.equal(resumeRes.status, 0, `resume stderr: ${resumeRes.stderr}`);
+	const resumePayload = JSON.parse(resumeRes.stdout) as { resumed: boolean; already_managed: boolean; factory: { management: string } };
+	assert.equal(resumePayload.resumed, true);
+	assert.equal(resumePayload.already_managed, true);
+	assert.equal(resumePayload.factory.management, "managed");
+	assert.equal(readStoppedRow()?.stopped, 0, "resume must persist factory_controls.stopped = 0");
+
+	await waitFor(() => existsSync(marker), `queued input did not launch after resume\ndaemon stderr: ${daemon.stderr()}`, 30_000);
+
+	// TTY stop decline leaves factory active; TTY stop accept sets stopped = 1 and fences submit.
+	const decline = runCliInPty(["stop", "stop-resume-cli"], env, "n\n");
+	assert.notEqual(decline.status, 0);
+	assert.match(decline.stdout, /Cancelled; nothing changed/);
+	assert.equal(readStoppedRow()?.stopped, 0);
+
+	const accept = runCliInPty(["stop", "stop-resume-cli"], env, "y\n");
+	assert.equal(accept.status, 0, `accept out: ${accept.stdout}\nerr: ${accept.stderr}`);
+	assert.match(accept.stdout, /"stopped":\s*true/);
+	assert.equal(readStoppedRow()?.stopped, 1);
+
+	const fencedAgain = runCli(["submit", "stop-resume-cli", "fenced-ref-2"], env, { input: "blocked brief 2" });
+	assert.notEqual(fencedAgain.status, 0);
+	assert.match(fencedAgain.stderr, /stopped/i);
+
+	await daemon.stop();
+});
+
+test("pi-factory cancel cancels a running factory Run after confirmation and status shows it", { timeout: 90_000 }, async t => {
+	const root = mkdtempSync(join(tmpdir(), "pi-fd-cancel-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const fakeHc = setupFakeHcOnPath(root);
+	t.after(fakeHc.cleanup);
+	const env = makeDaemonEnv(root, {
+		PATH: `${fakeHc.binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+		HERDR_ENV: undefined,
+		HERDR_PANE_ID: undefined,
+		PI_BOOTSTRAP_HOST: "hc",
+	});
+	if (!gate(t, await probeCommand("pi", ["--version"], env))) return;
+
+	const checkout = join(root, "checkout");
+	mkdirSync(checkout, { recursive: true });
+	const startedFile = join(root, "cmd.started");
+	const pidFile = join(root, "cmd.pid");
+	t.after(() => {
+		if (existsSync(pidFile)) {
+			try { process.kill(Number(readFileSync(pidFile, "utf8").trim()), "SIGKILL"); } catch { /* already gone */ }
+		}
+	});
+	const statePath = join(env.PI_FACTORY_STATE_DIR!, "factories.sqlite");
+	const coordPath = join(env.PI_FACTORY_COORDINATION_DIR!, "factory-coordination.sqlite");
+
+	const fake = serviceFixture(t);
+	const ops = factoryOperations(statePath, fake.service, { coordinationPath: coordPath });
+	const published = ops({
+		action: "publish",
+		name: "cancel-cli",
+		draft: commandDraftForControl(
+			checkout,
+			`const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); fs.writeFileSync(${JSON.stringify(startedFile)}, "1"); setTimeout(() => {}, 60000);`,
+		),
+		sessionModel,
+	});
+	writeFileSync(join(env.PI_CODING_AGENT_DIR!, "trust.json"), JSON.stringify({ [checkout]: true }), "utf8");
+	const daemon = await startDaemon(t, env, checkout);
+
+	assert.equal(runCli(["add", "cancel-cli", "--yes"], env).status, 0);
+	// No active run yet: cancel refuses cleanly.
+	const noRunRes = runCli(["cancel", "cancel-cli", "--yes"], env);
+	assert.notEqual(noRunRes.status, 0);
+	assert.match(noRunRes.stderr, /No released run holds this factory's capacity/i);
+
+	const sub = runCli(["submit", "cancel-cli", "cancel-run-1"], env, { input: "run to cancel" });
+	assert.equal(sub.status, 0, `submit stderr: ${sub.stderr}`);
+	await waitFor(() => existsSync(startedFile), `command did not start\ndaemon stderr: ${daemon.stderr()}`, 30_000);
+
+	// Wait until inspection sees the released attempt holding capacity.
+	await waitFor(() => {
+		const insp = ops({ action: "inspect", factory_id: published.factory_id });
+		return insp.attempts.some(a => !a.historical && a.state === "released");
+	}, "released attempt not visible");
+	const beforeInspect = ops({ action: "inspect", factory_id: published.factory_id });
+	const held = beforeInspect.attempts.find(a => !a.historical && a.state === "released")!;
+
+	// Non-TTY without --yes exits 2 with exact /factory cancel facts.
+	const noYes = runCli(["cancel", "cancel-cli"], env);
+	assert.equal(noYes.status, 2);
+	assert.match(noYes.stderr, /Cancel factory run\?/);
+	assert.match(noYes.stderr, new RegExp(held.task_id));
+	assert.match(noYes.stderr, new RegExp(held.input_id));
+	assert.match(noYes.stderr, new RegExp(held.attempt_id));
+
+	// TTY decline leaves the run uncancelled and writes no cancel intent.
+	const decline = runCliInPty(["cancel", "cancel-cli"], env, "n\n");
+	assert.notEqual(decline.status, 0);
+	assert.match(decline.stdout, /Cancelled; nothing changed/);
+	assert.equal(
+		ops({ action: "inspect", factory_id: published.factory_id }).attempts.find(a => a.attempt_id === held.attempt_id)?.settlement?.cancellation.intent,
+		"none",
+	);
+
+	// Confirming cancel writes durable cancel.json (same record as /factory cancel).
+	const cancelRes = runCli(["cancel", "cancel-cli", "--yes"], env);
+	assert.equal(cancelRes.status, 0, `cancel stderr: ${cancelRes.stderr}`);
+	const cancelPayload = JSON.parse(cancelRes.stdout) as { cancelled: boolean; target: { task_id: string; input_id: string; attempt_id: string } };
+	assert.equal(cancelPayload.cancelled, true);
+	assert.equal(cancelPayload.target.task_id, held.task_id);
+	assert.equal(cancelPayload.target.input_id, held.input_id);
+	assert.equal(cancelPayload.target.attempt_id, held.attempt_id);
+
+	const afterInspect = ops({ action: "inspect", factory_id: published.factory_id });
+	const afterAttempt = afterInspect.attempts.find(a => a.attempt_id === held.attempt_id)!;
+	assert.equal(afterAttempt.settlement?.cancellation.intent, "requested");
+
+	// Status shows the cancellation result (either while cancelling or once settled).
+	await waitFor(() => {
+		const text = runCli(["status", "cancel-cli"], env).stdout;
+		return /cancel/i.test(text);
+	}, "status text did not show cancelled state");
+	const statusJson = JSON.parse(runCli(["status", "cancel-cli", "--json"], env).stdout) as {
+		state: string;
+		reason: string;
+		summary?: { outcome?: string };
+		live?: { outcome?: string };
+		nodes: Array<{ status: string; status_text?: string }>;
+		queue?: { inputs: Array<{ run?: { outcome?: string } }> };
+	};
+	assert.match(
+		JSON.stringify({
+			state: statusJson.state,
+			reason: statusJson.reason,
+			summary_outcome: statusJson.summary?.outcome,
+			live_outcome: statusJson.live?.outcome,
+			nodes: statusJson.nodes,
+			queue_outcomes: statusJson.queue?.inputs.map(i => i.run?.outcome),
+		}),
+		/cancel/i,
+	);
+
+	// Kill the sleeping command process cleanly.
+	if (existsSync(pidFile)) {
+		try { process.kill(Number(readFileSync(pidFile, "utf8").trim()), "SIGTERM"); } catch { /* already gone */ }
+	}
+	await daemon.stop();
+});
+
+test("pi-factory retry retries only proven unreleased launches and refuses others with the reason", { timeout: 90_000 }, async t => {
+	const root = mkdtempSync(join(tmpdir(), "pi-fd-retry-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const fakeHc = setupFakeHcOnPath(root);
+	t.after(fakeHc.cleanup);
+	const env = makeDaemonEnv(root, {
+		PATH: `${fakeHc.binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+		HERDR_ENV: undefined,
+		HERDR_PANE_ID: undefined,
+		PI_BOOTSTRAP_HOST: "hc",
+	});
+	if (!gate(t, await probeCommand("pi", ["--version"], env))) return;
+
+	const checkout = join(root, "checkout");
+	mkdirSync(checkout, { recursive: true });
+	const marker = join(root, "retried.marker");
+	const statePath = join(env.PI_FACTORY_STATE_DIR!, "factories.sqlite");
+	const coordPath = join(env.PI_FACTORY_COORDINATION_DIR!, "factory-coordination.sqlite");
+
+	const fake = serviceFixture(t);
+	const ops = factoryOperations(statePath, fake.service, { coordinationPath: coordPath });
+	const published = ops({
+		action: "publish",
+		name: "retry-cli",
+		draft: commandDraftForControl(
+			checkout,
+			`const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(marker)}, "retried\\n");`,
+		),
+		sessionModel,
+	});
+
+	// Create a real failed_before_release attempt in a separate short-lived process so the prior manager is proven dead.
+	const holderPath = join(root, "non-release-holder.ts");
+	const outPath = join(root, "non-release-out.json");
+	const seedStateDir = join(root, "seed-bootstrap-state");
+	const seedBinDir = join(root, "seed-bin");
+	mkdirSync(seedStateDir, { recursive: true });
+	mkdirSync(seedBinDir, { recursive: true });
+	writeFileSync(join(seedBinDir, "pi"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+	writeFileSync(join(seedBinDir, "herdr"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+	writeFileSync(holderPath, `
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createManagerAuthority, factoryOperations } from ${JSON.stringify(join(REPO_ROOT, "factory/operations.ts"))};
+import { BootstrapService } from ${JSON.stringify(join(REPO_ROOT, "bootstrap/lifecycle.ts"))};
+import { atomicJson, readJson, readyPath, type WorkerConfig } from ${JSON.stringify(join(REPO_ROOT, "bootstrap/session-store.ts"))};
+const tabs: Array<{ tab_id: string; pane_id: string; terminal_id: string; label: string; cwd: string }> = [];
+let seq = 0;
+const exec = async (_cmd: string, args: string[]) => {
+  const ok = (value: unknown = "") => ({ code: 0, stdout: typeof value === "string" ? value : JSON.stringify({ result: value }), stderr: "" });
+  if (args[0] === "pane" && args[1] === "get") return ok({ pane: { workspace_id: "origin-workspace" } });
+  if (args[0] === "tab" && args[1] === "create") {
+    seq++;
+    const tab = { tab_id: "t" + seq, pane_id: "p" + seq, terminal_id: "term" + seq, label: args[args.indexOf("--label") + 1], cwd: args[args.indexOf("--cwd") + 1] };
+    tabs.push(tab);
+    return ok({ tab: { tab_id: tab.tab_id }, root_pane: { pane_id: tab.pane_id, terminal_id: tab.terminal_id } });
+  }
+  if (args[0] === "pane" && args[1] === "run") {
+    const tab = tabs.find(item => item.pane_id === args[2])!;
+    const [task, instance] = tab.label.split(":");
+    const sessionDir = join(${JSON.stringify(checkout)}, ".pi", "agent-sessions", task);
+    const config = readJson<WorkerConfig>(join(sessionDir, instance + ".config.json"));
+    const ready = { task_id: task, token: config.token, instance_id: instance, name: instance, pid: process.pid, session_id: "session-" + instance, endpoint: "/tmp/fake-coms", model: config.expected_model };
+    atomicJson(readyPath(sessionDir, instance), ready);
+    const registryDir = join(config.coms_dir, "projects", config.coms_project, "agents");
+    mkdirSync(registryDir, { recursive: true });
+    atomicJson(join(registryDir, instance + ".json"), ready);
+    return ok();
+  }
+  if (args[0] === "api" && args[1] === "snapshot") return ok({ workspaces: [{ workspace_id: "origin-workspace" }], tabs, panes: tabs });
+  if (args[0] === "workspace" && args[1] === "list") return ok({ workspaces: [{ workspace_id: "origin-workspace" }] });
+  if (args[0] === "tab" && args[1] === "list") return ok({ tabs });
+  if (args[0] === "pane" && args[1] === "list") return ok({ panes: tabs });
+  if ((args[0] === "tab" || args[0] === "pane") && args[1] === "close") return ok();
+  throw new Error("Unexpected herdr command: " + args.join(" "));
+};
+const service = new BootstrapService({
+  exec,
+  extensionDir: ${JSON.stringify(REPO_ROOT)},
+  stateDir: ${JSON.stringify(seedStateDir)},
+  home: ${JSON.stringify(env.HOME!)},
+  pollMs: 5,
+  env: { PATH: ${JSON.stringify(seedBinDir)}, HERDR_ENV: "1", HERDR_PANE_ID: "caller" },
+});
+const failing = factoryOperations(${JSON.stringify(statePath)}, service, {
+  coordinationPath: ${JSON.stringify(coordPath)},
+  atLaunchCommit: phase => { if (phase === "release_before_commit") throw new Error("injected non-release"); },
+});
+const auth = createManagerAuthority({ pi_session_id: "dead-launch-owner" });
+failing({ action: "resume", factory_id: ${JSON.stringify(published.factory_id)}, authority: auth });
+const receipt = failing({ action: "submit", factory_id: ${JSON.stringify(published.factory_id)}, reference: "retry-ref-1", brief: "retry this exact brief", authority: auth });
+let errMsg = "";
+try {
+  await failing({ action: "launch", factory_id: ${JSON.stringify(published.factory_id)}, authority: auth });
+} catch (error) {
+  errMsg = String(error);
+}
+const insp = failing({ action: "inspect", factory_id: ${JSON.stringify(published.factory_id)} });
+const prior = insp.attempts.find(a => a.input_id === receipt.input_id);
+writeFileSync(${JSON.stringify(outPath)}, JSON.stringify({ input_id: receipt.input_id, attempt_id: prior?.attempt_id, errMsg }));
+process.exit(0);
+`);
+	const seedRes = spawnSync(process.execPath, [holderPath], { env, encoding: "utf8", timeout: 30_000 });
+	assert.equal(seedRes.status, 0, `seed failed:\nstdout: ${seedRes.stdout}\nstderr: ${seedRes.stderr}`);
+	const seeded = JSON.parse(readFileSync(outPath, "utf8")) as { input_id: string; attempt_id: string; errMsg: string };
+	assert.match(seeded.errMsg, /injected non-release/);
+	assert.ok(seeded.attempt_id);
+
+	writeFileSync(join(env.PI_CODING_AGENT_DIR!, "trust.json"), JSON.stringify({ [checkout]: true }), "utf8");
+	const daemon = await startDaemon(t, env, checkout);
+
+	// Handing over via add reconciles the dead manager's proven non-release attempt.
+	const addRes = runCli(["add", "retry-cli", "--yes"], env);
+	assert.equal(addRes.status, 0, `add stderr: ${addRes.stderr}`);
+	const afterAdd = ops({ action: "inspect", factory_id: published.factory_id });
+	const prior = afterAdd.attempts.find(a => a.attempt_id === seeded.attempt_id)!;
+	assert.equal(prior.state, "proven_not_released");
+	assert.equal(prior.retry_eligibility?.eligible, true);
+
+	// Missing attempt refused with reason.
+	const missingAtt = runCli(["retry", "retry-cli", seeded.input_id, "att-does-not-exist", "--yes"], env);
+	assert.notEqual(missingAtt.status, 0);
+	assert.match(missingAtt.stderr, /not eligible for retry/i);
+
+	// Non-TTY without --yes exits 2 with exact /factory retry facts.
+	const noYes = runCli(["retry", "retry-cli", seeded.input_id, seeded.attempt_id], env);
+	assert.equal(noYes.status, 2);
+	assert.match(noYes.stderr, /Retry proven unreleased launch\?/);
+	assert.match(noYes.stderr, new RegExp(seeded.input_id));
+	assert.match(noYes.stderr, new RegExp(seeded.attempt_id));
+	assert.match(noYes.stderr, /Only durable proof of non-release is retryable/);
+
+	// Confirm retry launches a new attempt keeping the same input_id, bound_version, and FIFO position.
+	const retryRes = runCli(["retry", "retry-cli", seeded.input_id, seeded.attempt_id, "--yes"], env);
+	assert.equal(retryRes.status, 0, `retry stderr: ${retryRes.stderr}`);
+	const retryPayload = JSON.parse(retryRes.stdout) as {
+		input_id: string;
+		reference: string;
+		attempt_id: string;
+		request_id: string;
+		task_id: string;
+		bound_version: string;
+		release_authorized: boolean;
+	};
+	assert.equal(retryPayload.input_id, seeded.input_id);
+	assert.equal(retryPayload.reference, "retry-ref-1");
+	assert.notEqual(retryPayload.attempt_id, seeded.attempt_id);
+	assert.notEqual(retryPayload.task_id, prior.task_id);
+	assert.notEqual(retryPayload.request_id, prior.request_id);
+	assert.equal(retryPayload.bound_version, prior.bound_version);
+	assert.equal(retryPayload.release_authorized, true);
+	const receiptAfter = ops({ action: "receipt", factory_id: published.factory_id, input_id: seeded.input_id });
+	assert.equal(receiptAfter.queue_position, 1);
+	assert.equal(receiptAfter.brief, "retry this exact brief");
+	assert.equal(receiptAfter.bound_version, prior.bound_version);
+
+	await waitFor(() => existsSync(marker), `retried launch did not run\ndaemon stderr: ${daemon.stderr()}`, 30_000);
+
+	// Re-retrying the old attempt OR retrying the released new attempt is refused with reason.
+	const retryOldAgain = runCli(["retry", "retry-cli", seeded.input_id, seeded.attempt_id, "--yes"], env);
+	assert.notEqual(retryOldAgain.status, 0);
+	assert.match(retryOldAgain.stderr, /superseded|not eligible|already|settled|released/i);
+
+	const retryNewReleased = runCli(["retry", "retry-cli", seeded.input_id, retryPayload.attempt_id, "--yes"], env);
+	assert.notEqual(retryNewReleased.status, 0);
+	assert.match(retryNewReleased.stderr, /release permission was committed/i);
+
+	await daemon.stop();
+});

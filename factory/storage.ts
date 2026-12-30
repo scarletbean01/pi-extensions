@@ -194,7 +194,7 @@ export type PublicationTarget = { action: "publication_target"; factory_id: stri
 export type ReceiptLookup =
 	| { action: "receipt"; factory_id: string; reference: string; input_id?: never }
 	| { action: "receipt"; factory_id: string; input_id: string; reference?: never };
-export type VerifyManager = { action: "verify_manager"; factory_id: string; authority: ManagerAuthority };
+export type VerifyManager = { action: "verify_manager"; factory_id: string; authority: ManagerAuthority; subject?: string };
 export type Publish = { action: "publish"; name: string; draft: unknown; sessionModel?: SessionModel };
 /**
  * Publication of an already-managed factory is owned by its managing session: `authority` must be that session's live capability, and the optional

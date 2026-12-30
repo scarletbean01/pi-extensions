@@ -2396,7 +2396,7 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 				throw unmanagedFactoryError(row);
 			}
 			if (!authorityMatches(manager, authRecord)) {
-				throw new Error(`Management authority mismatch for factory "${row.name}" (${row.factory_id}); only the active managing session can submit`);
+				throw new Error(`Management authority mismatch for factory "${row.name}" (${row.factory_id}); only the active managing session can ${request.subject ?? "submit"}`);
 			}
 			selectDeletion(db, factoryId, version);
 			// The current version is reported only when it verifies; a damaged pointer or definition never blocks the owner check.

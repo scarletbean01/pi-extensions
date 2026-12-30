@@ -4,7 +4,7 @@
 
 **Blocked by:** 03
 
-**Status:** ready-for-agent
+**Status:** in-review
 
 - [ ] `stop` fences new submissions and launch starts, and `resume` clears the stop.
 - [ ] `cancel` cancels a factory Run after confirmation, and `status` shows the result.

@@ -49,6 +49,10 @@ function usage(): string {
 		"  pi-factory serve",
 		"  pi-factory add <factory> [--yes]",
 		"  pi-factory remove <factory> [--yes]",
+		"  pi-factory stop <factory> [--yes]",
+		"  pi-factory resume <factory>",
+		"  pi-factory cancel <factory> [--yes]",
+		"  pi-factory retry <factory> <input-id> <previous-attempt-id> [--yes]",
 		"  pi-factory submit <factory> [reference] [--file <path>] [--reference <ref>] [--json]",
 	].join("\n");
 }
@@ -221,7 +225,76 @@ async function runRemove(rest: string[]): Promise<number> {
 	return runTargetConfirmedCommand("remove", rest);
 }
 
-async function runTargetConfirmedCommand(action: "add" | "remove", rest: string[]): Promise<number> {
+async function runStop(rest: string[]): Promise<number> {
+	return runTargetConfirmedCommand("stop", rest);
+}
+
+async function runCancel(rest: string[]): Promise<number> {
+	return runTargetConfirmedCommand("cancel", rest);
+}
+
+async function runResume(rest: string[]): Promise<number> {
+	let target: string | undefined;
+	let positionalOnly = false;
+	for (const arg of rest) {
+		if (!positionalOnly && arg === "--") {
+			positionalOnly = true;
+			continue;
+		}
+		if (!positionalOnly && (arg === "--help" || arg === "-h")) {
+			process.stdout.write(`${usage()}\n`);
+			return DAEMON_EXIT_CODES.ok;
+		}
+		if (!positionalOnly && arg.startsWith("-")) {
+			process.stderr.write(`Unexpected flag: ${arg}\n${usage()}\n`);
+			return DAEMON_EXIT_CODES.usage;
+		}
+		if (target === undefined) {
+			target = arg;
+		} else {
+			process.stderr.write(`Unexpected argument: ${arg}\n${usage()}\n`);
+			return DAEMON_EXIT_CODES.usage;
+		}
+	}
+	if (!target) {
+		process.stderr.write(`Missing factory target\n${usage()}\n`);
+		return DAEMON_EXIT_CODES.usage;
+	}
+	return runConfirmedDaemonCommand("resume", [target], false);
+}
+
+async function runRetry(rest: string[]): Promise<number> {
+	let yes = false;
+	const positional: string[] = [];
+	let positionalOnly = false;
+	for (const arg of rest) {
+		if (!positionalOnly && arg === "--") {
+			positionalOnly = true;
+			continue;
+		}
+		if (!positionalOnly && (arg === "--yes" || arg === "-y")) {
+			yes = true;
+		} else if (!positionalOnly && (arg === "--help" || arg === "-h")) {
+			process.stdout.write(`${usage()}\n`);
+			return DAEMON_EXIT_CODES.ok;
+		} else if (!positionalOnly && arg.startsWith("-")) {
+			process.stderr.write(`Unexpected flag: ${arg}\n${usage()}\n`);
+			return DAEMON_EXIT_CODES.usage;
+		} else if (positional.length < 3) {
+			positional.push(arg);
+		} else {
+			process.stderr.write(`Unexpected argument: ${arg}\n${usage()}\n`);
+			return DAEMON_EXIT_CODES.usage;
+		}
+	}
+	if (positional.length !== 3) {
+		process.stderr.write(`Usage: pi-factory retry <factory> <input-id> <previous-attempt-id> [--yes]\n`);
+		return DAEMON_EXIT_CODES.usage;
+	}
+	return runConfirmedDaemonCommand("retry", positional, yes);
+}
+
+async function runTargetConfirmedCommand(action: "add" | "remove" | "stop" | "cancel", rest: string[]): Promise<number> {
 	let yes = false;
 	let target: string | undefined;
 	let positionalOnly = false;
@@ -933,6 +1006,10 @@ async function main(argv: string[]): Promise<number> {
 	if (subcommand === "serve") return runServe(rest);
 	if (subcommand === "add") return runAdd(rest);
 	if (subcommand === "remove") return runRemove(rest);
+	if (subcommand === "stop") return runStop(rest);
+	if (subcommand === "resume") return runResume(rest);
+	if (subcommand === "cancel") return runCancel(rest);
+	if (subcommand === "retry") return runRetry(rest);
 	if (subcommand === "submit") return runSubmit(rest);
 	process.stderr.write(`Unknown subcommand: ${subcommand}\n${usage()}\n`);
 	return DAEMON_EXIT_CODES.usage;
