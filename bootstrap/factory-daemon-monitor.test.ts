@@ -11,6 +11,9 @@ import { createManagerAuthority, factoryOperations, revokeManagerAuthority, type
 import { buildInputRow } from "./factory-records.ts";
 import { createRequest, directionProcess, inTransaction, openRequestDatabase } from "./factory-requests.ts";
 import type { GenerateRequest } from "./lifecycle.ts";
+import { claimOutcome } from "./cancellation.ts";
+import { claimHandoff, offerHandoff } from "./handoff.ts";
+import { finalizeReview, reserveRevision, reviewLoopFor, revisionExhaustionReason } from "./review-loop.ts";
 import { atomicJson, completionRecord, readJson, readyPath, resultPath, type WorkerConfig } from "./session-store.ts";
 import { serviceFixture } from "./test-support/chain-fixture.ts";
 import { assertStateDirUnchanged, snapshotStateDir } from "./test-support/factory-viewer-fixture.ts";
@@ -1110,6 +1113,141 @@ test("pi-factory monitor shows newer ended unsettled run instead of older settle
 	const detail = monitorFrame(["mon-unsettled"]);
 	assert.match(detail, /Last run: FAILED \(mon-ref-new, \d{2}:\d{2}\)/);
 	assert.doesNotMatch(detail, /Last run: SUCCEEDED|mon-ref-old.*Last run/);
+});
+
+test("pi-factory monitor shows exhausted review loop as needs you without uncertain wording, and keeps respond command visible", { timeout: 90_000 }, async t => {
+	const f = serviceFixture(t, ["builder", "reviewer"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(statePath, f.service, { coordinationPath });
+	const draft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Monitor exhaustion needs you",
+		agents: [
+			{ node_id: "build", persona: "builder", sub_task: "Build" },
+			{
+				node_id: "review",
+				persona: "reviewer",
+				sub_task: "Review",
+				depends_on: ["build"],
+				decision: { field: "verdict", approve: "approve", reject: "reject", on_reject: "build", max_revisions: 1, on_exhausted: "needs_attention" },
+			},
+		],
+	};
+	const published = ops({ action: "publish", name: "mon-exhaust", draft, sessionModel });
+	const auth = createManagerAuthority({ pi_session_id: "sess-mon-exhaust" });
+	ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+	ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "mon-exh-1", brief: "Trigger exhaustion" });
+	const run = await ops({ action: "launch", factory_id: published.factory_id, authority: auth });
+	const buildEntry = run.manifest.pane_manifest.find(e => e.node_id === "build")!;
+	const revEntry = run.manifest.pane_manifest.find(e => e.node_id === "review")!;
+	const buildCfg = readJson<WorkerConfig>(join(run.manifest.session_dir, `${buildEntry.instance_id}.config.json`));
+	const revCfg = readJson<WorkerConfig>(join(run.manifest.session_dir, `${revEntry.instance_id}.config.json`));
+	const loop = reviewLoopFor(run.manifest.review_plan, revEntry.instance_id)!;
+	const writeSuccess = (entry: typeof buildEntry, cfg: WorkerConfig, n: number, ts: string) => {
+		const attId = `${entry.instance_id}.${n}`;
+		claimOutcome(
+			run.manifest.session_dir,
+			{ run_id: run.task_id, node_id: entry.node_id, persona_name: entry.persona_name, instance_id: entry.instance_id, attempt_id: attId },
+			"completed",
+			ts,
+			attId,
+		);
+		const rec = completionRecord(
+			{ ...cfg, attempt_id: attId },
+			{ agent_name: entry.persona_name, node_id: entry.node_id, status: "success", summary: `${entry.node_id} ${n}`, detail: `${entry.node_id} ${n}`, ...(entry.node_id === "review" ? { outputs: { verdict: "reject" } } : {}) },
+			"not_required",
+			ts,
+		);
+		const file = resultPath(run.manifest.session_dir, attId);
+		atomicJson(file, rec);
+		return { rec, file, attId };
+	};
+	const handoff = (srcCfg: WorkerConfig, srcComp: ReturnType<typeof writeSuccess>, dstCfg: WorkerConfig, dstAtt: number, ts: string) => {
+		const offer = offerHandoff({ ...srcCfg, attempt_id: srcComp.attId }, srcComp.rec, srcComp.file, ts, undefined, dstCfg.instance_id, srcCfg.instance_id, dstAtt);
+		const claimed = claimHandoff({ ...dstCfg, predecessor: srcCfg.instance_id, attempt_id: `${dstCfg.instance_id}.${dstAtt}` }, { outcome: "proceed", offer, input_digest: offer.input_digest, predecessor: srcComp.rec }, `sess-${srcCfg.instance_id}`, ts);
+		assert.equal(claimed.outcome, "accepted", JSON.stringify(claimed));
+	};
+	const b1 = writeSuccess(buildEntry, buildCfg, 1, "2026-01-01T00:01:00.000Z");
+	handoff(buildCfg, b1, revCfg, 1, "2026-01-01T00:01:05.000Z");
+	const r1 = writeSuccess(revEntry, revCfg, 1, "2026-01-01T00:01:30.000Z");
+	assert.equal(await reserveRevision(run.manifest.session_dir, run.task_id, run.manifest.review_plan!, loop, 2), undefined);
+	handoff(revCfg, r1, buildCfg, 2, "2026-01-01T00:01:35.000Z");
+	const b2 = writeSuccess(buildEntry, buildCfg, 2, "2026-01-01T00:02:00.000Z");
+	handoff(buildCfg, b2, revCfg, 2, "2026-01-01T00:02:05.000Z");
+	writeSuccess(revEntry, revCfg, 2, "2026-01-01T00:02:30.000Z");
+	finalizeReview(
+		run.manifest.session_dir,
+		run.task_id,
+		loop,
+		2,
+		revisionExhaustionReason(loop, "loop_limit"),
+		loop.reviewer,
+		{ force: true, exhaustedState: "needs_attention" },
+	);
+
+	const env = makeEnv(f.root);
+	env.HOME = f.home;
+	env.PI_BOOTSTRAP_STATE_DIR = join(f.home, ".pi", "agent", "bootstrap-sessions");
+	env.PI_FACTORY_STATE_DIR = f.root;
+	env.PI_FACTORY_COORDINATION_DIR = f.root;
+	env.PI_FACTORY_DAEMON_SOCKET = join(f.root, "absent.sock");
+
+	const statusJson = JSON.parse(runCli(["status", "mon-exhaust", "--json"], env).stdout) as {
+		pending_requests: Array<{ request_id: string }>;
+	};
+	const requestId = statusJson.pending_requests[0]!.request_id;
+	const expectedCmd = `pi-factory respond ${published.factory_id} ${requestId}`;
+
+	const monitorFrame = (args: string[], width = 120, rows = 40) => {
+		const res = runInPty(["monitor", ...args, "--interval", "0.1"], env, 0.1, width, rows);
+		assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+		assertPtyRestored(res.stdout);
+		const frame = firstScreenFrame(res.stdout);
+		assertLinesFit(frame, width);
+		return frame;
+	};
+
+	const wideList = monitorFrame([], 140, 24);
+	assert.match(wideList, /mon-exhaust.*\[needs you\]/);
+	assert.doesNotMatch(wideList, /uncertain|DAMAGED EVIDENCE/i);
+
+	const narrowList = monitorFrame([], 40, 30);
+	assert.match(narrowList, /mon-exhaust[\s\S]*needs you/);
+	assert.doesNotMatch(narrowList, /uncertain|DAMAGED EVIDENCE/i);
+
+	const detail = monitorFrame(["mon-exhaust"], 120, 40);
+	assert.match(detail, /State: running needs you/);
+	assert.doesNotMatch(detail, /Evidence: uncertain|Uncertainty:|DAMAGED EVIDENCE/i);
+	assert.match(detail, /Node: review\s+needs you\b/);
+	assert.ok(detail.replace(/\s+/g, " ").includes(`Respond: ${expectedCmd}`), detail);
+
+	// After answering, monitor still shows needs you and prints no respond command.
+	const target = {
+		factory_id: published.factory_id,
+		input_id: run.input_id,
+		task_id: run.task_id,
+		request_id: requestId,
+		node_attempt_id: `${revEntry.instance_id}.2`,
+		exhaustion: { blocked_by: "loop_limit", on_exhausted: "needs_attention" },
+		choice: "takeover",
+	};
+	ops({
+		action: "respond_request",
+		factory_id: published.factory_id,
+		request_id: requestId,
+		authority: auth,
+		response: { kind: "choice", choice_id: "takeover" },
+		confirmExhaustion: observed => JSON.stringify(observed) === JSON.stringify(target),
+	});
+	revokeManagerAuthority(auth);
+
+	const afterDetail = monitorFrame(["mon-exhaust"], 120, 40);
+	assert.match(afterDetail, /State: running needs you/);
+	assert.doesNotMatch(afterDetail, /Evidence: uncertain|Uncertainty:|DAMAGED EVIDENCE/i);
+	assert.doesNotMatch(afterDetail, /Respond:|pi-factory respond/i);
+	assert.match(afterDetail.replace(/\s+/g, " "), /review needs you:.*no pending request.*\/factory requests/i);
 });
 
 test("pi-factory monitor refuses non-terminal output and points to status without changing storage", () => {

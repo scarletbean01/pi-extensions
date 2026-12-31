@@ -7,15 +7,18 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { readRunCancelRecordSafe } from "../bootstrap/cancellation.ts";
+import { claimOutcome, readRunCancelRecordSafe } from "../bootstrap/cancellation.ts";
+import { claimHandoff, offerHandoff } from "../bootstrap/handoff.ts";
 import { createManagerAuthority, factoryOperations, revokeManagerAuthority, type ClearanceDecision } from "../factory/operations.ts";
 import { encodeSettlement } from "../factory/settlement.ts";
 import { deriveLastRun, formatFactoryEndedWord, formatFactoryStateLabel, formatLastRunLine, readFactoryStatusDetail, readFactoryStatusList, type StatusFactoryRow } from "../factory/status.ts";
+import { liveSnapshot } from "../factory/viewer/live.ts";
 import { createViewerReader } from "../factory/viewer/server.ts";
 import { PROVEN_NON_RELEASE_ERROR } from "./factory-evidence.ts";
 import { buildAttemptRow, buildDaemonMemberRow, buildInputRow, type StoredAttempt } from "./factory-records.ts";
 import { createRequest, directionProcess, inTransaction, openRequestDatabase } from "./factory-requests.ts";
 import type { GenerateRequest } from "./lifecycle.ts";
+import { finalizeReview, reserveRevision, reviewLoopFor, revisionExhaustionReason } from "./review-loop.ts";
 import { atomicJson, completionRecord, readJson, readyPath, resultPath, type WorkerConfig } from "./session-store.ts";
 import { serviceFixture } from "./test-support/chain-fixture.ts";
 import { assertStateDirUnchanged, snapshotStateDir } from "./test-support/factory-viewer-fixture.ts";
@@ -1305,6 +1308,7 @@ test("pi-factory status handles ended unsettled runs, run-identity matching, del
 		current_version: "v1",
 		management: "managed",
 		stopped: false,
+		needs_you: false,
 		uncertain: false,
 		uncertainty: [],
 		control_error: null,
@@ -1603,7 +1607,6 @@ test("pending launch_not_released restart shows cause with no retry command, and
 	failNextLaunch = false;
 	revokeManagerAuthority(auth);
 });
-
 test("retry command is omitted with required next step when factory is stopped, unmanaged, or Pi-session-managed", { timeout: 60000 }, async t => {
 	const f = serviceFixture(t, ["builder"]);
 	const statePath = join(f.root, "factories.sqlite");
@@ -1767,4 +1770,252 @@ test("retry command is omitted with required next step when factory is stopped, 
 	assert.ok(unmanagedText.includes(`pi-factory add ${published.factory_id}`), unmanagedText);
 
 	revokeManagerAuthority(auth);
+});
+
+test("exhausted review loop shows needs you (not uncertain), prints respond command when pending, explains where to look after answering, and preserves viewer/damage semantics", { timeout: 90_000 }, async t => {
+	const f = serviceFixture(t, ["builder", "reviewer"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(statePath, f.service, { coordinationPath });
+	const draft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Needs you exhaustion status test",
+		agents: [
+			{ node_id: "build", persona: "builder", sub_task: "Build" },
+			{
+				node_id: "review",
+				persona: "reviewer",
+				sub_task: "Review",
+				depends_on: ["build"],
+				decision: { field: "verdict", approve: "approve", reject: "reject", on_reject: "build", max_revisions: 1, on_exhausted: "needs_attention" },
+			},
+		],
+	};
+	const published = ops({ action: "publish", name: "exhaust-status-factory", draft, sessionModel });
+	const auth = createManagerAuthority({ pi_session_id: "sess-exhaust-status" });
+	ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+	ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "exh-ref-1", brief: "Trigger exhaustion" });
+	const run = await ops({ action: "launch", factory_id: published.factory_id, authority: auth });
+
+	const buildEntry = run.manifest.pane_manifest.find(e => e.node_id === "build")!;
+	const revEntry = run.manifest.pane_manifest.find(e => e.node_id === "review")!;
+	const buildCfg = readJson<WorkerConfig>(join(run.manifest.session_dir, `${buildEntry.instance_id}.config.json`));
+	const revCfg = readJson<WorkerConfig>(join(run.manifest.session_dir, `${revEntry.instance_id}.config.json`));
+	const loop = reviewLoopFor(run.manifest.review_plan, revEntry.instance_id)!;
+	assert.ok(loop, "expected review loop in manifest");
+
+	const writeSuccess = (entry: typeof buildEntry, cfg: WorkerConfig, n: number, ts: string) => {
+		const attId = `${entry.instance_id}.${n}`;
+		claimOutcome(
+			run.manifest.session_dir,
+			{ run_id: run.task_id, node_id: entry.node_id, persona_name: entry.persona_name, instance_id: entry.instance_id, attempt_id: attId },
+			"completed",
+			ts,
+			attId,
+		);
+		const rec = completionRecord(
+			{ ...cfg, attempt_id: attId },
+			{ agent_name: entry.persona_name, node_id: entry.node_id, status: "success", summary: `${entry.node_id} ${n}`, detail: `${entry.node_id} ${n}`, ...(entry.node_id === "review" ? { outputs: { verdict: "reject" } } : {}) },
+			"not_required",
+			ts,
+		);
+		const file = resultPath(run.manifest.session_dir, attId);
+		atomicJson(file, rec);
+		return { rec, file, attId };
+	};
+	const handoff = (srcCfg: WorkerConfig, srcComp: ReturnType<typeof writeSuccess>, dstCfg: WorkerConfig, dstAtt: number, ts: string) => {
+		const offer = offerHandoff({ ...srcCfg, attempt_id: srcComp.attId }, srcComp.rec, srcComp.file, ts, undefined, dstCfg.instance_id, srcCfg.instance_id, dstAtt);
+		const claimed = claimHandoff({ ...dstCfg, predecessor: srcCfg.instance_id, attempt_id: `${dstCfg.instance_id}.${dstAtt}` }, { outcome: "proceed", offer, input_digest: offer.input_digest, predecessor: srcComp.rec }, `sess-${srcCfg.instance_id}`, ts);
+		assert.equal(claimed.outcome, "accepted", JSON.stringify(claimed));
+	};
+	const b1 = writeSuccess(buildEntry, buildCfg, 1, "2026-01-01T00:01:00.000Z");
+	handoff(buildCfg, b1, revCfg, 1, "2026-01-01T00:01:05.000Z");
+	const r1 = writeSuccess(revEntry, revCfg, 1, "2026-01-01T00:01:30.000Z");
+	assert.equal(await reserveRevision(run.manifest.session_dir, run.task_id, run.manifest.review_plan!, loop, 2), undefined);
+	handoff(revCfg, r1, buildCfg, 2, "2026-01-01T00:01:35.000Z");
+	const b2 = writeSuccess(buildEntry, buildCfg, 2, "2026-01-01T00:02:00.000Z");
+	handoff(buildCfg, b2, revCfg, 2, "2026-01-01T00:02:05.000Z");
+	writeSuccess(revEntry, revCfg, 2, "2026-01-01T00:02:30.000Z");
+	finalizeReview(
+		run.manifest.session_dir,
+		run.task_id,
+		loop,
+		2,
+		revisionExhaustionReason(loop, "loop_limit"),
+		loop.reviewer,
+		{ force: true, exhaustedState: "needs_attention" },
+	);
+
+	// Web viewer wording stays unchanged: liveSnapshot still reports status_text "Uncertain".
+	const reader = createViewerReader({ statePath, coordinationPath, blockedPaths: [f.cwd, f.root, f.home] });
+	const live = liveSnapshot(reader.inspectLive(published.factory_id).inspection, reader.inspectLive(published.factory_id).releases, reader.blockedPaths);
+	assert.equal(live.graph.evidence, "available");
+	const viewerRevNode = live.graph.nodes.find(n => n.id === "review")!;
+	assert.equal(viewerRevNode.status, "needs_attention");
+	assert.equal(viewerRevNode.status_text, "Uncertain");
+
+	const env = makeEnv(f.root, {
+		HOME: f.home,
+		PI_BOOTSTRAP_STATE_DIR: join(f.home, ".pi", "agent", "bootstrap-sessions"),
+		PI_FACTORY_STATE_DIR: f.root,
+		PI_FACTORY_COORDINATION_DIR: f.root,
+		PI_FACTORY_DAEMON_SOCKET: join(f.root, "absent.sock"),
+	});
+
+	// 1. Pending exhaustion request: list, detail, and --json.
+	const listText = runCli(["status"], env);
+	assert.equal(listText.status, 0, listText.stderr);
+	assert.match(listText.stdout, /exhaust-status-factory.*\[needs you\]/);
+	assert.doesNotMatch(listText.stdout, /exhaust-status-factory.*uncertain/i);
+	assert.doesNotMatch(listText.stdout, /DAMAGED EVIDENCE/i);
+
+	const listJson = JSON.parse(runCli(["status", "--json"], env).stdout) as {
+		factories: Array<{ name: string; needs_you: boolean; needs_you_reason?: string; uncertain: boolean; uncertainty: string[] }>;
+	};
+	const row = listJson.factories.find(x => x.name === "exhaust-status-factory")!;
+	assert.equal(row.needs_you, true);
+	assert.equal(row.uncertain, false);
+	assert.deepEqual(row.uncertainty, []);
+	assert.match(row.needs_you_reason ?? "", /review:.*out of revision capacity/i);
+
+	const detailText = runCli(["status", "exhaust-status-factory"], env);
+	assert.equal(detailText.status, 0, detailText.stderr);
+	assert.match(detailText.stdout, /State:\s+running \[needs you\]/);
+	assert.doesNotMatch(detailText.stdout, /\[uncertain\]/i);
+	assert.doesNotMatch(detailText.stdout, /DAMAGED EVIDENCE/i);
+	assert.match(detailText.stdout, /review\s+needs you\b/);
+
+	const detailJson = JSON.parse(runCli(["status", "exhaust-status-factory", "--json"], env).stdout) as {
+		needs_you: boolean;
+		needs_you_items: Array<{ node_id?: string; reason: string; request_id?: string; question?: string; respond_command?: string; where_to_look?: string }>;
+		uncertain: boolean;
+		uncertainty: string[];
+		node_errors: string[];
+		request_errors: string[];
+		pending_requests: Array<{ request_id: string; node_id: string; question: string; choices: Array<{ choice_id: string }> }>;
+		attention: { total: number; items: Array<{ source: string; requestId?: string; nodeId?: string; question?: string; respondCommand?: string; whereToLook?: string }> };
+	};
+	assert.equal(detailJson.needs_you, true);
+	assert.equal(detailJson.uncertain, false);
+	assert.deepEqual(detailJson.uncertainty, []);
+	assert.deepEqual(detailJson.node_errors, []);
+	assert.deepEqual(detailJson.request_errors, []);
+	assert.equal(detailJson.pending_requests.length, 1);
+	const req = detailJson.pending_requests[0]!;
+	const expectedCmd = `pi-factory respond ${published.factory_id} ${req.request_id}`;
+	const reqAttn = detailJson.attention.items.find(i => i.source === "request" && i.requestId === req.request_id)!;
+	assert.ok(reqAttn, JSON.stringify(detailJson.attention));
+	assert.equal(reqAttn.nodeId, "review");
+	assert.equal(reqAttn.question, req.question);
+	assert.equal(reqAttn.respondCommand, expectedCmd);
+	assert.ok(detailText.stdout.includes(`- review needs you: ${req.question} — respond: ${expectedCmd}`), detailText.stdout);
+	assert.equal(detailJson.needs_you_items.length, 1);
+	assert.equal(detailJson.needs_you_items[0]?.node_id, "review");
+	assert.equal(detailJson.needs_you_items[0]?.request_id, req.request_id);
+	assert.equal(detailJson.needs_you_items[0]?.question, req.question);
+	assert.equal(detailJson.needs_you_items[0]?.respond_command, expectedCmd);
+
+	// 2. Answer the exhaustion request with an offered choice; run still needs you with NO pending request.
+	const target = {
+		factory_id: published.factory_id,
+		input_id: run.input_id,
+		task_id: run.task_id,
+		request_id: req.request_id,
+		node_attempt_id: `${revEntry.instance_id}.2`,
+		exhaustion: { blocked_by: "loop_limit", on_exhausted: "needs_attention" },
+		choice: "takeover",
+	};
+	ops({
+		action: "respond_request",
+		factory_id: published.factory_id,
+		request_id: req.request_id,
+		authority: auth,
+		response: { kind: "choice", choice_id: "takeover" },
+		confirmExhaustion: observed => JSON.stringify(observed) === JSON.stringify(target),
+	});
+	revokeManagerAuthority(auth);
+
+	const answeredText = runCli(["status", "exhaust-status-factory"], env);
+	assert.equal(answeredText.status, 0, answeredText.stderr);
+	assert.match(answeredText.stdout, /State:\s+running \[needs you\]/);
+	assert.doesNotMatch(answeredText.stdout, /\[uncertain\]/i);
+	assert.doesNotMatch(answeredText.stdout, /DAMAGED EVIDENCE/i);
+	assert.doesNotMatch(answeredText.stdout, /\bpi-factory respond\b/i);
+	assert.match(answeredText.stdout, /review needs you:.*exhausted its revision limit.*\(no pending request\)\. Look in \/factory requests/i);
+
+	const answeredJson = JSON.parse(runCli(["status", "exhaust-status-factory", "--json"], env).stdout) as typeof detailJson;
+	assert.equal(answeredJson.needs_you, true);
+	assert.equal(answeredJson.uncertain, false);
+	assert.deepEqual(answeredJson.uncertainty, []);
+	assert.deepEqual(answeredJson.node_errors, []);
+	assert.equal(answeredJson.pending_requests.length, 0);
+	assert.equal(answeredJson.attention.total, 1);
+	const answeredAttn = answeredJson.attention.items[0]!;
+	assert.equal(answeredAttn.source, "needs_you");
+	assert.equal(answeredAttn.nodeId, "review");
+	assert.equal(answeredAttn.respondCommand, undefined);
+	assert.match(answeredAttn.whereToLook ?? "", /\/factory requests/);
+	assert.equal(answeredJson.needs_you_items[0]?.respond_command, undefined);
+	assert.equal(answeredJson.needs_you_items[0]?.where_to_look, answeredAttn.whereToLook);
+
+	const answeredListJson = JSON.parse(runCli(["status", "--json"], env).stdout) as typeof listJson;
+	const answeredRow = answeredListJson.factories.find(x => x.name === "exhaust-status-factory")!;
+	assert.equal(answeredRow.needs_you, true);
+	assert.equal(answeredRow.uncertain, false);
+	const answeredListDetailSummary = JSON.parse(runCli(["status", "exhaust-status-factory", "--json"], env).stdout) as { summary: { attention_count: number }; attention: { total: number } };
+	const answeredListSummary = JSON.parse(runCli(["status", "--json"], env).stdout) as { factories: Array<{ name: string; summary: { attention_count: number } }> };
+	assert.equal(answeredListSummary.factories.find(x => x.name === "exhaust-status-factory")!.summary.attention_count, answeredListDetailSummary.summary.attention_count);
+	assert.equal(answeredListDetailSummary.summary.attention_count, answeredListDetailSummary.attention.total);
+
+	// 3. Damaged evidence still reads as uncertain (even alongside or instead of exhaustion).
+	writeFileSync(resultPath(run.manifest.session_dir, `${revEntry.instance_id}.2`), "{not-json", "utf8");
+	const damagedJson = JSON.parse(runCli(["status", "exhaust-status-factory", "--json"], env).stdout) as typeof detailJson;
+	assert.equal(damagedJson.uncertain, true);
+	assert.equal(damagedJson.needs_you, false);
+	assert.ok(damagedJson.node_errors.length > 0, JSON.stringify(damagedJson));
+	const damagedText = runCli(["status", "exhaust-status-factory"], env);
+	assert.match(damagedText.stdout, /UNCERTAIN \/ DAMAGED EVIDENCE/i);
+	assert.match(damagedText.stdout, /\[uncertain\]/i);
+});
+
+test("pi-factory status handles a needs_attention node with damaged finalize evidence as uncertain, never needs you", { timeout: 60_000 }, async t => {
+	const f = serviceFixture(t, ["builder"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(statePath, f.service, { coordinationPath });
+	const draft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Damaged node evidence stays uncertain",
+		agents: [{ node_id: "build", persona: "builder", sub_task: "Build" }],
+	};
+	const published = ops({ action: "publish", name: "damaged-node-factory", draft, sessionModel });
+	const auth = createManagerAuthority({ pi_session_id: "sess-dmg-node" });
+	ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+	ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "dmg-1", brief: "Break evidence" });
+	const run = await ops({ action: "launch", factory_id: published.factory_id, authority: auth });
+	revokeManagerAuthority(auth);
+
+	const buildEntry = run.manifest.pane_manifest[0]!;
+	writeFileSync(join(run.manifest.session_dir, `${buildEntry.instance_id}.error.json`), JSON.stringify({ error: "boom" }), "utf8");
+
+	const env = makeEnv(f.root, {
+		HOME: f.home,
+		PI_BOOTSTRAP_STATE_DIR: join(f.home, ".pi", "agent", "bootstrap-sessions"),
+		PI_FACTORY_STATE_DIR: f.root,
+		PI_FACTORY_COORDINATION_DIR: f.root,
+		PI_FACTORY_DAEMON_SOCKET: join(f.root, "absent.sock"),
+	});
+	const json = JSON.parse(runCli(["status", "damaged-node-factory", "--json"], env).stdout) as {
+		needs_you: boolean;
+		uncertain: boolean;
+		node_errors: string[];
+	};
+	assert.equal(json.needs_you, false);
+	assert.equal(json.uncertain, true);
+	assert.ok(json.node_errors.some(err => err.includes("build")), JSON.stringify(json.node_errors));
+	const text = runCli(["status", "damaged-node-factory"], env).stdout;
+	assert.match(text, /UNCERTAIN \/ DAMAGED EVIDENCE/i);
+	assert.doesNotMatch(text, /\[needs you\]/i);
 });

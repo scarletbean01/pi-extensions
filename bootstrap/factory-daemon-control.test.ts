@@ -2283,3 +2283,131 @@ test("fake hc launch failure raises bounded scrubbed attention with retry comman
 	await waitFor(() => existsSync(marker), `retried command did not run\ndaemon stderr: ${daemonStderr}`, 30_000);
 	await stopDaemon();
 });
+
+test("exhausted command review loop shows needs you with printed respond command that is accepted by the daemon", { timeout: 120_000 }, async t => {
+	const root = mkdtempSync(join(tmpdir(), "pi-fd-exhaust-respond-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const checkout = join(root, "checkout");
+	mkdirSync(checkout, { recursive: true });
+	const fakeHc = setupFakeHcOnPath(root);
+	t.after(() => fakeHc.cleanup());
+
+	const env = makeDaemonEnv(root, {
+		PATH: `${fakeHc.binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+		HERDR_ENV: undefined,
+		HERDR_PANE_ID: undefined,
+		HC_TERMINAL_ID: undefined,
+	});
+	if (!gate(t, await probeCommand("pi", ["--version"], env))) return;
+
+	const statePath = join(env.PI_FACTORY_STATE_DIR!, "factories.sqlite");
+	const coordPath = join(env.PI_FACTORY_COORDINATION_DIR!, "factory-coordination.sqlite");
+	const emptySvc = serviceFixture(t).service;
+	const ops = factoryOperations(statePath, emptySvc, { coordinationPath: coordPath });
+	const draft: GenerateRequest = {
+		project_cwd: checkout,
+		topology: "graph",
+		task: "Command review loop exhaustion",
+		agents: [
+			{
+				node_id: "build",
+				kind: "command",
+				sub_task: "Build step",
+				command: process.execPath,
+				args: ["-e", "process.exit(0)"],
+			},
+			{
+				node_id: "verify",
+				kind: "command",
+				sub_task: "Always reject",
+				depends_on: ["build"],
+				command: process.execPath,
+				args: ["-e", "console.error('still failing'); process.exit(1)"],
+				decision: {
+					field: "verdict",
+					approve: "approve",
+					reject: "reject",
+					reject_exit_codes: [1],
+					on_reject: "build",
+					max_revisions: 1,
+					on_exhausted: "needs_attention",
+				},
+			},
+		],
+	};
+	const published = ops({ action: "publish", name: "exhaust-cmd-cli", draft, sessionModel });
+
+	writeFileSync(join(env.PI_CODING_AGENT_DIR!, "trust.json"), JSON.stringify({ [checkout]: true }), "utf8");
+	const socketPath = join(env.PI_FACTORY_STATE_DIR!, "daemon.sock");
+	let daemonStderr = "";
+	const daemonChild = spawn(PI_FACTORY_BIN, ["serve", "--service"], { env, cwd: checkout, stdio: ["ignore", "pipe", "pipe"] });
+	daemonChild.stderr.on("data", chunk => { daemonStderr += chunk.toString(); });
+	const stopDaemon = async () => {
+		if (daemonChild.exitCode !== null || daemonChild.signalCode !== null) return;
+		daemonChild.kill("SIGTERM");
+		await new Promise<void>(resolveStop => {
+			const timer = setTimeout(() => { try { daemonChild.kill("SIGKILL"); } catch { /* gone */ } }, 5_000);
+			timer.unref?.();
+			daemonChild.once("exit", () => { clearTimeout(timer); resolveStop(); });
+		});
+	};
+	t.after(stopDaemon);
+	await waitFor(() => existsSync(socketPath) || daemonChild.exitCode !== null, `daemon did not start\nstderr: ${daemonStderr}`);
+	assert.equal(daemonChild.exitCode, null, `daemon exited early\nstderr: ${daemonStderr}`);
+
+	assert.equal(runCli(["add", "exhaust-cmd-cli", "--yes"], env).status, 0);
+	const submitRes = runCli(["submit", "exhaust-cmd-cli", "exh-cmd-1", "--json"], env, { input: "exhaust loop" });
+	assert.equal(submitRes.status, 0, submitRes.stderr);
+
+	await waitFor(() => {
+		const res = runCli(["status", "exhaust-cmd-cli", "--json"], env);
+		if (res.status !== 0) return false;
+		const parsed = JSON.parse(res.stdout) as {
+			needs_you: boolean;
+			pending_requests: Array<{ request_id: string }>;
+		};
+		return parsed.needs_you && parsed.pending_requests.length === 1;
+	}, `exhausted loop did not reach needs you\ndaemon stderr: ${daemonStderr}`, 45_000);
+
+	// 1. status list & detail show needs you with no uncertain / DAMAGED EVIDENCE wording.
+	const listText = runCli(["status"], env).stdout;
+	assert.match(listText, /exhaust-cmd-cli.*\[needs you\]/);
+	assert.doesNotMatch(listText, /exhaust-cmd-cli.*uncertain/i);
+	assert.doesNotMatch(listText, /DAMAGED EVIDENCE/i);
+
+	const detailText = runCli(["status", "exhaust-cmd-cli"], env).stdout;
+	assert.match(detailText, /State:\s+running \[needs you\]/);
+	assert.doesNotMatch(detailText, /\[uncertain\]|DAMAGED EVIDENCE/i);
+	assert.match(detailText, /verify needs you:.*— respond: (pi-factory respond [^\s]+ [^\s]+)/);
+	const match = detailText.match(/respond:\s+(pi-factory respond\s+(\S+)\s+(\S+))/);
+	assert.ok(match, `expected respond command in detail:\n${detailText}`);
+	const printedCommand = match[1]!;
+	assert.equal(match[2], published.factory_id);
+
+	// 2. Running the exact printed command with one of the offered choices is accepted.
+	const respondArgs = [...printedCommand.split(" ").slice(1), "takeover", "--yes"];
+	const respondRes = runCli(respondArgs, env);
+	assert.equal(respondRes.status, 0, `printed respond command failed:\nstdout: ${respondRes.stdout}\nstderr: ${respondRes.stderr}`);
+
+	// 3. After answering, status still shows needs you, says why and where to look, and prints no respond command.
+	const afterText = runCli(["status", "exhaust-cmd-cli"], env).stdout;
+	assert.match(afterText, /State:\s+running \[needs you\]/);
+	assert.doesNotMatch(afterText, /\[uncertain\]|DAMAGED EVIDENCE/i);
+	assert.doesNotMatch(afterText, /\bpi-factory respond\b/i);
+	assert.match(afterText, /verify needs you:.*exhausted its revision limit.*\(no pending request\)\. Look in \/factory requests/i);
+
+	const afterJson = JSON.parse(runCli(["status", "exhaust-cmd-cli", "--json"], env).stdout) as {
+		needs_you: boolean;
+		uncertain: boolean;
+		pending_requests: Array<{ request_id: string }>;
+		attention: { items: Array<{ source: string; respondCommand?: string; whereToLook?: string }> };
+	};
+	assert.equal(afterJson.needs_you, true);
+	assert.equal(afterJson.uncertain, false);
+	assert.equal(afterJson.pending_requests.length, 0);
+	assert.equal(afterJson.attention.items[0]?.source, "needs_you");
+	assert.equal(afterJson.attention.items[0]?.respondCommand, undefined);
+	assert.match(afterJson.attention.items[0]?.whereToLook ?? "", /\/factory requests/);
+
+	await stopDaemon();
+});

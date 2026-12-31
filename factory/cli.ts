@@ -587,7 +587,7 @@ function factoryIdentity(name: string, state: string, width: number): string {
 
 function factoryListPriority(row: StatusFactoryRow, refused: boolean): number {
 	if (row.uncertain || row.control_error || row.summary.evidence === "unavailable") return 0;
-	if (refused || row.summary.attention_count > 0 || (row.summary.state === "ended" && row.summary.outcome === "failed")) return 1;
+	if (refused || row.needs_you || row.summary.attention_count > 0 || (row.summary.state === "ended" && row.summary.outcome === "failed")) return 1;
 	return 2;
 }
 
@@ -609,10 +609,12 @@ function formatMonitorListGroup(row: StatusFactoryRow, width: number, refused: b
 	const refusalMarker = "[takeover refused]";
 	const full = [`${name} · ${formatFactoryStateLabel(row)}`, version, refused ? `${management} ${refusalMarker}` : management, ...fields].join(" · ");
 	if (clipGraphText(full, width) === full) return [full];
+	const baseState = formatFactoryStateLabel({ ...row, needs_you: false });
+	const narrowFields = [...(row.needs_you ? ["needs you"] : []), ...fields];
 	const showState = refused || (row.summary.evidence === "available" && Boolean(row.summary.progress || (isLastRunSummary(row.last_run) && row.last_run.restart_pending && lastRunMatchesSummaryRun(row))));
 	return [factoryIdentity(name, refused ? refusalMarker : state, width), ...packMonitorFields([
-		...(showState ? [`State: ${formatFactoryStateLabel(row)}`] : []),
-		version, management, ...fields,
+		...(showState ? [`State: ${baseState}`] : []),
+		version, management, ...narrowFields,
 	], width)];
 }
 
@@ -701,11 +703,15 @@ function nodePriority(node: StatusDetailResult["nodes"][number]): number {
 	return 3;
 }
 
-function nodeMonitorLines(node: StatusDetailResult["nodes"][number], width: number): string[] {
-	const state = node.parked ? "parked" : node.status;
+function nodeMonitorLines(node: StatusDetailResult["nodes"][number], width: number, needsYouNodeIds?: ReadonlySet<string>): string[] {
+	const state = node.parked
+		? "parked"
+		: needsYouNodeIds?.has(node.id) && (node.status === "needs_attention" || node.status === "waiting")
+			? "needs you"
+			: node.status;
 	const name = cleanMonitorText(node.id);
 	const core = `Node: ${name}  ${state}`;
-	const full = `Node: ${formatNodeLine(node).trim()}`;
+	const full = `Node: ${formatNodeLine(node, needsYouNodeIds).trim()}`;
 	if (clipGraphText(core, width) === core) return wrapMonitorText(full, width);
 	return [fitMonitorLine(`Node: ${state} ${name}`, width), ...wrapMonitorText(full.slice(core.length), width)];
 }
@@ -751,7 +757,10 @@ function detailMonitorLines(detail: StatusDetailResult, width: number, height: n
 	const prose = (text: string, priority: number) => add(wrapMonitorText(text, width), priority, 1, true);
 	add([monitorDaemonLine(detail.daemon, width)], 0);
 	add([`Factory: ${cleanMonitorText(f.name)} · Version: ${cleanMonitorText(f.current_version)}`], 1);
-	add([`State: ${cleanMonitorText(detail.state)}${detail.uncertain && detail.state !== "uncertain" ? " uncertain" : ""}`], 2);
+	const stateTags: string[] = [];
+	if (detail.needs_you) stateTags.push("needs you");
+	if (detail.uncertain && detail.state !== "uncertain") stateTags.push("uncertain");
+	add([`State: ${cleanMonitorText(detail.state)}${stateTags.length > 0 ? ` ${stateTags.join(" ")}` : ""}`], 2);
 	prose(formatLastRunLine(detail.last_run), 3);
 	for (const refusal of formatTakeoverFailureLines(detail.daemon, f.factory_id)) prose(refusal, 7);
 	for (const field of packMonitorFields([`Mgmt: ${f.control_error ? "control uncertain" : f.deleted ? "deleted" : f.management ?? "unknown"}`, `Stopped: ${stoppedLabel(f.stopped)}`], width)) add([field], 10);
@@ -770,11 +779,19 @@ function detailMonitorLines(detail: StatusDetailResult, width: number, height: n
 	const attentionLines = formatAttentionLines(detail).slice(1);
 	for (const [index, line] of attentionLines.entries()) {
 		const retryCommand = attentionItems[index]?.retryCommand;
+		const respondCommand = attentionItems[index]?.respondCommand;
 		if (retryCommand) {
 			const cleanRetry = cleanMonitorText(retryCommand);
 			const retryRows = wrapMonitorText(`Retry: ${cleanRetry}`, width);
 			add(retryRows, 8, retryRows.length, true);
 			prose(cleanMonitorText(line).replace(` — retry: ${cleanRetry}`, ""), 19);
+		} else if (respondCommand) {
+			const cleanRespond = cleanMonitorText(respondCommand);
+			const respondRows = wrapMonitorText(`Respond: ${cleanRespond}`, width);
+			add(respondRows, 15, respondRows.length, true);
+			prose(cleanMonitorText(line).replace(` — respond: ${cleanRespond}`, ""), 19);
+		} else if (attentionItems[index]?.source === "needs_you") {
+			prose(cleanMonitorText(line), 8);
 		} else {
 			prose(cleanMonitorText(line), 19);
 		}
@@ -783,10 +800,11 @@ function detailMonitorLines(detail: StatusDetailResult, width: number, height: n
 	const graph = graphMonitorLines(detail, width);
 	if (graph.length === 1) prose(graph[0]!, 13);
 	else add(graph, 13, Math.min(3, graph.length));
+	const needsYouNodeIds = new Set(detail.needs_you_items.flatMap(item => item.node_id ? [item.node_id] : []));
 	const nodes = [...detail.nodes].sort((left, right) => nodePriority(left) - nodePriority(right));
 	if (!nodes.length) add(["Nodes: 0"], 20);
 	for (const [index, node] of nodes.entries()) {
-		const rows = nodeMonitorLines(node, width);
+		const rows = nodeMonitorLines(node, width, needsYouNodeIds);
 		if (index === 0) add([`Nodes: ${nodes.length}`, ...rows], 4, 2, true);
 		else add(rows, 14, 1, true);
 	}

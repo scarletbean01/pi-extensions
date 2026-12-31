@@ -11,6 +11,7 @@ import { resolveFactoryStatePath, type DaemonStatusInfo, type DaemonTakeoverFail
 import { type Inspection, type ReleasedFactoryRun } from "./operations.ts";
 import { validateToken } from "./storage.ts";
 import { buildQueueView, deriveRunOutcome, formatQueueTable, type QueueView } from "./queue.ts";
+import { type ResolvedNodeObservation } from "./viewer/attempt-resolution.ts";
 import { liveSnapshot } from "./viewer/live.ts";
 import { queueSnapshot } from "./viewer/queue.ts";
 import { projectViewerDeletion, sanitizeOperatorText, type ViewerDeletionSummary } from "./viewer/sanitize.ts";
@@ -18,12 +19,37 @@ import { createViewerReader } from "./viewer/server.ts";
 import { factoryAttention, factorySummary, unavailableSummary, type FactorySummary, type SharedAttentionItem, type SharedAttentionSummary } from "./viewer/summary.ts";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SAFE_COMMAND_TOKEN = /^[A-Za-z0-9._:-]{1,128}$/;
 
 export type ViewerReader = ReturnType<typeof createViewerReader>;
 export type LiveSnapshotResult = ReturnType<typeof liveSnapshot>;
 export type LiveGraphResult = LiveSnapshotResult["graph"];
 export type LiveGraphNode = Extract<LiveGraphResult, { evidence: "available" }>["nodes"][number];
-export type AttentionSummary = SharedAttentionSummary;
+
+export interface StatusAttentionItem extends SharedAttentionItem {
+	nodeId?: string;
+	question?: string;
+	respondCommand?: string;
+	whereToLook?: string;
+}
+
+export interface StatusAttentionSummary {
+	deleted: boolean;
+	readable: boolean;
+	total: number;
+	items: StatusAttentionItem[];
+}
+
+export interface StatusNeedsYouItem {
+	node_id?: string;
+	reason: string;
+	request_id?: string;
+	question?: string;
+	respond_command?: string;
+	where_to_look?: string;
+}
+
+export type AttentionSummary = StatusAttentionSummary;
 export type FactoryManagement = "managed" | "unmanaged" | null;
 
 export interface LastRunSummary {
@@ -57,6 +83,8 @@ export interface StatusFactoryRow {
 	current_version: string;
 	management: FactoryManagement;
 	stopped: boolean | null;
+	needs_you: boolean;
+	needs_you_reason?: string;
 	uncertain: boolean;
 	uncertainty: string[];
 	control_error: string | null;
@@ -128,6 +156,8 @@ export interface StatusDetailResult {
 	evidence?: "unavailable";
 	status?: "uncertain";
 	damaged?: true;
+	needs_you: boolean;
+	needs_you_items: StatusNeedsYouItem[];
 	uncertain: boolean;
 	uncertainty: string[];
 	summary: FactorySummary | null;
@@ -169,13 +199,42 @@ function isAbsentValue(value: unknown): value is { absence: string; explanation:
 	return Boolean(value && typeof value === "object" && "absence" in value && "explanation" in value);
 }
 
-function collectNodeEvidenceErrors(live: LiveSnapshotResult): string[] {
+function isNodeEvidenceError(node: LiveGraphNode, obs?: ResolvedNodeObservation): boolean {
+	if (isAbsentValue(node.current_attempt.attempt_id)) return true;
+	if (obs) {
+		if (obs.corrupt_or_unverified || obs.handoff_error || Boolean(obs.evidence_problem)) return true;
+		if (node.status === "needs_attention" && obs.has_result && obs.finalized) return false;
+		return node.status_text === "Uncertain" || node.current_attempt.status_text === "Uncertain";
+	}
+	return node.status_text === "Uncertain" || node.current_attempt.status_text === "Uncertain";
+}
+
+function isNeedsYouNode(node: LiveGraphNode, obs?: ResolvedNodeObservation): boolean {
+	if (isNodeEvidenceError(node, obs)) return false;
+	return node.status === "needs_attention";
+}
+
+function buildRespondCommand(factoryId: string, requestId: string): string | undefined {
+	if (!UUID_PATTERN.test(factoryId)) return undefined;
+	if (!SAFE_COMMAND_TOKEN.test(requestId)) return undefined;
+	return `pi-factory respond ${factoryId} ${requestId}`;
+}
+
+function buildWhereToLook(factoryId: string, reference: string | undefined): string {
+	if (reference && SAFE_COMMAND_TOKEN.test(reference)) {
+		return `/factory requests ${factoryId} or /factory receipt ${factoryId} ${reference} in Pi`;
+	}
+	return `/factory requests ${factoryId} or /factory inspect ${factoryId} in Pi`;
+}
+
+function collectNodeEvidenceErrors(
+	live: LiveSnapshotResult,
+	observations?: ReadonlyMap<string, ResolvedNodeObservation>,
+): string[] {
 	if (live.graph.evidence !== "available") return [];
 	const errors: string[] = [];
 	for (const node of live.graph.nodes) {
-		const missingAttemptId = isAbsentValue(node.current_attempt.attempt_id);
-		const markedUncertain = node.status_text === "Uncertain" || node.current_attempt.status_text === "Uncertain";
-		if (missingAttemptId || markedUncertain) {
+		if (isNodeEvidenceError(node, observations?.get(node.id))) {
 			const detail = node.reason
 				?? (isAbsentValue(node.current_attempt.attempt_id)
 					? node.current_attempt.attempt_id.explanation
@@ -265,6 +324,8 @@ interface SharedFactoryEvidence {
 	pendingRequests: StatusPendingRequest[];
 	requestErrors: string[];
 	nodeErrors: string[];
+	needsYou: boolean;
+	needsYouItems: StatusNeedsYouItem[];
 	uncertainty: string[];
 	uncertain: boolean;
 }
@@ -399,31 +460,255 @@ export function deriveLastRun(
 	return null;
 }
 
+function enrichNeedsYouAndAttention(params: {
+	factoryId: string;
+	inspection: Inspection;
+	live: LiveSnapshotResult;
+	liveRunAttemptId: string | null;
+	lastRun: LastRunValue;
+	observations?: ReadonlyMap<string, ResolvedNodeObservation>;
+	pendingRequests: readonly StatusPendingRequest[];
+	requestErrors: readonly string[];
+	nodeErrors: readonly string[];
+	queueUncertainty: readonly string[];
+	attention: SharedAttentionSummary | null;
+	summary: FactorySummary | null;
+}): {
+	attention: StatusAttentionSummary | null;
+	summary: FactorySummary | null;
+	needsYou: boolean;
+	needsYouItems: StatusNeedsYouItem[];
+} {
+	const {
+		factoryId,
+		inspection,
+		live,
+		liveRunAttemptId,
+		lastRun,
+		observations,
+		pendingRequests,
+		requestErrors,
+		nodeErrors,
+		queueUncertainty,
+		summary,
+	} = params;
+	const pendingById = new Map(pendingRequests.map(req => [req.request_id, req]));
+	const existingItems: StatusAttentionItem[] = params.attention
+		? params.attention.items.map(item => {
+			if (item.source !== "request" || item.requestState !== "awaiting_answer" || !item.requestId) {
+				return { ...item };
+			}
+			const req = pendingById.get(item.requestId);
+			if (!req) return { ...item };
+			const respondCommand = buildRespondCommand(factoryId, req.request_id);
+			return {
+				...item,
+				nodeId: req.node_id,
+				question: req.question,
+				...(respondCommand ? { respondCommand } : {}),
+			};
+		})
+		: [];
+
+	const awaitingRequests = existingItems.filter(
+		item => item.source === "request" && item.requestState === "awaiting_answer" && item.requestId && pendingById.has(item.requestId),
+	);
+	const requestByNodeAttempt = new Set<string>();
+	for (const req of pendingRequests) {
+		requestByNodeAttempt.add(`${req.attempt_id}\u0000${req.node_id}`);
+	}
+	const nonAwaitingRequestAttemptIds = new Set<string>();
+	for (const item of existingItems) {
+		if (item.source === "request" && item.requestState !== "awaiting_answer" && item.attemptId) {
+			nonAwaitingRequestAttemptIds.add(item.attemptId);
+		}
+	}
+
+	const inputIdForLiveAttempt = liveRunAttemptId
+		? inspection.attempts.find(a => a.attempt_id === liveRunAttemptId)?.input_id
+		: undefined;
+	const referenceForInput = (inputId: string | undefined): string | undefined =>
+		inputId ? inspection.queue.find(entry => entry.input_id === inputId)?.reference : undefined;
+
+	const needsYouItems: StatusNeedsYouItem[] = [];
+	const synthesizedAttention: StatusAttentionItem[] = [];
+	const coveredRequestIds = new Set<string>();
+	let liveRunHasNeedsYouNode = false;
+
+	if (live.graph.evidence === "available") {
+		for (const node of live.graph.nodes) {
+			const obs = observations?.get(node.id);
+			const exhaustedNeedsYou = isNeedsYouNode(node, obs);
+			const waitingForHuman = !isNodeEvidenceError(node, obs)
+				&& node.status === "waiting"
+				&& Boolean(node.current_attempt.waiting_for_human_since);
+			if (!exhaustedNeedsYou && !waitingForHuman) continue;
+			liveRunHasNeedsYouNode = true;
+			const matchingReqs = liveRunAttemptId
+				? pendingRequests.filter(req => req.attempt_id === liveRunAttemptId && req.node_id === node.id)
+				: [];
+			const awaitingMatch = matchingReqs.find(req =>
+				awaitingRequests.some(item => item.requestId === req.request_id),
+			);
+			const reason = node.reason ?? (waitingForHuman ? "Waiting for human direction." : "This node needs a person.");
+			if (awaitingMatch) {
+				coveredRequestIds.add(awaitingMatch.request_id);
+				const respondCommand = buildRespondCommand(factoryId, awaitingMatch.request_id);
+				needsYouItems.push({
+					node_id: node.id,
+					reason,
+					request_id: awaitingMatch.request_id,
+					question: awaitingMatch.question,
+					...(respondCommand ? { respond_command: respondCommand } : {}),
+				});
+				continue;
+			}
+			const hasNonAwaitingRequest = Boolean(liveRunAttemptId && requestByNodeAttempt.has(`${liveRunAttemptId}\u0000${node.id}`))
+				|| Boolean(liveRunAttemptId && nonAwaitingRequestAttemptIds.has(liveRunAttemptId));
+			if (hasNonAwaitingRequest) {
+				needsYouItems.push({ node_id: node.id, reason });
+				continue;
+			}
+			const reference = referenceForInput(inputIdForLiveAttempt);
+			const whereToLook = buildWhereToLook(factoryId, reference);
+			needsYouItems.push({
+				node_id: node.id,
+				reason,
+				where_to_look: whereToLook,
+			});
+			synthesizedAttention.push({
+				key: `needs_you:${liveRunAttemptId ?? "live"}:${node.id}`,
+				tier: "person",
+				source: "needs_you",
+				view: "needs-you",
+				nodeId: node.id,
+				reason,
+				whereToLook,
+				...(reference ? { reference, linkReference: reference } : {}),
+				...(inputIdForLiveAttempt ? { inputId: inputIdForLiveAttempt } : {}),
+				...(liveRunAttemptId ? { attemptId: liveRunAttemptId } : {}),
+			});
+		}
+	}
+
+	for (const item of awaitingRequests) {
+		const req = pendingById.get(item.requestId!);
+		if (!req || coveredRequestIds.has(req.request_id)) continue;
+		const respondCommand = buildRespondCommand(factoryId, req.request_id);
+		needsYouItems.push({
+			node_id: req.node_id,
+			reason: req.reason || req.question,
+			request_id: req.request_id,
+			question: req.question,
+			...(respondCommand ? { respond_command: respondCommand } : {}),
+		});
+	}
+
+	const isClearedLiveRun = isLastRunSummary(lastRun) && lastRun.state === "cleared" && lastRun.attempt_id === liveRunAttemptId;
+	const hasSettledNeedsYou = !liveRunHasNeedsYouNode
+		&& live.state === "ended"
+		&& "outcome" in live
+		&& live.outcome === "needs_attention"
+		&& !isClearedLiveRun
+		&& requestErrors.length === 0
+		&& nodeErrors.length === 0
+		&& queueUncertainty.length === 0;
+	if (hasSettledNeedsYou && awaitingRequests.length === 0) {
+		const reference = referenceForInput(inputIdForLiveAttempt)
+			?? (isLastRunSummary(lastRun) ? lastRun.reference : undefined);
+		const whereToLook = buildWhereToLook(factoryId, reference);
+		const reason = live.reason || "Run ended with outcome needs_attention.";
+		needsYouItems.push({
+			reason,
+			where_to_look: whereToLook,
+		});
+		synthesizedAttention.push({
+			key: `needs_you:${liveRunAttemptId ?? (isLastRunSummary(lastRun) ? lastRun.attempt_id : "ended")}`,
+			tier: "person",
+			source: "needs_you",
+			view: "needs-you",
+			reason,
+			whereToLook,
+			...(reference ? { reference, linkReference: reference } : {}),
+			...(inputIdForLiveAttempt ? { inputId: inputIdForLiveAttempt } : isLastRunSummary(lastRun) ? { inputId: lastRun.input_id } : {}),
+			...(liveRunAttemptId ? { attemptId: liveRunAttemptId } : isLastRunSummary(lastRun) ? { attemptId: lastRun.attempt_id } : {}),
+		});
+	}
+
+	const attention: StatusAttentionSummary | null = params.attention
+		? (() => {
+			if (synthesizedAttention.length === 0) {
+				return { ...params.attention, items: existingItems };
+			}
+			return {
+				...params.attention,
+				total: params.attention.total + synthesizedAttention.length,
+				items: [...synthesizedAttention, ...existingItems],
+			};
+		})()
+		: (synthesizedAttention.length > 0 && !inspection.deleted
+			? {
+				deleted: false,
+				readable: true,
+				total: synthesizedAttention.length,
+				items: synthesizedAttention,
+			}
+			: null);
+
+	const nextSummary: FactorySummary | null = summary && summary.evidence === "available" && synthesizedAttention.length > 0
+		? { ...summary, attention_count: summary.attention_count + synthesizedAttention.length }
+		: summary;
+
+	return {
+		attention,
+		summary: nextSummary,
+		needsYou: needsYouItems.length > 0,
+		needsYouItems,
+	};
+}
+
 function collectFactoryEvidence(reader: ViewerReader, factoryId: string): SharedFactoryEvidence {
 	const { blockedPaths } = reader;
 	const { inspection, releases } = reader.inspectLive(factoryId);
 	const queue = buildQueueView(inspection, false);
-	const live = liveSnapshot(inspection, releases, blockedPaths);
+	let runObservations: ReadonlyMap<string, ResolvedNodeObservation> | undefined;
+	const live = liveSnapshot(inspection, releases, blockedPaths, resolved => {
+		runObservations = resolved.observations;
+	});
 	const viewerQueue = queueSnapshot(inspection, factoryId, "all", blockedPaths);
-	let attention: AttentionSummary | null = null;
+	let rawAttention: SharedAttentionSummary | null = null;
 	try {
-		attention = factoryAttention(live, viewerQueue);
+		rawAttention = factoryAttention(live, viewerQueue);
 	} catch {
-		attention = null;
+		rawAttention = null;
 	}
-	let summary: FactorySummary | null = null;
+	let rawSummary: FactorySummary | null = null;
 	if (!inspection.deleted) {
 		try {
-			summary = factorySummary(inspection, releases, factoryId, blockedPaths);
+			rawSummary = factorySummary(inspection, releases, factoryId, blockedPaths);
 		} catch (error) {
 			const msg = error instanceof Error ? error.message : String(error);
-			summary = unavailableSummary(`This factory's summary could not be read: ${msg}`);
+			rawSummary = unavailableSummary(`This factory's summary could not be read: ${msg}`);
 		}
 	}
 	const liveRunAttemptId = liveRunAttemptIdOf(live);
 	const lastRun = deriveLastRun(inspection, live, releases);
 	const { pendingRequests, requestErrors } = readFactoryRequestsEvidence(reader, factoryId, inspection);
-	const nodeErrors = collectNodeEvidenceErrors(live);
+	const nodeErrors = collectNodeEvidenceErrors(live, runObservations);
+	const { attention, summary, needsYou, needsYouItems } = enrichNeedsYouAndAttention({
+		factoryId,
+		inspection,
+		live,
+		liveRunAttemptId,
+		lastRun,
+		observations: runObservations,
+		pendingRequests,
+		requestErrors,
+		nodeErrors,
+		queueUncertainty: queue.uncertainty,
+		attention: rawAttention,
+		summary: rawSummary,
+	});
 	const uncertainty = [...new Set([
 		...queue.uncertainty,
 		...(live.state === "uncertain" ? [live.reason] : []),
@@ -447,6 +732,8 @@ function collectFactoryEvidence(reader: ViewerReader, factoryId: string): Shared
 		pendingRequests,
 		requestErrors,
 		nodeErrors,
+		needsYou,
+		needsYouItems,
 		uncertainty,
 		uncertain,
 	};
@@ -534,12 +821,19 @@ export function readFactoryStatusList(reader: ViewerReader, daemon?: DaemonStatu
 			const controlError = ev.inspection.control_error ?? null;
 			const currentError = ev.inspection.current_error ?? null;
 			const summary = ev.summary ?? unavailableSummary("This factory's summary could not be read.");
+			const firstNeedsYou = ev.needsYouItems[0];
+			const needsYouText = firstNeedsYou?.question ?? firstNeedsYou?.reason;
+			const needsYouReason = firstNeedsYou && needsYouText
+				? (firstNeedsYou.node_id ? `${firstNeedsYou.node_id}: ${needsYouText}` : needsYouText)
+				: undefined;
 			factories.push({
 				factory_id: entry.factory_id,
 				name: entry.name,
 				current_version: currentError ? "version uncertain" : entry.current_version,
 				management: ev.inspection.factory.management,
 				stopped: ev.inspection.stopped ?? null,
+				needs_you: ev.needsYou,
+				...(needsYouReason ? { needs_you_reason: needsYouReason } : {}),
 				uncertain: ev.uncertain,
 				uncertainty: ev.uncertainty,
 				control_error: controlError,
@@ -557,6 +851,7 @@ export function readFactoryStatusList(reader: ViewerReader, daemon?: DaemonStatu
 				current_version: entry.current_version,
 				management: entry.management,
 				stopped: null,
+				needs_you: false,
 				uncertain: true,
 				uncertainty: [explanation],
 				control_error: null,
@@ -593,6 +888,8 @@ function damagedDetailResult(
 		evidence: "unavailable",
 		status: "uncertain",
 		damaged: true,
+		needs_you: false,
+		needs_you_items: [],
 		uncertain: true,
 		uncertainty: [entry.explanation],
 		summary: null,
@@ -753,6 +1050,8 @@ export function readFactoryStatusDetail(reader: ViewerReader, rawTarget: string,
 		},
 		state: ev.live.state,
 		reason: ev.live.reason,
+		needs_you: ev.needsYou,
+		needs_you_items: ev.needsYouItems,
 		uncertain: ev.uncertain,
 		uncertainty: ev.uncertainty,
 		summary: ev.summary,
@@ -858,8 +1157,12 @@ function formatManagementLabel(management: FactoryManagement): string {
 	return management ?? "unknown";
 }
 
-export function formatNodeLine(node: LiveGraphNode): string {
-	const state = node.parked ? "parked" : node.status;
+export function formatNodeLine(node: LiveGraphNode, needsYouNodeIds?: ReadonlySet<string>): string {
+	const state = node.parked
+		? "parked"
+		: needsYouNodeIds?.has(node.id) && (node.status === "needs_attention" || node.status === "waiting")
+			? "needs you"
+			: node.status;
 	const extras: string[] = [];
 	if (node.kind && node.kind !== "agent") extras.push(node.kind);
 	if (node.ladder) {
@@ -953,7 +1256,10 @@ export function formatFactoryStateLabel(row: StatusFactoryRow): string {
 			label = `ended (${word}${restartSuffix})`;
 		}
 	}
-	return row.uncertain && state !== "uncertain" ? `${label} [uncertain]` : label;
+	const tags: string[] = [];
+	if (row.needs_you) tags.push("[needs you]");
+	if (row.uncertain && state !== "uncertain") tags.push("[uncertain]");
+	return tags.length > 0 ? `${label} ${tags.join(" ")}` : label;
 }
 
 function formatTakeoverFailureLine(failure: DaemonTakeoverFailure): string {
@@ -1012,7 +1318,9 @@ export function formatStatusList(result: StatusListResult, options: { all?: bool
 			? row.uncertainty.join("; ")
 			: row.summary.evidence === "unavailable"
 				? row.summary.explanation
-				: row.summary.reason ?? "";
+				: row.needs_you_reason
+					? row.needs_you_reason
+					: row.summary.reason ?? "";
 		const note = noteText ? ` — ${stripTerminalControl(noteText)}` : "";
 		lines.push(`${stripTerminalControl(row.name)} (${row.factory_id})  ${stripTerminalControl(row.current_version)}  ${mgmt}  ${stateLabel}${lastRunLabel}  ${queueLabel}  ${attnLabel}${note}`);
 	}
@@ -1026,7 +1334,7 @@ export function formatStatusList(result: StatusListResult, options: { all?: bool
 	return lines.join("\n");
 }
 
-function formatAttentionItem(item: SharedAttentionItem): string {
+function formatAttentionItem(item: StatusAttentionItem): string {
 	const refs: string[] = [];
 	if (item.requestId) refs.push(`request=${stripTerminalControl(item.requestId)}`);
 	if (item.proposalId) refs.push(`proposal=${stripTerminalControl(item.proposalId)}`);
@@ -1043,8 +1351,18 @@ function formatAttentionItem(item: SharedAttentionItem): string {
 			return `  - Blocked head: ${refPrefix}(${kind}${reason})${suffix}`;
 		}
 		case "request": {
+			if (item.requestState === "awaiting_answer" && item.nodeId && item.question) {
+				const cmd = item.respondCommand ? ` — respond: ${stripTerminalControl(item.respondCommand)}` : "";
+				return `  - ${stripTerminalControl(item.nodeId)} needs you: ${stripTerminalControl(item.question)}${cmd}${suffix}`;
+			}
 			const st = item.requestState ? stripTerminalControl(item.requestState) : "awaiting_answer";
 			return `  - Direction request (${st})${suffix}`;
+		}
+		case "needs_you": {
+			const who = item.nodeId ? `${stripTerminalControl(item.nodeId)} needs you` : "Needs you";
+			const why = item.reason ? `: ${stripTerminalControl(item.reason)}` : "";
+			const where = item.whereToLook ? `. Look in ${stripTerminalControl(item.whereToLook)}` : "";
+			return `  - ${who}${why} (no pending request)${where}${suffix}`;
 		}
 		case "proposal":
 			return `  - Constraint proposal awaiting review${suffix}`;
@@ -1109,7 +1427,11 @@ export function formatStatusDetail(detail: StatusDetailResult, width = 100): str
 			: formatManagementLabel(f.management);
 	const stopped = f.stopped === true ? "stopped" : f.stopped === false ? "active" : "unknown";
 	const rawState = stripTerminalControl(detail.state);
-	const stateLabel = detail.uncertain && detail.state !== "uncertain" ? `${rawState} [uncertain]` : rawState;
+	const stateTags: string[] = [];
+	if (detail.needs_you) stateTags.push("[needs you]");
+	if (detail.uncertain && detail.state !== "uncertain") stateTags.push("[uncertain]");
+	const stateLabel = stateTags.length > 0 ? `${rawState} ${stateTags.join(" ")}` : rawState;
+	const needsYouNodeIds = new Set(detail.needs_you_items.flatMap(item => item.node_id ? [item.node_id] : []));
 	const lines: string[] = [
 		...(detail.daemon ? [formatDaemonStatusLine(detail.daemon)] : []),
 		...formatTakeoverFailureLines(detail.daemon, f.factory_id),
@@ -1136,7 +1458,7 @@ export function formatStatusDetail(detail: StatusDetailResult, width = 100): str
 			}
 		}
 		if (detail.nodes.length > 0) {
-			lines.push("", "Nodes:", ...detail.nodes.map(formatNodeLine));
+			lines.push("", "Nodes:", ...detail.nodes.map(node => formatNodeLine(node, needsYouNodeIds)));
 		}
 	} else {
 		const label = detail.graph.evidence === "unavailable" ? "evidence unavailable" : "not applicable";
