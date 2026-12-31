@@ -137,7 +137,7 @@ The Overview's second column lists **Attention items** (GLOSSARY: one thing that
   | Item | Hint | Source |
   | --- | --- | --- |
   | Head blocked as `unmanaged` or `stopped` | `/factory resume <factory>`; the card also says `/factory takeover` is the documented alternative for an unmanaged factory, and that a stopped factory should be resumed only if launches should continue | `docs/factory-guide.md` (head blocking kinds: "`/factory resume` or `/factory takeover`", "`/factory resume` clears it") |
-  | Head blocked for any other reason | `/factory inspect <factory>`, with the note that no single command fixes it and the managing Pi session decides | `docs/factory-guide.md` section 4, `docs/factory-controls.md` |
+  | Head blocked for any other reason | `/factory inspect <factory>`, with the note that no single command fixes it; for a daemon-managed factory, start with `pi-factory status <factory>` | `docs/factory-guide.md` section 4, `docs/factory-controls.md` |
   | Request awaiting an answer | `/factory respond <factory> <request-id>` (`/factory requests <factory>` when the id is not a safe token) | `docs/factory-direction.md`, `docs/factory-guide.md`; `bootstrap.ts` refuses `respond` unless the request is pending |
   | Request with a saved, unconsumed answer | `/factory wake <factory> <request-id>` (resends the wake-up only; usage `bootstrap.ts` `/factory wake <factory> <request-id>`) | `docs/factory-guide.md` ("Waking an unconsumed response") |
   | Uncertain request | `/factory requests <factory>` | `docs/factory-guide.md`, `docs/factory-direction.md` |
@@ -149,7 +149,7 @@ The Overview's second column lists **Attention items** (GLOSSARY: one thing that
   | Failed or partial result | `/factory receipt <factory> <reference>` (`/factory queue <factory> --all` when unsafe) | `docs/factory-guide.md`, `docs/factory-submission.md` |
   | Notice | `/factory inspect <factory>` | `docs/factory-controls.md` |
 
-  Human direction requests are answered in the managing Pi session (`/factory respond` is interactive and managing-session only; agents have no tool to answer), so the viewer only points at it.
+  The viewer only offers a Pi command hint; it never answers a Direction request. Use `/factory respond` when Pi manages the factory, or [`pi-factory respond`](factory-direction.md) when the daemon manages it.
 - **Copy control.** A native `<button type="button">` ("Copy command", accessible name `Copy command: <command>`), so Enter and Space work without script. It uses `navigator.clipboard.writeText` (no inline script, no external request, so the strict CSP is unchanged) and says `Copied` in a polite live region that clears itself after three seconds. When the clipboard is unavailable or refuses, it selects the command text and says `Could not copy. Select the command text and copy it yourself.`; the command is always plain selectable `<code>`.
 - **In place.** Each card is keyed (`blocked:<input>`, `request:<id>`, `proposal:<id>`, `failed:<attempt>`, `result:<input>`, `notice:uncertain`). A poll reuses a card whose content did not change, rebuilds only a card that changed (keeping its Details open if the operator opened it), and rewrites the list only when the order changed, so keyboard focus on a copy button and open disclosures survive.
 - **Not covered.** Nothing here says how the cards look. Reading them at `1280px` and `390px`, contrast, keyboard use and a real clipboard copy are **NOT YET RUN** in a browser (see the manual checks).
@@ -387,7 +387,7 @@ Artifact-path matching collects normalized literal, trailing-separator-stripped,
 - **Upstream Inspect failure ageing/cap and request wording:** Inspect's own `attention_summary` never ages out or caps settled `failed_run` items (only the Overview's Attention list applies the five-result window). On the Overview, Direction requests and exhaustion requests both read `"A request is waiting for your answer"`.
 - **No dark mode:** `style.css` defines no `prefers-color-scheme` rule, so dark-mode contrast checks are N/A (light mode only).
 - **Typecheck UNVERIFIED on this machine:** `node bootstrap/run-tests.ts typecheck` reports `UNVERIFIED` without valid Pi TypeScript declarations at `/usr/lib/pi` (or `PI_BOOTSTRAP_TYPECHECK_PI_ROOT`).
-- **No historical run graph browser or action controls:** Graph shows only the active or most recent observed run; all factory actions stay in Pi.
+- **No historical run graph browser or action controls:** Graph shows only the active or most recent observed run. Operate the factory from Pi or the [daemon CLI](factory-guide.md#pi-factory-command-reference), depending on who manages it.
 
 ---
 

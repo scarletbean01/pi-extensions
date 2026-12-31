@@ -485,7 +485,7 @@ Folder: `factory/`
 | [viewer-command.ts](factory/viewer-command.ts) | `/factory viewer`: start, stop and status of the detached server |
 | [viewer/cli.ts](factory/viewer/cli.ts) | Entry point of the viewer process |
 | [viewer/server.ts](factory/viewer/server.ts) | Loopback-only, GET-only HTTP server |
-| [cli.ts](factory/cli.ts) | Entry point of the plain-Node `pi-factory` CLI (`status`, `serve`, `add`, `submit`; invoked by the root `pi-factory` wrapper) |
+| [cli.ts](factory/cli.ts) | Entry point of the plain-Node [`pi-factory` CLI](docs/factory-guide.md#pi-factory-command-reference), invoked by the root `pi-factory` wrapper |
 | [daemon.ts](factory/daemon.ts) | Daemon control socket server/client, protocol framing, lockfile, `pi --mode rpc` wrapper, confirmation prompt, and worker-session guard |
 | [status.ts](factory/status.ts) | Read-only terminal status projection and formatter reusing viewer snapshot, queue table, and Run graph renderers |
 

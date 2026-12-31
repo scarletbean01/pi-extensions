@@ -10,9 +10,10 @@ Run these checks against an **isolated temporary store** (never against `~/.pi/a
 TMP_STORE=$(mktemp -d /tmp/fd-manual-XXXXXX)
 ```
 
-2. Start an interactive Pi session inside Herdr (`HERDR_ENV=1`, `HERDR_PANE_ID`, trusted project) with the state and coordination **directories** pointed at `$TMP_STORE` (`PI_FACTORY_STATE_DIR` and `PI_BOOTSTRAP_STATE_DIR` are directory paths; `/factory` commands read `<dir>/factories.sqlite` and ignore `FACTORY_STATE_PATH`):
+2. Start an interactive Pi session inside Herdr (`HERDR_ENV=1`, `HERDR_PANE_ID`, trusted project) with the state and coordination **directories** pointed at `$TMP_STORE` (`PI_FACTORY_STATE_DIR` and `PI_BOOTSTRAP_STATE_DIR` are directory paths; unset `FACTORY_STATE_PATH` so `/factory` commands use `<dir>/factories.sqlite`):
 
 ```sh
+unset FACTORY_STATE_PATH
 PI_FACTORY_STATE_DIR="$TMP_STORE" \
 PI_BOOTSTRAP_STATE_DIR="$TMP_STORE" \
 PI_FACTORY_COORDINATION_DIR="$TMP_STORE" \

@@ -18,7 +18,7 @@ The factory perimeter needs a way to turn an external issue, pull request, or fa
 
 ## Considered options
 
-- **Thin external CLI scripts (the P4 sketch).** Rejected: admission is human-only and interactive, so an external script would need a new mutation channel, and the in-process **Provider adapter** already exists.
+- **Thin external CLI scripts (the P4 sketch).** Rejected for intake and export: these use the in-process **Provider adapter** and interactive confirmations. [ADR 0021](0021-a-daemon-and-cli-manage-factories.md) supersedes the original human-only admission assumption and adds general CLI submission, not CLI intake or export.
 - **Dedicated boundary Nodes attached to a Factory definition version.** Rejected: intake happens before a run exists and export after settlement, so neither fits inside a Run graph.
 - **Polling or webhook intake.** Rejected for revision 1: it makes unattended admission possible and conflicts with the no-unattended-autofix guardrail.
 - **Provenance in new `factory_inputs` columns.** Rejected: brief header plus reference prefix answers every lookup without a schema change.

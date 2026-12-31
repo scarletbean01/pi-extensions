@@ -15,7 +15,7 @@ Terminology follows [`GLOSSARY.md`](../GLOSSARY.md) (**Persona**, **Agent**, **S
 
 Mapped onto the Orientation Map's six-level progression (Level 0 single session → Level 1 `/batch` → Level 2 Agent Teams → Level 3 Dynamic Workflows → Level 4 Plan-Validate-Execute Pipeline → Level 5 third-party orchestrators → Level 6 closed commercial factories such as Factory.ai, Maleus, Blitzy, and Devin):
 
-**Bootstrap Software Factory is a local-first, self-hosted persistent DAG control plane bridging Level 4 and Level 5.** Rather than chasing Level 6 cloud-platform breadth, it solves the exact governance gap the Orientation Map identifies as the primary reason teams buy closed platforms — *durable auditability, deterministic merge/routing gates, bounded stop-the-line budgets, and non-LLM human approval controls* — while running directly on local Pi sessions over `herdr` or `hc` ([ADR 0004](adr/0004-nodes-launch-through-a-host-seam.md)).
+**Bootstrap Software Factory is a local-first, self-hosted persistent DAG control plane bridging Level 4 and Level 5.** Rather than chasing Level 6 cloud-platform breadth, it solves the exact governance gap the Orientation Map identifies as the primary reason teams buy closed platforms — *durable auditability, deterministic merge/routing gates, bounded stop-the-line budgets, and non-LLM human approval controls* — while running locally through Pi over `herdr` or `hc` ([ADR 0004](adr/0004-nodes-launch-through-a-host-seam.md)), with unattended management available through the [Factory daemon](adr/0021-a-daemon-and-cli-manage-factories.md).
 
 ### Core Architectural Thesis
 
