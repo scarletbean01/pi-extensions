@@ -4,7 +4,7 @@
 
 **Blocked by:** 08
 
-**Status:** ready-for-review
+**Status:** done
 
 - [x] When the current version was not published by `apply` and differs from the file, `apply` publishes nothing, shows the difference and exits non-zero.
 - [x] A version made by `update` or `restore` counts as tuning, and so does the current version of a factory first published by hand.
