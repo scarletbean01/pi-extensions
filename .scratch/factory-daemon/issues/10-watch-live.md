@@ -4,7 +4,7 @@
 
 **Blocked by:** 01. The daemon-down indicator needs 02.
 
-**Status:** ready-for-review
+**Status:** done
 
 - [x] It refreshes every 3 seconds, and `--interval` changes that.
 - [x] With no name it summarises every factory; with a name it shows queue, Run graph, node statuses and pending items.
