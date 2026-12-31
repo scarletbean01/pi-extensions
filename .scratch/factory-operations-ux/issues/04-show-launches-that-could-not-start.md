@@ -4,11 +4,19 @@
 
 **Blocked by:** None (can start immediately).
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] With the fake `hc` made to fail preflight, a submitted input leaves `status` and `status <factory>` showing that the launch could not start, with the cause, bounded and scrubbed.
-- [ ] `monitor` shows the same.
-- [ ] The message disappears once a later advance succeeds.
-- [ ] It is shown only for the factory that had the error.
-- [ ] With the daemon down, no stale error is shown.
-- [ ] `status --json` carries the same facts.
+- [x] With the fake `hc` made to fail preflight, a submitted input leaves `status` and `status <factory>` showing that the launch could not start, with the cause, bounded and scrubbed.
+- [x] `monitor` shows the same.
+- [x] The message disappears once a later advance succeeds.
+- [x] It is shown only for the factory that had the error.
+- [x] With the daemon down, no stale error is shown.
+- [x] `status --json` carries the same facts.
+
+## Evidence
+
+Review 2 CLEAN; final commit `338aa4dfa884cb38b89a8fe2677be06c344a16dd`. Default deterministic suite: 3161 passed, 0 failed, 5 skipped; strict typecheck and `git diff --check` passed.
+
+## Follow-ups
+
+Record minor findings in `BUGS.md` later. Real `hc`/Herdr host, systemd service, and real terminal window were not verified; opt-in live tests were skipped.
