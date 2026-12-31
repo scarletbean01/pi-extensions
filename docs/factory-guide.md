@@ -62,7 +62,7 @@ Run `./pi-factory serve` (or `pi-factory serve` if installed). It needs no syste
 
 ## `pi-factory` command reference
 
-`pi-factory --help` prints usage. A `<factory>` is an exact, case-sensitive name or a factory UUID. Commands that control work require a running daemon and its management authority; `add` and `apply` have separate ownership rules. `install` and `uninstall` do not require a daemon.
+`pi-factory --help` prints usage. A `<factory>` is an exact, case-sensitive name or a factory UUID. Commands that control work require a running daemon and its management authority; `add` and `apply` have separate ownership rules. `install`, `uninstall`, and `viewer` do not require a daemon.
 
 | Subcommand | What it does | Confirmation |
 | --- | --- | --- |
@@ -75,6 +75,7 @@ Run `./pi-factory serve` (or `pi-factory serve` if installed). It needs no syste
 | `submit <factory> [reference] [--file <path>] [--reference <ref>] [--json]` | Accept a brief and return a [receipt](factory-submission.md). Choose the positional reference or `--reference`, not both. | None; submitting the brief is the action. |
 | `status [<factory>] [--json] [--all]` | Print a read-only snapshot once. Without a target, list all active factories; `--all` also shows deleted ones. | None |
 | `monitor [<factory>] [--interval <seconds>] [--all]` | Refresh the read-only view in a terminal; `--all` is for the list view only, as with `status`. | None |
+| `viewer [status \| stop]` | Start the standalone [Factory Web Viewer](factory-web-viewer.md#starting-and-stopping-from-the-cli-pi-factory-viewer) detached on loopback (or reuse the running viewer and print its URL), report whether it is running, or stop it. Requires no daemon. | None |
 | `stop <factory> [--yes]` | Fence new admissions and launches without cancelling active work or changing queued work, holds or pending requests. | Yes |
 | `resume <factory>` | Clear the stop fence. Does not claim management; use `add` first for an unmanaged factory. | None |
 | `cancel <factory> [--yes]` | Request cancellation of the active released run. Check `status <factory>` for progress; acceptance isn't proof that it ended. | Yes |

@@ -1694,3 +1694,101 @@ test("pi-factory viewer manages detached viewer, shares store and runtime record
 	assert.equal(existsSync(browserMarker), false, "viewer must never open a browser");
 	assert.deepEqual(listViewerCliPids(fx.root).filter(p => !beforePids.has(p)), []);
 });
+
+test("viewer started from one checkout is seen, reused, and stopped from another checkout without orphaning, and invalid entry_path records fail closed", async t => {
+	const fx = setupFixture(t, { separateDirs: true });
+	const beforePids = new Set(listViewerCliPids(fx.root));
+	const viewerBody = `import { createServer } from "node:http";
+	const s = createServer((req, res) => {
+		if (req.url === "/api/factories") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ factories: [], deleted: [], damaged: [] }));
+			return;
+		}
+		res.writeHead(404).end();
+	});
+	s.listen(0, "127.0.0.1", () => {
+		console.log("Factory Viewer: http://127.0.0.1:" + s.address().port);
+	});
+	process.on("SIGTERM", () => process.exit(0));`;
+	const checkoutA = createMockViewerExtension(fx.root, "checkout-a", viewerBody);
+	const checkoutB = createMockViewerExtension(fx.root, "checkout-b", viewerBody);
+	const entryA = join(checkoutA, "factory", "viewer", "cli.ts");
+	assert.notEqual(checkoutA, checkoutB);
+
+	// 1. Start from checkout A; verify entry_path is persisted in the shared record.
+	const startedA = await startFactoryViewer({ extensionDir: checkoutA, env: process.env, home: fx.home });
+	assert.equal(startedA.action, "started");
+	assert.equal(startedA.record.entry_path, entryA);
+	fx.trackPid(startedA.record.pid, startedA.record.start_time);
+
+	// 2. Status from checkout B sees checkout A's live viewer (not stale).
+	const statusB = await getFactoryViewerStatus({ extensionDir: checkoutB, env: process.env, home: fx.home });
+	assert.equal(statusB.running, true);
+	if (statusB.running && statusB.state === "running") {
+		assert.equal(statusB.record.pid, startedA.record.pid);
+		assert.equal(statusB.record.url, startedA.record.url);
+		assert.equal(statusB.healthy, true);
+	}
+
+	// 3. Start from checkout B reuses checkout A's viewer instead of spawning a second one.
+	const reusedB = await startFactoryViewer({ extensionDir: checkoutB, env: process.env, home: fx.home });
+	assert.equal(reusedB.action, "reused");
+	assert.equal(reusedB.record.pid, startedA.record.pid);
+	assert.equal(reusedB.record.url, startedA.record.url);
+
+	// 4. UID mismatch is still rejected even with a valid recorded entry_path.
+	const wrongUidStatus = await getFactoryViewerStatus(
+		{ extensionDir: checkoutB, env: process.env, home: fx.home },
+		{ currentUid: () => 1000, readProcUid: () => ({ ruid: 1001, euid: 1001 }) },
+	);
+	assert.equal(wrongUidStatus.running, false);
+
+	// 5. Stop from checkout B stops checkout A's live viewer cleanly and removes the record.
+	const stoppedB = await stopFactoryViewer({ extensionDir: checkoutB, env: process.env, home: fx.home });
+	assert.equal(stoppedB.stopped, true);
+	if (stoppedB.stopped) assert.equal(stoppedB.pid, startedA.record.pid);
+	await assertPidDead(startedA.record.pid);
+	assert.equal(existsSync(fx.recordPath), false);
+
+	// 6. Forged/invalid entry_path values (non-viewer script, traversal, relative path) never signal or probe an unrelated PID.
+	const spy = await startSpyServer();
+	const sleeper = spawn("sleep", ["60"], { stdio: "ignore" });
+	const sleeperIdentity = directionProcess(sleeper.pid!);
+	t.after(async () => {
+		await spy.close();
+		await stopVerifiedPid(sleeper.pid!, sleeperIdentity.start);
+	});
+	const badEntries = [
+		"/bin/sleep",
+		join(fx.root, "other.ts"),
+		"factory/viewer/cli.ts",
+		`${fx.root}/../checkout-a/factory/viewer/cli.ts`,
+		entryA, // valid suffix, but sleeper cmdline does not match
+	];
+	for (const entry_path of badEntries) {
+		writeFileSync(fx.recordPath, JSON.stringify({
+			version: 1,
+			state: "running",
+			pid: sleeper.pid,
+			boot_id: sleeperIdentity.boot,
+			start_time: sleeperIdentity.start,
+			entry_path,
+			port: spy.port,
+			url: spy.url,
+			store_path: defaultFactoryStorePath(),
+			coordination_dir: resolve(fx.coordDir),
+			sessions_dir: resolve(fx.sessionsDir),
+			started_at: new Date().toISOString(),
+		}), { mode: 0o600 });
+
+		const st = await getFactoryViewerStatus({ extensionDir: checkoutB, env: process.env, home: fx.home });
+		assert.equal(st.running, false, `bad entry_path must be rejected: ${entry_path}`);
+		const stopped = await stopFactoryViewer({ extensionDir: checkoutB, env: process.env, home: fx.home });
+		assert.equal(stopped.stopped, false, `bad entry_path stop must not signal: ${entry_path}`);
+		assert.equal(isPidAlive(sleeper.pid!), true, `sleeper must remain alive for entry_path: ${entry_path}`);
+		assert.equal(spy.getHits(), 0, `spy must never be fetched for entry_path: ${entry_path}`);
+	}
+
+	assert.deepEqual(listViewerCliPids(fx.root).filter(p => !beforePids.has(p)), []);
+});

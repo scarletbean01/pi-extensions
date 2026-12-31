@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { piAgentDir, resolveNodeBinary } from "../bootstrap/bootstrap-utils.ts";
 import { directionProcess } from "../bootstrap/factory-requests.ts";
@@ -47,6 +47,7 @@ export interface ViewerStartingRecord extends ViewerTarget {
 	pid: number;
 	boot_id: string;
 	start_time: string;
+	entry_path?: string;
 	started_at: string;
 }
 
@@ -56,6 +57,7 @@ export interface ViewerRunningRecord extends ViewerTarget {
 	pid: number;
 	boot_id: string;
 	start_time: string;
+	entry_path?: string;
 	port: number;
 	url: string;
 	started_at: string;
@@ -226,6 +228,9 @@ function readViewerRecord(recordPath: string, deps?: ViewerCommandDeps): ReadRec
 	if (typeof parsed.start_time !== "string" || !/^\d+$/.test(parsed.start_time)) {
 		return { kind: "corrupt", reason: "invalid viewer record start_time" };
 	}
+	if (parsed.entry_path !== undefined && (typeof parsed.entry_path !== "string" || !isValidViewerEntryPath(parsed.entry_path))) {
+		return { kind: "corrupt", reason: "invalid viewer record entry_path" };
+	}
 	if (typeof parsed.store_path !== "string" || !parsed.store_path.trim()) {
 		return { kind: "corrupt", reason: "invalid viewer record store_path" };
 	}
@@ -243,6 +248,7 @@ function readViewerRecord(recordPath: string, deps?: ViewerCommandDeps): ReadRec
 		pid: parsed.pid,
 		boot_id: parsed.boot_id,
 		start_time: parsed.start_time,
+		...(parsed.entry_path !== undefined ? { entry_path: parsed.entry_path } : {}),
 		store_path: parsed.store_path,
 		coordination_dir: parsed.coordination_dir,
 		sessions_dir: parsed.sessions_dir,
@@ -272,6 +278,12 @@ function readViewerRecord(recordPath: string, deps?: ViewerCommandDeps): ReadRec
 	};
 }
 
+const VIEWER_CLI_SUFFIX = `${sep}factory${sep}viewer${sep}cli.ts`;
+
+function isValidViewerEntryPath(entryPath: string): boolean {
+	return isAbsolute(entryPath) && resolve(entryPath) === entryPath && entryPath.endsWith(VIEWER_CLI_SUFFIX);
+}
+
 function isMatchingCliArg(arg: string, expectedCliPath: string, expectedCliRealpath: string): boolean {
 	if (arg === expectedCliPath) return true;
 	if (resolve(arg) === expectedCliPath) return true;
@@ -285,7 +297,8 @@ function isMatchingCliArg(arg: string, expectedCliPath: string, expectedCliRealp
 /**
  * Verify that the recorded process is alive and matches our viewer identity.
  * On Linux, checks /proc/<pid>/stat (start_time + non-zombie), boot_id, /proc/<pid>/status Uid,
- * and /proc/<pid>/cmdline containing the resolved factory/viewer/cli.ts entry point.
+ * and /proc/<pid>/cmdline containing the recorded entry_path (or caller's factory/viewer/cli.ts
+ * for older records without entry_path).
  * On non-Linux platforms without /proc, falls back to PID/start_time/signal checks.
  */
 function verifyRecordedProcessAlive(
@@ -332,12 +345,13 @@ function verifyRecordedProcessAlive(
 		}
 		const rawCmdline = readFileSync(`/proc/${record.pid}/cmdline`, "utf8");
 		const args = rawCmdline.split("\0").filter(Boolean);
-		const expectedCliRealpath = canonicalPath(expectedCliPath);
+		const expectedEntryPath = record.entry_path ?? expectedCliPath;
+		const expectedEntryRealpath = canonicalPath(expectedEntryPath);
 		if (
 			args.length < 2
 			|| args.includes("-e")
 			|| args.includes("--eval")
-			|| !args.slice(1).some(arg => isMatchingCliArg(arg, expectedCliPath, expectedCliRealpath))
+			|| !args.slice(1).some(arg => isMatchingCliArg(arg, expectedEntryPath, expectedEntryRealpath))
 		) {
 			return { alive: false, reason: `process ${record.pid} cmdline is not the Factory Viewer` };
 		}
@@ -655,6 +669,7 @@ export async function startFactoryViewer(options: ViewerCommandOptions, deps?: V
 					pid: identity.pid,
 					boot_id: identity.boot_id,
 					start_time: identity.start_time,
+					entry_path: cliPath,
 					...target,
 					started_at: startedAt,
 				};
@@ -666,6 +681,7 @@ export async function startFactoryViewer(options: ViewerCommandOptions, deps?: V
 				pid: spawned.pid,
 				boot_id: spawned.boot_id,
 				start_time: spawned.start_time,
+				entry_path: cliPath,
 				port: spawned.port,
 				url: spawned.url,
 				...target,
