@@ -32,12 +32,14 @@ import {
 	liveGraphToViewModel,
 	formatStatusDetail,
 	formatStatusList,
+	formatTakeoverFailureLines,
 	readFactoryStatusDetail,
 	readFactoryStatusList,
 	type StatusDetailResult,
 	type StatusFactoryRow,
 	type StatusListResult,
 	stripTerminalControl,
+	takeoverRefusedFactoryIds,
 } from "./status.ts";
 import { changeService, describeServiceChange } from "./service.ts";
 import { createViewerReader } from "./viewer/server.ts";
@@ -463,7 +465,7 @@ function parseMonitorOptions(args: string[]): MonitorOptions | { help: true } | 
 }
 
 const cleanMonitorText = stripTerminalControl;
-const COLLAPSED_MONITOR_ROWS = 2;
+const COLLAPSED_MONITOR_ROWS = 3;
 
 function monitorCellWidth(text: string): number {
 	let low = 0;
@@ -574,28 +576,30 @@ function factoryIdentity(name: string, state: string, width: number): string {
 	return `${fitMonitorLine(name, nameWidth)}${suffix}`;
 }
 
-function factoryListPriority(row: StatusFactoryRow): number {
+function factoryListPriority(row: StatusFactoryRow, refused: boolean): number {
 	if (row.uncertain || row.control_error || row.summary.evidence === "unavailable") return 0;
-	if (row.summary.evidence === "available" && (row.summary.attention_count > 0 || (row.summary.state === "ended" && row.summary.outcome === "failed"))) return 1;
+	if (refused || row.summary.attention_count > 0 || (row.summary.state === "ended" && row.summary.outcome === "failed")) return 1;
 	return 2;
 }
 
-function formatMonitorListGroup(row: StatusFactoryRow, width: number): string[] {
+function formatMonitorListGroup(row: StatusFactoryRow, width: number, refused: boolean): string[] {
 	const queue = row.summary.evidence === "available" ? row.summary.queue_depth : "?";
 	const attention = row.summary.evidence === "available" ? row.summary.attention_count : "?";
-	const version = cleanMonitorText(row.current_version);
+	const version = `Version: ${cleanMonitorText(row.current_version)}`;
+	const management = `Mgmt: ${managementLabel(row)}`;
 	const name = cleanMonitorText(row.name);
 	const state = listStateLabel(row);
 	const fields = [
-		`Version: ${version}`, `Mgmt: ${managementLabel(row)}`,
 		`Stopped: ${stoppedLabel(row.stopped)}`, `Queue: ${queue}`, `Attention: ${attention}`,
 		...(row.uncertain || row.summary.evidence === "unavailable" ? ["Evidence: uncertain/damaged"] : []),
 	];
-	const full = [`${name} · ${formatFactoryStateLabel(row)}`, ...fields].join(" · ");
+	const refusalMarker = "[takeover refused]";
+	const full = [`${name} · ${formatFactoryStateLabel(row)}`, version, refused ? `${management} ${refusalMarker}` : management, ...fields].join(" · ");
 	if (clipGraphText(full, width) === full) return [full];
-	return [factoryIdentity(name, state, width), ...packMonitorFields([
-		...((row.summary.evidence === "available" && (row.summary.progress || row.summary.settlement)) ? [`State: ${formatFactoryStateLabel(row)}`] : []),
-		...fields,
+	const showState = refused || (row.summary.evidence === "available" && (row.summary.progress || row.summary.settlement));
+	return [factoryIdentity(name, refused ? refusalMarker : state, width), ...packMonitorFields([
+		...(showState ? [`State: ${formatFactoryStateLabel(row)}`] : []),
+		version, management, ...fields,
 	], width)];
 }
 
@@ -603,8 +607,10 @@ function formatMonitorList(result: StatusListResult, showAll: boolean, width: nu
 	const groups = result.damaged.map(row => [factoryIdentity(cleanMonitorText(row.name), "damaged", width), ...packMonitorFields([
 		"Evidence: damaged/uncertain", `Version: ${cleanMonitorText(row.current_version)}`, "Mgmt: unknown", "Stopped: unknown", "Queue: ?", "Attention: ?",
 	], width)]);
-	const orderedFactories = [...result.factories].sort((left, right) => factoryListPriority(left) - factoryListPriority(right));
-	groups.push(...orderedFactories.map(row => formatMonitorListGroup(row, width)));
+	const refusedIds = takeoverRefusedFactoryIds(result.daemon);
+	const priority = (row: StatusFactoryRow) => factoryListPriority(row, refusedIds.has(row.factory_id));
+	const orderedFactories = [...result.factories].sort((left, right) => priority(left) - priority(right));
+	groups.push(...orderedFactories.map(row => formatMonitorListGroup(row, width, refusedIds.has(row.factory_id))));
 	if (showAll) {
 		for (const row of result.deleted) {
 			groups.push([factoryIdentity(cleanMonitorText(row.name), "deleted", width), ...packMonitorFields([
@@ -612,21 +618,27 @@ function formatMonitorList(result: StatusListResult, showAll: boolean, width: nu
 			], width)]);
 		}
 	}
-	if (groups.length === 0) {
-		const empty = result.deleted.length > 0
-			? `No active factories published (${result.deleted.length} deleted; pass --all to show).`
-			: "No factories published.";
-		return `${monitorDaemonLine(result.daemon, width)}\n${empty}`;
-	}
+	const empty = result.deleted.length > 0
+		? `No active factories published (${result.deleted.length} deleted; pass --all to show).`
+		: "No factories published.";
+	const refusals = formatTakeoverFailureLines(result.daemon).flatMap(line => wrapMonitorText(line, width));
 	const lines: string[] = [monitorDaemonLine(result.daemon, width)];
 	if (height <= COLLAPSED_MONITOR_ROWS) {
-		const summary = groups.length === 1 ? groups[0]![0]! : `${groups.length} factories; use status`;
-		return [...lines, summary].join("\n");
+		const summary = groups.length > 1 ? `${groups.length} factories; use status` : groups[0]?.[0] ?? empty;
+		const extra = groups.length > 1 ? groups[0]?.[0] : refusals[0] ?? groups[0]?.[1];
+		return [...lines, summary, ...(extra ? [extra] : [])].slice(0, height).join("\n");
 	}
-	const budget = Math.max(0, height - 2);
-	if (groups.flat().length <= budget) return [...lines, ...groups.flat()].join("\n");
-	const shown = groups.slice(0, Math.max(0, budget - 1));
-	let extra = budget - 1 - shown.length;
+	if (!groups.length) return [...lines, ...refusals, empty].join("\n");
+	const budget = height - 2;
+	const factoryRows = groups.flat();
+	if (refusals.length + factoryRows.length <= budget) return [...lines, ...refusals, ...factoryRows].join("\n");
+	// Keep at least one factory identity visible; give refusal details space before other fields.
+	const room = budget - 1; // Reserve the truncation notice.
+	const refusalMinimum = refusals.length && room > 1 ? 1 : 0;
+	const shown = groups.slice(0, room - refusalMinimum);
+	const refusalCount = Math.min(refusals.length, room - shown.length);
+	lines.push(...refusals.slice(0, refusalCount));
+	let extra = room - shown.length - refusalCount;
 	for (const group of shown) {
 		const count = Math.min(extra, group.length - 1);
 		lines.push(...group.slice(0, 1 + count));
@@ -727,6 +739,7 @@ function detailMonitorLines(detail: StatusDetailResult, width: number, height: n
 	add([monitorDaemonLine(detail.daemon, width)], 0);
 	add([`Factory: ${cleanMonitorText(f.name)} · Version: ${cleanMonitorText(f.current_version)}`], 1);
 	add([`State: ${cleanMonitorText(detail.state)}${detail.uncertain && detail.state !== "uncertain" ? " uncertain" : ""}`], 2);
+	for (const refusal of formatTakeoverFailureLines(detail.daemon, f.factory_id)) prose(refusal, 6);
 	for (const field of packMonitorFields([`Mgmt: ${f.control_error ? "control uncertain" : f.deleted ? "deleted" : f.management ?? "unknown"}`, `Stopped: ${stoppedLabel(f.stopped)}`], width)) add([field], 10);
 	if (detail.damaged || detail.evidence === "unavailable" || detail.uncertain || detail.uncertainty.length > 0) {
 		add([detail.damaged ? "Evidence: damaged/uncertain" : "Evidence: uncertain"], 9);
@@ -787,15 +800,28 @@ async function probeDaemonForMonitor(signal: AbortSignal): Promise<DaemonStatusI
 	}
 }
 
-function readStatusForMonitor(statePath: string, options: MonitorOptions, width: number, height: number, daemon: DaemonStatusInfo, initialRead: boolean): string {
+type MonitorSnapshot =
+	| { kind: "detail"; status: StatusDetailResult }
+	| { kind: "list"; status: StatusListResult }
+	| { kind: "unavailable"; daemon: DaemonStatusInfo; message: string };
+
+function readStatusForMonitor(statePath: string, options: MonitorOptions, daemon: DaemonStatusInfo, initialRead: boolean): MonitorSnapshot {
 	try {
 		const reader = createViewerReader({ statePath, env: process.env });
 		return options.target !== undefined
-			? detailMonitorLines(readFactoryStatusDetail(reader, options.target, daemon), width, height).join("\n")
-			: formatMonitorList(readFactoryStatusList(reader, daemon), options.showAll, width, height);
+			? { kind: "detail", status: readFactoryStatusDetail(reader, options.target, daemon) }
+			: { kind: "list", status: readFactoryStatusList(reader, daemon) };
 	} catch (error) {
 		if (initialRead && error instanceof FactoryStatusNotFoundError) throw error;
-		return `${monitorDaemonLine(daemon, width)}\nStatus unavailable: ${stripTerminalControl(error instanceof Error ? error.message : String(error))}`;
+		return { kind: "unavailable", daemon, message: stripTerminalControl(error instanceof Error ? error.message : String(error)) };
+	}
+}
+
+function formatMonitorSnapshot(snapshot: MonitorSnapshot, showAll: boolean, width: number, height: number): string {
+	switch (snapshot.kind) {
+		case "detail": return detailMonitorLines(snapshot.status, width, height).join("\n");
+		case "list": return formatMonitorList(snapshot.status, showAll, width, height);
+		case "unavailable": return `${monitorDaemonLine(snapshot.daemon, width)}\nStatus unavailable: ${snapshot.message}`;
 	}
 }
 
@@ -816,7 +842,7 @@ async function runMonitor(statePath: string, options: MonitorOptions): Promise<n
 	}
 	let stopping = false;
 	let suspended = false;
-	let initialRead = true;
+	let snapshot: MonitorSnapshot | undefined;
 	let cycle = new AbortController();
 	let alternateScreenEntered = false;
 	const enterAlternateScreen = () => {
@@ -840,10 +866,19 @@ async function runMonitor(statePath: string, options: MonitorOptions): Promise<n
 		leaveAlternateScreen();
 		process.kill(process.pid, "SIGSTOP");
 	};
+	const paint = () => {
+		if (!snapshot || stopping || suspended) return;
+		const width = Math.max(1, process.stdout.columns || 80);
+		const height = Math.max(1, process.stdout.rows || 24);
+		const statusText = formatMonitorSnapshot(snapshot, options.showAll, width, height);
+		const header = `monitor ${options.intervalMs / 1000}s · Ctrl-C`;
+		enterAlternateScreen();
+		process.stdout.write(`\u001b[2J\u001b[H${fitMonitorFrame(header, statusText, width, height)}`);
+	};
 	const onContinue = () => {
 		if (stopping || !suspended) return;
 		suspended = false;
-		if (!initialRead) enterAlternateScreen();
+		paint();
 	};
 	process.on("SIGINT", onSignal);
 	process.on("SIGQUIT", onSignal);
@@ -851,6 +886,8 @@ async function runMonitor(statePath: string, options: MonitorOptions): Promise<n
 	process.on("SIGHUP", onSignal);
 	process.on("SIGTSTP", onSuspend);
 	process.on("SIGCONT", onContinue);
+	// Reflow the most recent snapshot without waiting on disk, the daemon, or the refresh timer.
+	process.stdout.on("resize", paint);
 	try {
 		while (!stopping) {
 			if (suspended) {
@@ -862,12 +899,8 @@ async function runMonitor(statePath: string, options: MonitorOptions): Promise<n
 			const daemon = await probeDaemonForMonitor(signal);
 			await yieldToSignals();
 			if (stopping || signal.aborted) continue;
-			// A probe can span a resize. Use the same current dimensions for the body and frame.
-			const width = Math.max(1, process.stdout.columns || 80);
-			const height = Math.max(1, process.stdout.rows || 24);
-			let statusText: string;
 			try {
-				statusText = readStatusForMonitor(statePath, options, width, height, daemon, initialRead);
+				snapshot = readStatusForMonitor(statePath, options, daemon, snapshot === undefined);
 			} catch (error) {
 				if (!(error instanceof FactoryStatusNotFoundError)) throw error;
 				await yieldToSignals();
@@ -875,12 +908,7 @@ async function runMonitor(statePath: string, options: MonitorOptions): Promise<n
 				process.stderr.write(`${stripTerminalControl(error.message)}\n`);
 				return 1;
 			}
-			initialRead = false;
-			enterAlternateScreen();
-			const seconds = options.intervalMs / 1000;
-			const header = `monitor ${seconds}s · Ctrl-C`;
-			const frame = fitMonitorFrame(header, statusText, width, height);
-			process.stdout.write(`\u001b[2J\u001b[H${frame}`);
+			paint();
 			if (stopping || signal.aborted) continue;
 			try {
 				await delay(options.intervalMs, undefined, { signal });
@@ -890,6 +918,7 @@ async function runMonitor(statePath: string, options: MonitorOptions): Promise<n
 		}
 		return 0;
 	} finally {
+		process.stdout.off("resize", paint);
 		process.off("SIGINT", onSignal);
 		process.off("SIGQUIT", onSignal);
 		process.off("SIGTERM", onSignal);

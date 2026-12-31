@@ -645,6 +645,16 @@ function formatTakeoverFailureLine(failure: DaemonTakeoverFailure): string {
 	return `  Takeover refused: ${who} — ${stripTerminalControl(failure.reason)}`;
 }
 
+export function formatTakeoverFailureLines(daemon: DaemonStatusInfo | undefined, factoryId?: string): string[] {
+	return (daemon?.takeover_failures ?? [])
+		.filter(failure => factoryId === undefined || !failure.factory_id || failure.factory_id === factoryId)
+		.map(formatTakeoverFailureLine);
+}
+
+export function takeoverRefusedFactoryIds(daemon: DaemonStatusInfo | undefined): Set<string> {
+	return new Set((daemon?.takeover_failures ?? []).flatMap(failure => failure.factory_id ? [failure.factory_id] : []));
+}
+
 export function formatDaemonStatusLine(daemon: DaemonStatusInfo): string {
 	if (daemon.running) {
 		return daemon.pid !== undefined ? `Daemon: running (pid ${daemon.pid})` : "Daemon: running";
@@ -655,20 +665,8 @@ export function formatDaemonStatusLine(daemon: DaemonStatusInfo): string {
 export function formatStatusList(result: StatusListResult, options: { all?: boolean } = {}): string {
 	const showDeleted = options.all === true;
 	const visibleDeleted = showDeleted ? result.deleted : [];
-	const takeoverFailureIds = new Set(
-		(result.daemon?.takeover_failures ?? [])
-			.map(failure => failure.factory_id)
-			.filter((id): id is string => Boolean(id)),
-	);
-	const header: string[] = [];
-	if (result.daemon) {
-		header.push(formatDaemonStatusLine(result.daemon));
-		if (result.daemon.takeover_failures?.length) {
-			for (const failure of result.daemon.takeover_failures) {
-				header.push(formatTakeoverFailureLine(failure));
-			}
-		}
-	}
+	const takeoverFailureIds = takeoverRefusedFactoryIds(result.daemon);
+	const header = result.daemon ? [formatDaemonStatusLine(result.daemon), ...formatTakeoverFailureLines(result.daemon)] : [];
 	if (result.factories.length === 0 && result.damaged.length === 0 && visibleDeleted.length === 0) {
 		if (result.deleted.length > 0) {
 			return [...header, `No active factories published (${result.deleted.length} deleted; pass --all to show).`].join("\n");
@@ -784,12 +782,9 @@ export function formatStatusDetail(detail: StatusDetailResult, width = 100): str
 	const stopped = f.stopped === true ? "stopped" : f.stopped === false ? "active" : "unknown";
 	const rawState = stripTerminalControl(detail.state);
 	const stateLabel = detail.uncertain && detail.state !== "uncertain" ? `${rawState} [uncertain]` : rawState;
-	const matchingTakeoverFailures = (detail.daemon?.takeover_failures ?? []).filter(
-		failure => !failure.factory_id || failure.factory_id === f.factory_id,
-	);
 	const lines: string[] = [
 		...(detail.daemon ? [formatDaemonStatusLine(detail.daemon)] : []),
-		...matchingTakeoverFailures.map(formatTakeoverFailureLine),
+		...formatTakeoverFailureLines(detail.daemon, f.factory_id),
 		`Factory: ${stripTerminalControl(f.name)} (${f.factory_id})`,
 		`Version: ${stripTerminalControl(f.current_version)}  Management: ${mgmt}  Stopped: ${stopped}  State: ${stateLabel}`,
 		`Reason: ${stripTerminalControl(detail.reason)}`,

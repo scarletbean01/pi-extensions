@@ -65,11 +65,11 @@ function runInPty(args: string[], env: NodeJS.ProcessEnv, seconds = 0.4, columns
 import fcntl, json, os, select, signal, socket, struct, sys, termios, time
 mode = sys.argv[5]
 slow_probe = mode.startswith("slow-probe-")
-signal_name = mode.removeprefix("slow-probe-") if slow_probe else ("SIGINT" if mode in ("daemon-transition", "ctrl-c-key", "resize-probe") else mode)
+signal_name = mode.removeprefix("slow-probe-") if slow_probe else ("SIGINT" if mode in ("daemon-transition", "ctrl-c-key", "resize", "takeover") else mode)
 daemon_listener = None
 daemon_connection = None
 daemon_pings = 0
-if mode in ("daemon-transition", "resize-probe") or slow_probe:
+if mode in ("daemon-transition", "takeover") or slow_probe:
     daemon_listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     daemon_listener.bind(os.environ["PI_FACTORY_DAEMON_SOCKET"])
     daemon_listener.listen(4)
@@ -120,16 +120,13 @@ def receive(wait):
         daemon_pings += 1
         if slow_probe and daemon_pings > 1:
             daemon_connection = connection
-        elif mode == "resize-probe":
-            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 1, 8, 0, 0))
-            connection.close()
-            daemon_listener.close()
-            daemon_listener = None
         else:
-            response = {"id": request["id"], "ok": True, "data": {"pid": 12345}, "messages": []}
+            data = {"pid": 12345}
+            if mode == "takeover": data["takeover_failures"] = json.loads(os.environ["PI_FACTORY_TEST_TAKEOVER_FAILURES"])
+            response = {"id": request["id"], "ok": True, "data": data, "messages": []}
             connection.sendall(json.dumps(response).encode() + b"\n")
             connection.close()
-            if not slow_probe:
+            if mode == "daemon-transition":
                 daemon_listener.close()
                 daemon_listener = None
         progressed = True
@@ -156,6 +153,18 @@ if started and status is None:
         while daemon_pings < 2 and time.monotonic() < probe_deadline and status is None:
             receive(0.05)
             poll_exit()
+    elif mode == "resize":
+        deadline = time.monotonic() + 4
+        while b"No factories published." not in out and time.monotonic() < deadline and status is None:
+            receive(0.05)
+            poll_exit()
+        if b"No factories published." in out and status is None:
+            offset = len(out)
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 1, 8, 0, 0))
+            deadline = time.monotonic() + 4
+            while b"\x1b[2J\x1b[HDown" not in out[offset:] and time.monotonic() < deadline and status is None:
+                receive(0.05)
+                poll_exit()
     else:
         deadline = time.monotonic() + float(sys.argv[2])
         while time.monotonic() < deadline and status is None:
@@ -715,6 +724,12 @@ test("pi-factory monitor shows every factory in a 24-row list and prioritizes da
 	assert.equal(collapsed.status, 0, `stderr: ${collapsed.stderr}`);
 	assertPtyRestored(collapsed.stdout);
 	assert.match(firstScreenFrame(collapsed.stdout), /^Daemon: down[^\n]*\n5 factories; use status$/);
+	const threeRows = runInPty(["monitor", "--interval", "0.1"], env, 0.1, 28, 3);
+	assert.equal(threeRows.status, 0, `stderr: ${threeRows.stderr}`);
+	assertPtyRestored(threeRows.stdout);
+	const threeRowFrame = firstScreenFrame(threeRows.stdout);
+	assertLinesFit(threeRowFrame, 28);
+	assert.match(threeRowFrame, /^Daemon: down[^\n]*\n5 factories; use status\n[^\n]*damaged$/);
 });
 
 test("pi-factory monitor refreshes at the actual 3-second default cadence and stops promptly on Ctrl-C", () => {
@@ -822,14 +837,74 @@ test("pi-factory monitor keeps daemon-down status live in a one-row terminal", (
 		assert.equal(firstScreenFrame(result.stdout), "Daemon: down");
 		assert.ok((result.stdout.match(/Daemon: down/g) ?? []).length >= 2, result.stdout);
 
-		env.PI_FACTORY_DAEMON_SOCKET = join(root, "resize.sock");
-		const resized = runInPty(["monitor", "--interval", "0.1"], env, 0.1, 12, 1, "resize-probe");
-		assert.equal(resized.status, 0, `stderr: ${resized.stderr}`);
-		assertPtyRestored(resized.stdout);
-		assert.equal(firstScreenFrame(resized.stdout), "Down");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
+});
+
+test("pi-factory monitor redraws at the resized dimensions without waiting for a long refresh interval", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-factory-monitor-resize-"));
+	try {
+		const env = makeEnv(root);
+		env.PI_FACTORY_DAEMON_SOCKET = join(root, "absent.sock");
+		const result = runInPty(["monitor", "--interval", "60"], env, 0.1, 40, 24, "resize");
+		assert.equal(result.status, 0, `stderr: ${result.stderr}`);
+		assertPtyRestored(result.stdout);
+		assert.match(firstScreenFrame(result.stdout), /monitor 60s[^\n]*\nDaemon: down[^\n]*\nNo factories published\./);
+		assert.match(result.stdout, /\u001b\[2J\u001b\[HDown\u001b\[\?25h/, result.stdout);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("pi-factory monitor shows takeover refusals like status and prioritizes affected factories", t => {
+	const f = serviceFixture(t, ["builder"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const ops = factoryOperations(statePath, f.service, { coordinationPath: join(f.root, "factory-coordination.sqlite") });
+	const draft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Monitor takeover refusals",
+		agents: [{ node_id: "build", persona: "builder", sub_task: "Work" }],
+	};
+	ops({ action: "publish", name: "aaa-healthy", draft, sessionModel });
+	const refused = ops({ action: "publish", name: "zzz-refused", draft, sessionModel });
+	const env = makeEnv(f.root);
+	env.FACTORY_STATE_PATH = statePath;
+	env.PI_FACTORY_TEST_TAKEOVER_FAILURES = JSON.stringify([
+		{ factory_id: refused.factory_id, factory_name: "zzz-refused", reason: "Still managed by Pi" },
+		{ reason: "Could not read daemon members" },
+	]);
+	let socketIndex = 0;
+	const read = (args: string[], width = 160, rows = 24) => {
+		env.PI_FACTORY_DAEMON_SOCKET = join(f.root, `takeover-${socketIndex++}.sock`);
+		const result = runInPty(args, env, 0.1, width, rows, "takeover");
+		assert.equal(result.status, 0, `stderr: ${result.stderr}`);
+		return result.stdout;
+	};
+	const status = read(["status"]);
+	assert.match(status, /__PTY_EXIT__=0/);
+	const refusalLines = status.split(/\r?\n/).map(line => line.trim()).filter(line => line.startsWith("Takeover refused:"));
+	assert.deepEqual(refusalLines, [
+		`Takeover refused: zzz-refused (${refused.factory_id}) — Still managed by Pi`,
+		"Takeover refused: daemon members — Could not read daemon members",
+	]);
+	const summary = firstScreenFrame(read(["monitor"]));
+	for (const line of refusalLines) assert.ok(summary.includes(line), summary);
+	assert.match(summary, /^zzz-refused.*\[takeover refused\]/m);
+	assert.doesNotMatch(summary, /^aaa-healthy.*\[takeover refused\]/m);
+	assert.ok(summary.indexOf("\nzzz-refused") < summary.indexOf("\naaa-healthy"), summary);
+	const narrow = firstScreenFrame(read(["monitor"], 40, 5));
+	assertLinesFit(narrow, 40);
+	assert.match(narrow, /zzz-refused.*\[takeover refused\]/);
+	const detail = firstScreenFrame(read(["monitor", "zzz-refused"]));
+	for (const line of refusalLines) assert.ok(detail.includes(line), detail);
+	const narrowDetail = firstScreenFrame(read(["monitor", "zzz-refused"], 40));
+	assertLinesFit(narrowDetail, 40);
+	for (const line of refusalLines) assert.ok(narrowDetail.replace(/\n/g, " ").includes(line), narrowDetail);
+	const healthy = firstScreenFrame(read(["monitor", "aaa-healthy"]));
+	assert.ok(healthy.includes(refusalLines[1]!), healthy);
+	assert.doesNotMatch(healthy, /Still managed by Pi|zzz-refused/);
 });
 
 test("pi-factory monitor refuses non-terminal output and points to status without changing storage", () => {
