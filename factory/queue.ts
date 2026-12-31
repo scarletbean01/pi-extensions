@@ -308,17 +308,30 @@ export interface RemovableInputEntry {
 	discardable: boolean;
 	attempt_id?: string;
 	task_id?: string;
-	cannot_settle?: boolean;
-	clearance_eligible?: boolean;
 }
 
-export function attemptCannotSettle(attempt: AttemptSummary): boolean {
-	return Boolean(
-		attempt.clearance_eligibility?.eligible
-		|| attempt.settlement?.evidence_unreadable
-		|| attempt.settlement?.execution_settlement.state === "unknown"
-		|| attempt.uncertainty?.length,
-	);
+export type RunningSettlementStatus =
+	| { kind: "normal" }
+	| { kind: "needs_clearance" }
+	| { kind: "uncertain_not_clearable"; reason: string };
+
+/**
+ * Classify a held released attempt for operator messaging without treating
+ * transient or live-process `execution_settlement.state === "unknown"` as
+ * clearance-eligible (for example, `cancel_inferred` or a live command node).
+ */
+export function classifyHeldSettlement(attempt: AttemptSummary): RunningSettlementStatus {
+	if (attempt.clearance_eligibility?.eligible) {
+		return { kind: "needs_clearance" };
+	}
+	if (attempt.settlement?.evidence_unreadable || attempt.uncertainty?.length) {
+		const reason = attempt.clearance_eligibility?.reason
+			?? attempt.uncertainty?.join("; ")
+			?? attempt.settlement?.execution_settlement.reason
+			?? "run evidence is damaged or unreadable";
+		return { kind: "uncertain_not_clearable", reason };
+	}
+	return { kind: "normal" };
 }
 
 /**
@@ -360,21 +373,22 @@ export function listRemovableInputs(view: Inspection): RemovableInputEntry[] {
 			continue;
 		}
 		if (held && held.input_id === item.input_id) {
-			const cannotSettle = attemptCannotSettle(held);
+			const status = classifyHeldSettlement(held);
+			const stateLabel = status.kind === "needs_clearance"
+				? "running — cannot settle; needs operator clearance"
+				: status.kind === "uncertain_not_clearable"
+					? "running — evidence uncertain; clearance not eligible"
+					: "running — cancels run";
 			entries.push({
 				kind: "running_input",
 				input_id: item.input_id,
 				reference,
 				queue_position: item.queue_position,
 				brief_preview,
-				state_label: cannotSettle
-					? "running — cannot settle; needs operator clearance"
-					: "running — cancels run",
+				state_label: stateLabel,
 				discardable: false,
 				attempt_id: held.attempt_id,
 				task_id: held.task_id,
-				cannot_settle: cannotSettle,
-				clearance_eligible: Boolean(held.clearance_eligibility?.eligible),
 			});
 			continue;
 		}

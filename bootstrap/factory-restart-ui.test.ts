@@ -8,6 +8,9 @@ import { pinFileHost } from "./test-support/host-pin.ts";
 pinFileHost(test);
 import { atomicJson, readJson, readyPath, type WorkerConfig } from "./session-store.ts";
 import { workerFromConfig } from "./test-support/chain-fixture.ts";
+import { observeSettlement } from "./factory-settlement.ts";
+import { classifyHeldSettlement, listRemovableInputs } from "../factory/queue.ts";
+import type { AttemptSummary, Inspection } from "../factory/operations.ts";
 
 const typeboxUrl = `data:text/javascript,${encodeURIComponent('export const Type = new Proxy({}, {get: (_, name) => (...args) => ({kind: name, args})});')}`;
 registerHooks({ resolve(specifier, _context, next) {
@@ -630,12 +633,17 @@ test("/factory discard picker: pending restart, running input cancellation (no r
 	assert.ok(cancelChoices.some(c => c.includes("mix-q2") && c.includes("Second queued brief") && /running/i.test(c)), JSON.stringify(cancelChoices));
 	assert.equal(cancelConfirmTitle, "Cancel running factory input?");
 	assert.match(cancelConfirmMsg, /cancellation/i);
+	assert.match(cancelConfirmMsg, /mix-q2/);
+	assert.match(cancelConfirmMsg, /Second queued brief/);
 	assert.match(cancelConfirmMsg, /not instant/i);
 	assert.match(cancelConfirmMsg, /capacity stays held until the run settles/i);
 	assert.doesNotMatch(cancelConfirmMsg, /\bdiscarded\b/i);
-	const cancelNote = cancelCtx.notifications.at(-1)![0];
+	const [cancelNote, cancelLevel] = cancelCtx.notifications.at(-1)!;
+	assert.equal(cancelLevel, "info", `normal cancel of a live idle worker must not emit warning: ${cancelNote}`);
 	assert.match(cancelNote, /Cancellation requested/i);
 	assert.match(cancelNote, /no restart will follow/i);
+	assert.match(cancelNote, /If the run cannot settle, it needs operator clearance/i);
+	assert.doesNotMatch(cancelNote, /This run cannot settle and needs operator clearance/i);
 	assert.doesNotMatch(cancelNote, /\bdiscarded\b/i);
 
 	// Settle the cancelled run after worker failure -> no restart follows, input is not called discarded.
@@ -741,7 +749,14 @@ test("/factory discard picker: discardable failed launch shown while unproven is
 	const clrSessionDir = join(h.cwd, ".pi", "agent-sessions", clrTaskId);
 	await h.failRun(clrTaskId, "Fail before evidence corruption");
 	const resName = readdirSync(clrSessionDir).find(name => name.endsWith(".result.json"))!;
-	// Write malformed disposition/result evidence so execution_settlement becomes unknown and clearance is needed.
+	// Mark the worker process exited while keeping malformed result/disposition evidence so settlement is impossible and clearance is genuinely eligible.
+	for (const name of readdirSync(clrSessionDir)) {
+		if (name.endsWith(".ready.json")) {
+			const file = join(clrSessionDir, name);
+			const r = readJson<{ pid: number }>(file);
+			atomicJson(file, { ...r, pid: 999999999 });
+		}
+	}
 	writeFileSync(join(clrSessionDir, resName), "{not-json");
 	writeFileSync(join(clrSessionDir, resName.replace(/\.result\.json$/, ".disposition.json")), "{not-json");
 
@@ -770,4 +785,180 @@ test("/factory discard picker: discardable failed launch shown while unproven is
 	await factoryCmd.handler(`inspect ${fac.factory_id}`, inspectAfter.ctx);
 	const inspected = JSON.parse(inspectAfter.notifications.at(-1)![0]);
 	assert.equal(inspected.capacity.factory_slot, "held", "discard must never clear a capacity hold on its own");
+});
+
+test("/factory discard picker: picking a running input never cancels a different run launched while the picker is open", async t => {
+	const h = setupUiHarness(t);
+	const factoryCmd = h.commands.get("factory");
+	assert.ok(factoryCmd);
+
+	const pub = h.makeCtx({
+		editor: async () => JSON.stringify({
+			name: "dp-race-cancel",
+			draft: {
+				topology: "graph",
+				task: "Race cancel target binding",
+				project_cwd: h.cwd,
+				agents: [{ node_id: "impl", persona: "implementer", sub_task: "Do work" }],
+			},
+		}),
+		confirm: async () => true,
+	});
+	await factoryCmd.handler("publish", pub.ctx);
+	const fac = JSON.parse(pub.notifications.at(-1)![0]) as { factory_id: string };
+
+	await factoryCmd.handler(`resume ${fac.factory_id}`, h.makeCtx({ sessionId: "dp-race" }).ctx);
+	await factoryCmd.handler(`submit ${fac.factory_id} race-a`, h.makeCtx({ sessionId: "dp-race", editor: async () => "Brief A" }).ctx);
+	await factoryCmd.handler(`submit ${fac.factory_id} race-b`, h.makeCtx({ sessionId: "dp-race", editor: async () => "Brief B" }).ctx);
+	await factoryCmd.handler(`launch ${fac.factory_id}`, h.makeCtx({ sessionId: "dp-race" }).ctx);
+	await factoryCmd.handler(`stop ${fac.factory_id}`, h.makeCtx({ sessionId: "dp-race", confirm: async () => true }).ctx);
+
+	const recA = h.makeCtx({ sessionId: "dp-race" });
+	await factoryCmd.handler(`receipt ${fac.factory_id} race-a`, recA.ctx);
+	const taskA = JSON.parse(recA.notifications.at(-1)![0]).attempt.task_id as string;
+
+	let confirmed = false;
+	const raceCtx = h.makeCtx({
+		sessionId: "dp-race",
+		select: async (_title, choices) => {
+			// While the picker is open, run A fails/settles and input B launches.
+			await h.failRun(taskA, "A ended while picker open");
+			await factoryCmd.handler(`settle ${fac.factory_id}`, h.makeCtx({ sessionId: "dp-race" }).ctx);
+			await factoryCmd.handler(`resume ${fac.factory_id}`, h.makeCtx({ sessionId: "dp-race" }).ctx);
+			await factoryCmd.handler(`launch ${fac.factory_id}`, h.makeCtx({ sessionId: "dp-race" }).ctx);
+			await factoryCmd.handler(`stop ${fac.factory_id}`, h.makeCtx({ sessionId: "dp-race", confirm: async () => true }).ctx);
+			return choices.find(c => c.includes("race-a"));
+		},
+		confirm: async () => {
+			confirmed = true;
+			return true;
+		},
+	});
+	await factoryCmd.handler(`discard ${fac.factory_id}`, raceCtx.ctx);
+	assert.equal(confirmed, false, "must not prompt to cancel B after A was picked");
+	assert.match(raceCtx.notifications.at(-1)![0], /race-a.*no longer running; nothing changed/i);
+
+	// Input B must still be running with no cancellation intent recorded.
+	const inspectB = h.makeCtx({ sessionId: "dp-race" });
+	await factoryCmd.handler(`inspect ${fac.factory_id}`, inspectB.ctx);
+	const viewB = JSON.parse(inspectB.notifications.at(-1)![0]) as Inspection;
+	const heldB = viewB.attempts.find(a => !a.historical && a.state === "released");
+	assert.ok(heldB, "B must still hold capacity as a released run");
+	assert.equal(heldB!.settlement?.cancellation.intent, "none", "B must not be cancelled");
+});
+
+test("classifyHeldSettlement and listRemovableInputs do not mislabel live command processes or non-clearable uncertainty as needing operator clearance", () => {
+	const baseAttempt = (overrides: Partial<AttemptSummary>): AttemptSummary => ({
+		attempt_id: "att-1",
+		factory_id: "fac-1",
+		input_id: "inp-1",
+		bound_version: "v1",
+		request_id: "req-1",
+		task_id: "task-1",
+		canonical_checkout: "/tmp/checkout",
+		state: "released",
+		release_authorized: true,
+		release_authorized_at: "2027-01-01T00:00:00.000Z",
+		created_at: "2027-01-01T00:00:00.000Z",
+		updated_at: "2027-01-01T00:00:00.000Z",
+		historical: false,
+		...overrides,
+	});
+	const makeView = (attempt: AttemptSummary): Inspection => ({
+		factory: { factory_id: "fac-1", name: "cmd-fac", current_version: "v1", management: "managed" } as Inspection["factory"],
+		inspected_version: "v1",
+		versions: [],
+		runtime_assumptions: { not_frozen: [], note: "" },
+		queue: [{
+			factory_id: "fac-1",
+			input_id: "inp-1",
+			reference: "cmd-ref",
+			bound_version: "v1",
+			disposition: "running",
+			queue_position: 1,
+			brief: "Run command node",
+			brief_bytes: 16,
+			accepted_at: "2027-01-01T00:00:00.000Z",
+			attempt,
+		}],
+		capacity: { queue_used: 1, queue_limit: 32, factory_slot: "held", checkout_slot: "held", canonical_checkout: "/tmp/checkout" },
+		attempts: [attempt],
+		head_status: { eligible: false },
+		uncertainty: [],
+	});
+
+	// 1. Live local command process produces execution_settlement.state === "unknown" with resume_risk, not clearance eligibility.
+	const liveCmdObs = observeSettlement({
+		localExecution: [{ label: "cmd", state: "live" }],
+		manifestStatus: "applied",
+		sessionDirRemoved: false,
+		cancel: {},
+		agents: [{ node_id: "cmd", resource: "open", execution: "running", state: "working", process_state: "alive" }],
+		outcome: { state: "incomplete", terminal: false },
+		pending: ["cmd"],
+		workerErrors: [],
+		deliveryErrors: [],
+	});
+	assert.equal(liveCmdObs.execution_settlement.state, "unknown");
+	assert.ok(liveCmdObs.resume_risk.length > 0);
+	const liveCmdAttempt = baseAttempt({
+		settlement: { ...liveCmdObs, capacity_release: "held" },
+		clearance_eligibility: {
+			eligible: false,
+			reason: "Conflicting work may still resume",
+			holds: {},
+			missing_or_contradictory: [],
+			evidence_problems: [],
+			evidence_unreadable: false,
+			resume_risk: liveCmdObs.resume_risk,
+			action: "",
+			consequences: "",
+		},
+	});
+	assert.deepEqual(classifyHeldSettlement(liveCmdAttempt), { kind: "normal" });
+	assert.equal(listRemovableInputs(makeView(liveCmdAttempt))[0]?.state_label, "running — cancels run");
+
+	// 2. Damaged evidence where clearance is ineligible reports the reason rather than recommending /factory clear.
+	const damagedIneligible = baseAttempt({
+		settlement: { ...liveCmdObs, evidence_unreadable: true, capacity_release: "held" },
+		clearance_eligibility: {
+			eligible: false,
+			reason: "Conflicting work may still resume",
+			holds: {},
+			missing_or_contradictory: [],
+			evidence_problems: [],
+			evidence_unreadable: true,
+			resume_risk: liveCmdObs.resume_risk,
+			action: "",
+			consequences: "",
+		},
+	});
+	assert.deepEqual(classifyHeldSettlement(damagedIneligible), {
+		kind: "uncertain_not_clearable",
+		reason: "Conflicting work may still resume",
+	});
+	assert.equal(
+		listRemovableInputs(makeView(damagedIneligible))[0]?.state_label,
+		"running — evidence uncertain; clearance not eligible",
+	);
+
+	// 3. Actually clearance-eligible attempt still reports needs operator clearance.
+	const clearable = baseAttempt({
+		clearance_eligibility: {
+			eligible: true,
+			reason: "Evidence unreadable and no resume risk",
+			holds: { factory_held_at: "2027-01-01T00:00:00.000Z", checkout_held_at: "2027-01-01T00:00:00.000Z" },
+			missing_or_contradictory: ["unreadable"],
+			evidence_problems: ["unreadable"],
+			evidence_unreadable: true,
+			resume_risk: [],
+			action: "",
+			consequences: "",
+		},
+	});
+	assert.deepEqual(classifyHeldSettlement(clearable), { kind: "needs_clearance" });
+	assert.equal(
+		listRemovableInputs(makeView(clearable))[0]?.state_label,
+		"running — cannot settle; needs operator clearance",
+	);
 });

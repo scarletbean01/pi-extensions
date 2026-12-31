@@ -785,6 +785,16 @@ Priorities:
 - **Where:** `docs/factory-direction.md` and `docs/factory-alignment-roadmap.md`. **Found:** factory daemon ticket 08 review 1.
 - **Fix (implemented):** update the current version to v20.
 
+### BUG-234: `/factory discard` offers factories this session does not manage
+- **Where:** `bootstrap.ts` (`/factory discard` zero-arg picker). **Found:** ticket 09 review 1 (F1). **Owner:** none yet.
+- **What happens:** `/factory discard` with no arguments includes factories managed by the daemon or another session (or unmanaged factories); `verify_manager` refuses only after the factory is chosen, and such a factory also prevents skipping the factory list when only one manageable factory has removable work.
+- **Fix:** consider marking management ownership in the picker or filtering to factories this session manages.
+
+### BUG-235: `/factory discard` silently drops uninspectable factories when another has work
+- **Where:** `bootstrap.ts` (`/factory discard` zero-arg picker). **Found:** ticket 09 review 1 (F2). **Owner:** none yet.
+- **What happens:** factories whose inspection throws are counted and mentioned only when zero factories have removable work; if at least one other factory has work, skipped factories are omitted silently.
+- **Fix:** mention skipped uninspectable factories in a warning or picker note even when other candidates exist.
+
 ## Known limits (no fix requested)
 
 - A model with no credential configured at all is rejected before the run starts, so no cause is recorded. The README says so. (03 review 1)
@@ -813,3 +823,4 @@ Priorities:
 - **11:** BUG-111 to 130 and all blocking findings are fixed.
 - **Factory daemon ticket 08, review 1:** BUG-232 (direction-request schema check omitted the v20 apply provenance table) and BUG-233 (stale v19 references in the direction and alignment docs) are fixed.
 - **Status performance review 1:** BUG-222 (inspection scanning the checkout for a waiting direction request) and BUG-223 (a remembered record skipping the symlink check) are fixed.
+- **Ticket 09 review 1:** F3 (duplicate factory-list completion cache lookup in `getFactoryArgumentCompletions`) and F4 (unused `cannot_settle`/`clearance_eligible` fields on `RemovableInputEntry`) are fixed alongside S1 and S2.

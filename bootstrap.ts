@@ -38,7 +38,7 @@ import {
 	type FactoryCommandMessage,
 } from "./factory/daemon.ts";
 import { sanitizeOperatorText } from "./factory/viewer/sanitize.ts";
-import { attemptCannotSettle, buildQueueView, formatQueueTable, formatRemovableInputChoice, listRemovableInputs, type RemovableInputEntry } from "./factory/queue.ts";
+import { buildQueueView, classifyHeldSettlement, formatQueueTable, formatRemovableInputChoice, listRemovableInputs, type RemovableInputEntry } from "./factory/queue.ts";
 import { classifyRunAttentionForDaemon, createDaemonRunLogStore, planDaemonRunLogLines, type DaemonRunLogStore } from "./factory/daemon-run-log.ts";
 import { createFactoryQueueScheduler } from "./factory/scheduler.ts";
 import { readFactoryFile } from "./factory/draft.ts";
@@ -1379,6 +1379,21 @@ export default function (pi: ExtensionAPI) {
 			return null;
 		}
 		if (!FACTORY_TARGET_SUBCOMMANDS.has(sub)) return null;
+		const loadCompletionFactoryEntries = (now: number): { entries: Array<{ factory_id: string; name: string; current_version?: string; management?: string; deleted?: boolean }>; isFallback: boolean } | null => {
+			if (completionCache && now < completionCache.expiresAt) {
+				return { entries: completionCache.entries, isFallback: Boolean(completionCache.fallback) };
+			}
+			let entries: Array<{ factory_id: string; name: string; current_version?: string; management?: string; deleted?: boolean }>;
+			let isFallback = false;
+			try { entries = factory({ action: "list", all: true }); }
+			catch {
+				isFallback = true;
+				try { entries = factory({ action: "identities" }); }
+				catch { return null; }
+			}
+			completionCache = { expiresAt: now + COMPLETION_CACHE_TTL_MS, entries, fallback: isFallback };
+			return { entries, isFallback };
+		};
 		if (argPrefix.includes(" ")) {
 			if (sub !== "discard") return null;
 			const argSpaceIdx = argPrefix.indexOf(" ");
@@ -1386,22 +1401,9 @@ export default function (pi: ExtensionAPI) {
 			const inputPrefix = argPrefix.slice(argSpaceIdx + 1);
 			if (!factoryToken || inputPrefix.includes(" ")) return null;
 			const now = Date.now();
-			let entries: Array<{ factory_id: string; name: string; current_version?: string; management?: string; deleted?: boolean }>;
-			let isFallback = false;
-			if (completionCache && now < completionCache.expiresAt) {
-				entries = completionCache.entries;
-				isFallback = Boolean(completionCache.fallback);
-			} else {
-				try { entries = factory({ action: "list", all: true }); }
-				catch {
-					isFallback = true;
-					try { entries = factory({ action: "identities" }); }
-					catch { return null; }
-				}
-				completionCache = { expiresAt: now + COMPLETION_CACHE_TTL_MS, entries, fallback: isFallback };
-			}
-			if (isFallback) return null;
-			const activeEntries = entries.filter(entry => !entry.deleted);
+			const loaded = loadCompletionFactoryEntries(now);
+			if (!loaded || loaded.isFallback) return null;
+			const activeEntries = loaded.entries.filter(entry => !entry.deleted);
 			const idMatch = activeEntries.find(entry => entry.factory_id === factoryToken);
 			const nameMatches = idMatch ? [idMatch] : activeEntries.filter(entry => entry.name === factoryToken);
 			if (nameMatches.length !== 1) return null;
@@ -1428,21 +1430,9 @@ export default function (pi: ExtensionAPI) {
 				}));
 			return matches.length > 0 ? matches : null;
 		}
-		const now = Date.now();
-		let entries: Array<{ factory_id: string; name: string; current_version?: string; management?: string; deleted?: boolean }>;
-		let isFallback = false;
-		if (completionCache && now < completionCache.expiresAt) {
-			entries = completionCache.entries;
-			isFallback = Boolean(completionCache.fallback);
-		} else {
-			try { entries = factory({ action: "list", all: true }); }
-			catch {
-				isFallback = true;
-				try { entries = factory({ action: "identities" }); }
-				catch { return null; }
-			}
-			completionCache = { expiresAt: now + COMPLETION_CACHE_TTL_MS, entries, fallback: isFallback };
-		}
+		const loaded = loadCompletionFactoryEntries(Date.now());
+		if (!loaded) return null;
+		const { entries, isFallback } = loaded;
 		if (isFallback && !FACTORY_READONLY_TARGET_SUBCOMMANDS.has(sub)) return null;
 		const visibleEntries = FACTORY_READONLY_TARGET_SUBCOMMANDS.has(sub)
 			? entries
@@ -1743,30 +1733,54 @@ export default function (pi: ExtensionAPI) {
 					const runCancelFromDiscard = async (
 						factoryId: string,
 						factoryName: string,
+						picked: RemovableInputEntry,
 						capturedBinding: SessionBinding,
 						authority: ManagerAuthority,
 					) => {
 						assertDaemonManagesFactory(factoryId, factoryName, authority, "cancel");
+						if (!picked.attempt_id || !picked.task_id) {
+							ctx.ui.notify(
+								`Picked run for ${picked.reference} (${picked.input_id}) is missing attempt identity; nothing changed.`,
+								"info",
+							);
+							return { cancelled: false };
+						}
+						const pickedAttemptId = picked.attempt_id;
+						const pickedTaskId = picked.task_id;
+						const pickedBrief = picked.brief_preview || "(empty brief)";
 						const currentView = factory({ action: "inspect", factory_id: factoryId });
 						const held = heldReleasedAttempt(currentView);
-						if (!held) throw new Error("No released run currently holds this factory's capacity; inspect again");
-						const cannotSettleBefore = attemptCannotSettle(held);
+						if (
+							!held
+							|| held.input_id !== picked.input_id
+							|| held.attempt_id !== pickedAttemptId
+							|| held.task_id !== pickedTaskId
+						) {
+							ctx.ui.notify(
+								`Picked run for ${picked.reference} (${pickedTaskId}) is no longer running; nothing changed.`,
+								"info",
+							);
+							return { cancelled: false };
+						}
+						const settlementStatus = classifyHeldSettlement(held);
+						const clearanceNote = settlementStatus.kind === "needs_clearance"
+							? ` This run cannot settle and needs operator clearance (/factory clear ${factoryId}); discard never clears a hold on its own.`
+							: settlementStatus.kind === "uncertain_not_clearable"
+								? ` This run's evidence is uncertain (${settlementStatus.reason}); operator clearance is not currently eligible, and discard never clears a hold on its own.`
+								: ` If it cannot settle, it will need operator clearance (/factory clear ${factoryId}); discard never clears a hold on its own.`;
 						const invokeCancel = () => factory({
 							action: "cancel_run",
 							factory_id: factoryId,
-							input_id: held.input_id,
-							attempt_id: held.attempt_id,
-							task_id: held.task_id,
+							input_id: picked.input_id,
+							attempt_id: pickedAttemptId,
+							task_id: pickedTaskId,
 							authority,
 							assertAuthority: () => assertLiveAuthority(ctx, authority, capturedBinding),
 							confirm: target => {
 								assertLiveAuthority(ctx, authority, capturedBinding);
-								const clearanceNote = cannotSettleBefore
-									? ` This run cannot settle and needs operator clearance (/factory clear ${factoryId}); discard never clears a hold on its own.`
-									: ` If it cannot settle, it will need operator clearance (/factory clear ${factoryId}); discard never clears a hold on its own.`;
 								return ctx.ui.confirm(
 									"Cancel running factory input?",
-									`This is a cancellation, not a discard. Factory ${factoryName} (${factoryId}), input ${target.input_id}, attempt ${target.attempt_id}, run ${target.task_id}, version ${target.bound_version}. Cancellation is not instant; capacity stays held until the run settles, and no restart will follow.${clearanceNote} ${target.consequences}`,
+									`This is a cancellation, not a discard. Factory ${factoryName} (${factoryId}), input ${target.input_id} (ref ${picked.reference}: ${pickedBrief}), attempt ${target.attempt_id}, run ${target.task_id}, version ${target.bound_version}. Cancellation is not instant; capacity stays held until the run settles, and no restart will follow.${clearanceNote} ${target.consequences}`,
 								);
 							},
 						});
@@ -1774,8 +1788,11 @@ export default function (pi: ExtensionAPI) {
 						try {
 							result = await invokeCancel();
 						} catch (error) {
-							if (cannotSettleBefore) {
+							if (settlementStatus.kind === "needs_clearance") {
 								throw new Error(`${errorMessage(error)}. This run cannot settle and needs operator clearance (/factory clear ${factoryId}); discard never clears a hold on its own.`);
+							}
+							if (settlementStatus.kind === "uncertain_not_clearable") {
+								throw new Error(`${errorMessage(error)}. This run's evidence is uncertain (${settlementStatus.reason}); operator clearance is not currently eligible, and discard never clears a hold on its own.`);
 							}
 							throw error;
 						}
@@ -1783,22 +1800,19 @@ export default function (pi: ExtensionAPI) {
 							ctx.ui.notify("Cancellation declined; nothing changed", "info");
 							return result;
 						}
-						let cannotSettleAfter = cannotSettleBefore;
-						try {
-							const afterView = factory({ action: "inspect", factory_id: factoryId });
-							const afterHeld = heldReleasedAttempt(afterView);
-							if (afterHeld && afterHeld.attempt_id === result.target.attempt_id) {
-								cannotSettleAfter = attemptCannotSettle(afterHeld);
-							}
-						} catch { /* fall back to pre-cancel observation */ }
-						if (cannotSettleAfter) {
+						if (settlementStatus.kind === "needs_clearance") {
 							ctx.ui.notify(
-								`Cancellation requested for ${result.target.task_id} (input ${result.target.input_id}); no restart will follow. This run cannot settle and needs operator clearance (/factory clear ${factoryId}). Capacity stays held until settled or cleared; discard never clears a hold on its own.`,
+								`Cancellation requested for ${result.target.task_id} (input ${result.target.input_id}, ref ${picked.reference}); no restart will follow. This run cannot settle and needs operator clearance (/factory clear ${factoryId}). Capacity stays held until settled or cleared; discard never clears a hold on its own.`,
+								"warning",
+							);
+						} else if (settlementStatus.kind === "uncertain_not_clearable") {
+							ctx.ui.notify(
+								`Cancellation requested for ${result.target.task_id} (input ${result.target.input_id}, ref ${picked.reference}); no restart will follow. This run's evidence is uncertain (${settlementStatus.reason}); operator clearance is not currently eligible. Capacity stays held until settled; discard never clears a hold on its own.`,
 								"warning",
 							);
 						} else {
 							ctx.ui.notify(
-								`Cancellation requested for ${result.target.task_id} (input ${result.target.input_id}); no restart will follow. Cancellation is not instant; capacity stays held until the run settles. Use /factory inspect ${factoryId} to watch settlement. If the run cannot settle, it needs operator clearance (/factory clear ${factoryId}); discard never clears a hold on its own.`,
+								`Cancellation requested for ${result.target.task_id} (input ${result.target.input_id}, ref ${picked.reference}); no restart will follow. Cancellation is not instant; capacity stays held until the run settles. Use /factory inspect ${factoryId} to watch settlement. If the run cannot settle, it needs operator clearance (/factory clear ${factoryId}); discard never clears a hold on its own.`,
 								"info",
 							);
 						}
@@ -1899,7 +1913,7 @@ export default function (pi: ExtensionAPI) {
 					if (entry.discardable) {
 						return await runDiscardInput(factoryId, factoryName, entry.input_id, capturedBinding, authority);
 					}
-					return await runCancelFromDiscard(factoryId, factoryName, capturedBinding, authority);
+					return await runCancelFromDiscard(factoryId, factoryName, entry, capturedBinding, authority);
 				}
 				if (action === "delete") {
 					const { factoryId, capturedBinding, authority } = beginManagerCommand(ctx, rest, { usage: "/factory delete <factory>", args: 1, subject: "deletion", needsUi: true, allowDeleted: true });
