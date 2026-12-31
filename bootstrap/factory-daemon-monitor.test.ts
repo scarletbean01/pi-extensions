@@ -65,11 +65,11 @@ function runInPty(args: string[], env: NodeJS.ProcessEnv, seconds = 0.4, columns
 import fcntl, json, os, select, signal, socket, struct, sys, termios, time
 mode = sys.argv[5]
 slow_probe = mode.startswith("slow-probe-")
-signal_name = mode.removeprefix("slow-probe-") if slow_probe else ("SIGINT" if mode in ("daemon-transition", "ctrl-c-key") else mode)
+signal_name = mode.removeprefix("slow-probe-") if slow_probe else ("SIGINT" if mode in ("daemon-transition", "ctrl-c-key", "resize-probe") else mode)
 daemon_listener = None
 daemon_connection = None
 daemon_pings = 0
-if mode == "daemon-transition" or slow_probe:
+if mode in ("daemon-transition", "resize-probe") or slow_probe:
     daemon_listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     daemon_listener.bind(os.environ["PI_FACTORY_DAEMON_SOCKET"])
     daemon_listener.listen(4)
@@ -120,6 +120,11 @@ def receive(wait):
         daemon_pings += 1
         if slow_probe and daemon_pings > 1:
             daemon_connection = connection
+        elif mode == "resize-probe":
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 1, 8, 0, 0))
+            connection.close()
+            daemon_listener.close()
+            daemon_listener = None
         else:
             response = {"id": request["id"], "ok": True, "data": {"pid": 12345}, "messages": []}
             connection.sendall(json.dumps(response).encode() + b"\n")
@@ -706,6 +711,10 @@ test("pi-factory monitor shows every factory in a 24-row list and prioritizes da
 	const narrowFrame = firstScreenFrame(narrow.stdout);
 	assertLinesFit(narrowFrame, 28);
 	assert.match(narrowFrame, /attention-fa[^\n]*… · ended\/failed/);
+	const collapsed = runInPty(["monitor", "--interval", "0.1"], env, 0.1, 28, 2);
+	assert.equal(collapsed.status, 0, `stderr: ${collapsed.stderr}`);
+	assertPtyRestored(collapsed.stdout);
+	assert.match(firstScreenFrame(collapsed.stdout), /^Daemon: down[^\n]*\n5 factories; use status$/);
 });
 
 test("pi-factory monitor refreshes at the actual 3-second default cadence and stops promptly on Ctrl-C", () => {
@@ -812,6 +821,12 @@ test("pi-factory monitor keeps daemon-down status live in a one-row terminal", (
 		assertPtyRestored(result.stdout);
 		assert.equal(firstScreenFrame(result.stdout), "Daemon: down");
 		assert.ok((result.stdout.match(/Daemon: down/g) ?? []).length >= 2, result.stdout);
+
+		env.PI_FACTORY_DAEMON_SOCKET = join(root, "resize.sock");
+		const resized = runInPty(["monitor", "--interval", "0.1"], env, 0.1, 12, 1, "resize-probe");
+		assert.equal(resized.status, 0, `stderr: ${resized.stderr}`);
+		assertPtyRestored(resized.stdout);
+		assert.equal(firstScreenFrame(resized.stdout), "Down");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

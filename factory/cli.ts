@@ -463,6 +463,7 @@ function parseMonitorOptions(args: string[]): MonitorOptions | { help: true } | 
 }
 
 const cleanMonitorText = stripTerminalControl;
+const COLLAPSED_MONITOR_ROWS = 2;
 
 function monitorCellWidth(text: string): number {
 	let low = 0;
@@ -618,7 +619,10 @@ function formatMonitorList(result: StatusListResult, showAll: boolean, width: nu
 		return `${monitorDaemonLine(result.daemon, width)}\n${empty}`;
 	}
 	const lines: string[] = [monitorDaemonLine(result.daemon, width)];
-	if (height <= 2) return [...lines, groups[0]![0]!].join("\n");
+	if (height <= COLLAPSED_MONITOR_ROWS) {
+		const summary = groups.length === 1 ? groups[0]![0]! : `${groups.length} factories; use status`;
+		return [...lines, summary].join("\n");
+	}
 	const budget = Math.max(0, height - 2);
 	if (groups.flat().length <= budget) return [...lines, ...groups.flat()].join("\n");
 	const shown = groups.slice(0, Math.max(0, budget - 1));
@@ -751,7 +755,7 @@ function detailMonitorLines(detail: StatusDetailResult, width: number, height: n
 	for (const explanation of requestExplanationLines(detail)) prose(explanation, 22);
 
 	const full = blocks.flatMap(block => block.rows);
-	if (height <= 2) return full.slice(0, height);
+	if (height <= COLLAPSED_MONITOR_ROWS) return full.slice(0, height);
 	const budget = height - 1;
 	if (full.length <= budget) return full;
 	let remaining = Math.max(0, budget - 1);
@@ -775,25 +779,20 @@ function detailMonitorLines(detail: StatusDetailResult, width: number, height: n
 	return [...visible, "… output truncated; use status …"];
 }
 
-function readMonitorStatusText(statePath: string, options: MonitorOptions, width: number, height: number, daemon: DaemonStatusInfo): string {
-	const reader = createViewerReader({ statePath, env: process.env });
-	return options.target !== undefined
-		? detailMonitorLines(readFactoryStatusDetail(reader, options.target, daemon), width, height).join("\n")
-		: formatMonitorList(readFactoryStatusList(reader, daemon), options.showAll, width, height);
+async function probeDaemonForMonitor(signal: AbortSignal): Promise<DaemonStatusInfo> {
+	try {
+		return await probeDaemonForStatus(process.env, signal);
+	} catch (error) {
+		return { running: false, socket_path: "", error: error instanceof Error ? error.message : String(error) };
+	}
 }
 
-async function readStatusForMonitor(statePath: string, options: MonitorOptions, signal: AbortSignal, initialRead: boolean): Promise<string> {
-	const width = Number.isFinite(process.stdout.columns) ? Math.max(4, process.stdout.columns) : 100;
-	const height = Number.isFinite(process.stdout.rows) ? Math.max(1, process.stdout.rows) : 24;
-	let daemon: DaemonStatusInfo;
+function readStatusForMonitor(statePath: string, options: MonitorOptions, width: number, height: number, daemon: DaemonStatusInfo, initialRead: boolean): string {
 	try {
-		daemon = await probeDaemonForStatus(process.env, signal);
-	} catch (error) {
-		daemon = { running: false, socket_path: "", error: error instanceof Error ? error.message : String(error) };
-	}
-	if (signal.aborted) return "";
-	try {
-		return readMonitorStatusText(statePath, options, width, height, daemon);
+		const reader = createViewerReader({ statePath, env: process.env });
+		return options.target !== undefined
+			? detailMonitorLines(readFactoryStatusDetail(reader, options.target, daemon), width, height).join("\n")
+			: formatMonitorList(readFactoryStatusList(reader, daemon), options.showAll, width, height);
 	} catch (error) {
 		if (initialRead && error instanceof FactoryStatusNotFoundError) throw error;
 		return `${monitorDaemonLine(daemon, width)}\nStatus unavailable: ${stripTerminalControl(error instanceof Error ? error.message : String(error))}`;
@@ -803,7 +802,7 @@ async function readStatusForMonitor(statePath: string, options: MonitorOptions, 
 function fitMonitorFrame(header: string, statusText: string, width: number, height: number): string {
 	const statusLines = statusText.split("\n").map(line => fitMonitorLine(line, width));
 	// In a collapsed pane, keep liveness and the first status row ahead of the banner.
-	if (height <= 2) return statusLines.slice(0, height).join("\n");
+	if (height <= COLLAPSED_MONITOR_ROWS) return statusLines.slice(0, height).join("\n");
 	const lines = [fitMonitorLine(header, width), ...statusLines];
 	if (lines.length <= height) return lines.join("\n");
 	const truncation = fitMonitorLine("… output truncated; use status for full view …", width);
@@ -860,9 +859,15 @@ async function runMonitor(statePath: string, options: MonitorOptions): Promise<n
 			}
 			cycle = new AbortController();
 			const { signal } = cycle;
+			const daemon = await probeDaemonForMonitor(signal);
+			await yieldToSignals();
+			if (stopping || signal.aborted) continue;
+			// A probe can span a resize. Use the same current dimensions for the body and frame.
+			const width = Math.max(1, process.stdout.columns || 80);
+			const height = Math.max(1, process.stdout.rows || 24);
 			let statusText: string;
 			try {
-				statusText = await readStatusForMonitor(statePath, options, signal, initialRead);
+				statusText = readStatusForMonitor(statePath, options, width, height, daemon, initialRead);
 			} catch (error) {
 				if (!(error instanceof FactoryStatusNotFoundError)) throw error;
 				await yieldToSignals();
@@ -870,12 +875,8 @@ async function runMonitor(statePath: string, options: MonitorOptions): Promise<n
 				process.stderr.write(`${stripTerminalControl(error.message)}\n`);
 				return 1;
 			}
-			await yieldToSignals();
-			if (stopping || signal.aborted) continue;
 			initialRead = false;
 			enterAlternateScreen();
-			const width = Number.isFinite(process.stdout.columns) ? Math.max(1, process.stdout.columns) : 80;
-			const height = Number.isFinite(process.stdout.rows) ? Math.max(1, process.stdout.rows) : 24;
 			const seconds = options.intervalMs / 1000;
 			const header = `monitor ${seconds}s · Ctrl-C`;
 			const frame = fitMonitorFrame(header, statusText, width, height);
