@@ -80,9 +80,12 @@ export interface DaemonTakeoverFailure {
 	reason: string;
 }
 
+export type DaemonAdvanceErrorPhase = "launch" | "advance";
+
 export interface DaemonAdvanceError {
 	factory_id: string;
 	factory_name?: string;
+	phase?: DaemonAdvanceErrorPhase;
 	reason: string;
 }
 
@@ -366,9 +369,12 @@ function parseAdvanceErrors(raw: unknown): DaemonAdvanceError[] | undefined {
 		const factory_name = typeof (entry as { factory_name?: unknown }).factory_name === "string" && (entry as { factory_name: string }).factory_name.trim()
 			? (entry as { factory_name: string }).factory_name
 			: undefined;
+		const rawPhase = (entry as { phase?: unknown }).phase;
+		const phase: DaemonAdvanceErrorPhase = rawPhase === "launch" ? "launch" : "advance";
 		parsed.push({
 			factory_id,
 			...(factory_name ? { factory_name } : {}),
+			phase,
 			reason,
 		});
 	}

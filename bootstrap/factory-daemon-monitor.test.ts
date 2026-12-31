@@ -924,13 +924,15 @@ test("pi-factory monitor shows advance errors, prioritizes affected factories, s
 	};
 	ops({ action: "publish", name: "aaa-healthy", draft, sessionModel });
 	const failed = ops({ action: "publish", name: "zzz-failed", draft, sessionModel });
+	const advFailed = ops({ action: "publish", name: "mmm-adv-failed", draft, sessionModel });
 	const secret = "sk-monsecret1234567890abcdef";
 	const leakedPath = join(f.cwd, "internal", "hc.log");
 	const rawReason = `hc preflight failed: ${leakedPath} API_KEY=${secret}\x1b[31m ${"z".repeat(600)}`;
 	const env = makeEnv(f.root);
 	env.FACTORY_STATE_PATH = statePath;
 	env.PI_FACTORY_TEST_ADVANCE_ERRORS = JSON.stringify([
-		{ factory_id: failed.factory_id, factory_name: "zzz-failed", reason: rawReason },
+		{ factory_id: failed.factory_id, factory_name: "zzz-failed", phase: "launch", reason: rawReason },
+		{ factory_id: advFailed.factory_id, factory_name: "mmm-adv-failed", reason: "advance_run failed on live checkout" },
 	]);
 	let socketIndex = 0;
 	const read = (args: string[], width = 160, rows = 24) => {
@@ -941,17 +943,20 @@ test("pi-factory monitor shows advance errors, prioritizes affected factories, s
 	};
 	const summary = firstScreenFrame(read(["monitor"]));
 	assert.match(summary, /Launch could not start: zzz-failed .*hc preflight failed:/);
+	assert.match(summary, /Automatic advance failed: mmm-adv-failed .*advance_run failed on live checkout/);
 	assert.match(summary, /\[redacted-path\]/);
 	assert.match(summary, /\[redacted-secret\]/);
 	assert.equal(summary.includes(secret), false);
 	assert.equal(summary.includes(leakedPath), false);
 	assert.match(summary, /^zzz-failed.*\[launch could not start\]/m);
-	assert.doesNotMatch(summary, /^aaa-healthy.*\[launch could not start\]/m);
+	assert.match(summary, /^mmm-adv-failed.*\[advance failed\]/m);
+	assert.doesNotMatch(summary, /^aaa-healthy.*\[(launch could not start|advance failed)\]/m);
 	assert.ok(summary.indexOf("\nzzz-failed") < summary.indexOf("\naaa-healthy"), summary);
+	assert.ok(summary.indexOf("\nmmm-adv-failed") < summary.indexOf("\naaa-healthy"), summary);
 
 	const narrow = firstScreenFrame(read(["monitor"], 40, 5));
 	assertLinesFit(narrow, 40);
-	assert.match(narrow, /zzz-failed.*\[launch could not start\]/);
+	assert.match(narrow, /(zzz-failed.*\[launch could not start\]|mmm-adv-failed.*\[advance failed\])/);
 
 	const detail = firstScreenFrame(read(["monitor", "zzz-failed"]));
 	assert.match(detail, /Launch could not start: zzz-failed/);
@@ -959,13 +964,18 @@ test("pi-factory monitor shows advance errors, prioritizes affected factories, s
 	assert.match(detail, /\[redacted-secret\]/);
 	assert.equal(detail.includes(secret), false);
 	assert.equal(detail.includes(leakedPath), false);
+	assert.doesNotMatch(detail, /Automatic advance failed|mmm-adv-failed/);
+
+	const advDetail = firstScreenFrame(read(["monitor", "mmm-adv-failed"]));
+	assert.match(advDetail, /Automatic advance failed: mmm-adv-failed .*advance_run failed on live checkout/);
+	assert.doesNotMatch(advDetail, /Launch could not start|zzz-failed/);
 
 	const narrowDetail = firstScreenFrame(read(["monitor", "zzz-failed"], 40, 24));
 	assertLinesFit(narrowDetail, 40);
 	assert.match(narrowDetail.replace(/\n/g, " "), /Launch could not start: zzz-failed/);
 
 	const healthy = firstScreenFrame(read(["monitor", "aaa-healthy"]));
-	assert.doesNotMatch(healthy, /Launch could not start|hc preflight|zzz-failed/);
+	assert.doesNotMatch(healthy, /Launch could not start|Automatic advance failed|hc preflight|zzz-failed|mmm-adv-failed/);
 });
 
 test("pi-factory monitor shows last run line, running overlap, clearance, restart pending, none, and omits settled in narrow list", { timeout: 90_000 }, async t => {

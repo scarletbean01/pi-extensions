@@ -1,4 +1,5 @@
 import { heldReleasedAttempt, type factoryOperations, type Inspection, type LaunchResult, type ManagerAuthority } from "./operations.ts";
+import type { DaemonAdvanceErrorPhase } from "./daemon.ts";
 import type { RetirementDiagnostic } from "./storage.ts";
 
 /** The managing Pi adapter: observe first, settle proven work, then dispatch only the observed eligible head. */
@@ -11,7 +12,7 @@ export function createFactoryQueueScheduler(options: {
 	onInspection?: (view: Inspection) => void;
 	onLaunch?: (result: LaunchResult) => void | Promise<void>;
 	onRetirementDiagnostics?: (diagnostics: RetirementDiagnostic[]) => void;
-	onAdvanceError?: (error: unknown, info: { recordedAttempt: boolean }) => void;
+	onAdvanceError?: (error: unknown, info: { phase: DaemonAdvanceErrorPhase; recordedAttempt: boolean }) => void;
 }) {
 	const { factory, factoryId, authority, assertAuthorityAndTrust } = options;
 	const inspect = () => {
@@ -23,6 +24,7 @@ export function createFactoryQueueScheduler(options: {
 	return {
 		advance(): Promise<void> {
 			return inFlight ??= (() => {
+				let phase: DaemonAdvanceErrorPhase = "advance";
 				let recordedAttempt = false;
 				return Promise.resolve().then(async () => {
 					let view = inspect();
@@ -60,30 +62,52 @@ export function createFactoryQueueScheduler(options: {
 					}
 					const { eligible, input_id } = view.head_status;
 					if (!eligible || !input_id) return;
-					const beforeFailedIds = new Set(
+					const beforeAttemptIds = new Set(
 						view.attempts
-							.filter(item => !item.historical && item.input_id === input_id && (item.state === "failed_before_release" || item.state === "proven_not_released"))
+							.filter(item => !item.historical && item.input_id === input_id)
 							.map(item => item.attempt_id),
 					);
 					let result: LaunchResult;
+					phase = "launch";
 					try {
 						result = await factory({ action: "launch", factory_id: factoryId, input_id, authority, assertAuthorityAndTrust });
 					} catch (error) {
 						try {
 							const after = inspect();
-							recordedAttempt = after.attempts.some(item =>
+							const newAttempts = after.attempts.filter(item =>
 								!item.historical
 								&& item.input_id === input_id
-								&& (item.state === "failed_before_release" || item.state === "proven_not_released")
-								&& !beforeFailedIds.has(item.attempt_id),
+								&& !beforeAttemptIds.has(item.attempt_id),
 							);
-						} catch { /* keep the original launch error */ }
+							const nonReleaseIds = new Set(
+								newAttempts
+									.filter(item => !item.release_authorized && (item.state === "failed_before_release" || item.state === "proven_not_released"))
+									.map(item => item.attempt_id),
+							);
+							const hasReleasedOrHeld = newAttempts.some(item => !nonReleaseIds.has(item.attempt_id))
+								|| Boolean(
+									after.capacity.blocking_hold
+									&& after.capacity.blocking_hold.input_id === input_id
+									&& !beforeAttemptIds.has(after.capacity.blocking_hold.attempt_id)
+									&& !nonReleaseIds.has(after.capacity.blocking_hold.attempt_id),
+								);
+							if (hasReleasedOrHeld) {
+								// Work may have been released or held: never say "Launch could not start".
+								phase = "advance";
+							} else if (nonReleaseIds.size > 0) {
+								recordedAttempt = true;
+							}
+						} catch {
+							// Cannot verify whether an attempt was released or held; report neutral advance phase.
+							phase = "advance";
+						}
 						throw error;
 					}
+					phase = "advance";
 					await options.onLaunch?.(result);
 					inspect();
 				}).catch(error => {
-					options.onAdvanceError?.(error, { recordedAttempt });
+					options.onAdvanceError?.(error, { phase, recordedAttempt });
 					throw error;
 				}).finally(() => { inFlight = undefined; });
 			})();

@@ -90,3 +90,90 @@ test("if the observed head is discarded before dispatch, the scheduler reports t
 	await scheduler.advance();
 	assert.equal(f.inspect().attempts[0].input_id, second.input_id);
 });
+
+test("scheduler reports phase=launch only when launch fails with no new released or held attempt", async () => {
+	const baseInspect = (overrides: Record<string, unknown> = {}) => ({
+		deleted: false,
+		factory: { management: "managed" },
+		attempts: [],
+		uncertainty: [],
+		capacity: { blocking_hold: undefined },
+		head_status: { eligible: true, input_id: "in-1" },
+		...overrides,
+	});
+	const runCase = async (scenario: {
+		inspections: Array<Record<string, unknown> | Error>;
+		onAction: (action: string) => unknown;
+	}) => {
+		let idx = 0;
+		const seen: Array<{ error: unknown; phase: string; recordedAttempt: boolean }> = [];
+		const fakeFactory = ((req: { action: string }) => {
+			if (req.action === "inspect") {
+				const next = scenario.inspections[Math.min(idx++, scenario.inspections.length - 1)]!;
+				if (next instanceof Error) throw next;
+				return next;
+			}
+			return scenario.onAction(req.action);
+		}) as unknown as Parameters<typeof createFactoryQueueScheduler>[0]["factory"];
+		const scheduler = createFactoryQueueScheduler({
+			factory: fakeFactory,
+			factoryId: "fac-1",
+			authority: {} as Parameters<typeof createFactoryQueueScheduler>[0]["authority"],
+			onAdvanceError: (error, info) => { seen.push({ error, ...info }); },
+		});
+		await assert.rejects(() => scheduler.advance());
+		assert.equal(seen.length, 1);
+		return { phase: seen[0]!.phase, recordedAttempt: seen[0]!.recordedAttempt };
+	};
+
+	// Pre-reservation launch error: phase=launch, recordedAttempt=false
+	assert.deepEqual(await runCase({
+		inspections: [baseInspect(), baseInspect()],
+		onAction: () => { throw new Error("preflight boom"); },
+	}), { phase: "launch", recordedAttempt: false });
+
+	// Launch failure recorded as proven_not_released: recordedAttempt=true
+	assert.deepEqual(await runCase({
+		inspections: [
+			baseInspect(),
+			baseInspect({
+				attempts: [{ attempt_id: "att-1", input_id: "in-1", historical: false, release_authorized: false, state: "proven_not_released" }],
+				capacity: { blocking_hold: { attempt_id: "att-1", input_id: "in-1" } },
+			}),
+		],
+		onAction: () => { throw new Error("hc run boom"); },
+	}), { phase: "launch", recordedAttempt: true });
+
+	// Post-release launch failure: never claim launch could not start
+	assert.deepEqual(await runCase({
+		inspections: [
+			baseInspect(),
+			baseInspect({
+				attempts: [{ attempt_id: "att-2", input_id: "in-1", historical: false, release_authorized: true, state: "released" }],
+				capacity: { blocking_hold: { attempt_id: "att-2", input_id: "in-1" } },
+			}),
+		],
+		onAction: () => { throw new Error("post-release boom"); },
+	}), { phase: "advance", recordedAttempt: false });
+
+	// Launch error when post-failure inspect throws: fail safe to phase=advance
+	assert.deepEqual(await runCase({
+		inspections: [baseInspect(), new Error("inspect unavailable")],
+		onAction: () => { throw new Error("launch boom"); },
+	}), { phase: "advance", recordedAttempt: false });
+
+	// Running-run advance_run error: phase=advance
+	assert.deepEqual(await runCase({
+		inspections: [
+			baseInspect({
+				attempts: [{ attempt_id: "att-live", input_id: "in-0", historical: false, release_authorized: true, state: "released", settlement: { execution_settlement: { state: "running" }, resource_closure: { state: "open" } } }],
+				capacity: { blocking_hold: { attempt_id: "att-live", input_id: "in-0" } },
+				head_status: { eligible: false },
+			}),
+		],
+		onAction: action => {
+			if (action === "advance_run") throw new Error("ENOENT on checkout");
+			throw new Error(`unexpected ${action}`);
+		},
+	}), { phase: "advance", recordedAttempt: false });
+});

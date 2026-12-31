@@ -29,6 +29,7 @@ import {
 	resolveDaemonSocketPath,
 	resolveFactoryStatePath,
 	type DaemonAdvanceError,
+	type DaemonAdvanceErrorPhase,
 	type DaemonConfirmationPrompt,
 	type DaemonControlServerHandle,
 	type DaemonRequest,
@@ -737,8 +738,7 @@ export default function (pi: ExtensionAPI) {
 		checkoutPath?: string;
 		retirementDiagnosticKey?: string;
 		status?: string;
-		error?: string;
-		advanceError?: string;
+		error?: { message: string; phase: DaemonAdvanceErrorPhase; recordedAttempt: boolean };
 	};
 	const formatRetirementDiagnostics = (diagnostics: ReadonlyArray<{ task_id: string; reason: string }>) =>
 		diagnostics.map(d => `${d.task_id}: ${d.reason}`).join("; ");
@@ -833,18 +833,10 @@ export default function (pi: ExtensionAPI) {
 				continue;
 			}
 			void watch.scheduler.advance().then(() => {
-				if (watchedFactories.get(factoryId) !== watch) return;
-				watch.advanceError = undefined;
-				if (!watch.error) return;
+				if (watchedFactories.get(factoryId) !== watch || !watch.error) return;
 				watch.error = undefined;
 				watch.ctx.ui.setStatus?.(statusKey(factoryId), watch.status);
-			}, error => {
-				if (watchedFactories.get(factoryId) !== watch) return;
-				const message = errorMessage(error);
-				if (watch.error !== message) watch.ctx.ui.notify(`Factory ${factoryId}: automatic advance failed: ${message} (see /factory inspect ${factoryId})`, "error");
-				watch.error = message;
-				watch.ctx.ui.setStatus?.(statusKey(factoryId), `${watch.status ?? `Factory ${factoryId}`} · automatic advance failed`);
-			});
+			}, () => { /* handled via scheduler onAdvanceError */ });
 		}
 	};
 	const watchRequests = (ctx: ExtensionContext, factoryId: string, authority: ManagerAuthority) => {
@@ -865,9 +857,12 @@ export default function (pi: ExtensionAPI) {
 				},
 				onInspection: view => showFactory(watch, factoryId, view),
 				onRetirementDiagnostics: diagnostics => reportRetirementDiagnostics(watch, factoryId, diagnostics),
-				onAdvanceError: (error, { recordedAttempt }) => {
+				onAdvanceError: (error, { phase, recordedAttempt }) => {
 					if (watchedFactories.get(factoryId) !== watch) return;
-					watch.advanceError = recordedAttempt ? undefined : errorMessage(error);
+					const message = errorMessage(error);
+					if (watch.error?.message !== message) watch.ctx.ui.notify(`Factory ${factoryId}: automatic advance failed: ${message} (see /factory inspect ${factoryId})`, "error");
+					watch.error = { message, phase, recordedAttempt };
+					watch.ctx.ui.setStatus?.(statusKey(factoryId), `${watch.status ?? `Factory ${factoryId}`} · automatic advance failed`);
 				},
 				onLaunch: async launched => {
 					if (watchedFactories.get(factoryId) !== watch) return;
@@ -1216,13 +1211,14 @@ export default function (pi: ExtensionAPI) {
 		];
 		const errors: DaemonAdvanceError[] = [];
 		for (const [factory_id, watch] of watchedFactories) {
-			if (!watch.advanceError) continue;
+			if (!watch.error || watch.error.recordedAttempt) continue;
 			const blockedPaths = watch.checkoutPath ? [...baseBlockedPaths, watch.checkoutPath] : baseBlockedPaths;
-			const reason = sanitizeOperatorText(watch.advanceError, 512, blockedPaths) || "advance failed";
+			const reason = sanitizeOperatorText(watch.error.message, 512, blockedPaths) || "advance failed";
 			const factory_name = watch.name ? sanitizeOperatorText(watch.name, 128, blockedPaths) : undefined;
 			errors.push({
 				factory_id,
 				...(factory_name ? { factory_name } : {}),
+				phase: watch.error.phase,
 				reason,
 			});
 		}

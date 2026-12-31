@@ -19,14 +19,16 @@ import {
 	resolveFactoryStatePath,
 	runDaemonServe,
 	sendDaemonRequest,
+	type DaemonAdvanceErrorPhase,
 	type DaemonRequest,
 	type DaemonResponse,
 	type DaemonStatusInfo,
 } from "./daemon.ts";
 import {
-	advanceErrorFactoryIds,
+	advanceErrorPhasesByFactoryId,
 	FactoryStatusNotFoundError,
 	formatAdvanceErrorLines,
+	formatAdvanceErrorMarker,
 	formatAttentionLines,
 	formatDaemonStatusLine,
 	formatFactoryEndedWord,
@@ -593,7 +595,7 @@ function factoryListPriority(row: StatusFactoryRow, refused: boolean, advanceFai
 	return 2;
 }
 
-function formatMonitorListGroup(row: StatusFactoryRow, width: number, refused: boolean, advanceFailed: boolean): string[] {
+function formatMonitorListGroup(row: StatusFactoryRow, width: number, refused: boolean, advanceErrorPhase: DaemonAdvanceErrorPhase | undefined): string[] {
 	const queue = row.summary.evidence === "available" ? row.summary.queue_depth : "?";
 	const attention = row.summary.evidence === "available" ? row.summary.attention_count : "?";
 	const version = `Version: ${cleanMonitorText(row.current_version)}`;
@@ -609,14 +611,14 @@ function formatMonitorListGroup(row: StatusFactoryRow, width: number, refused: b
 		...(row.uncertain || row.summary.evidence === "unavailable" ? ["Evidence: uncertain/damaged"] : []),
 	];
 	const refusalMarker = "[takeover refused]";
-	const advanceErrorMarker = "[launch could not start]";
-	const stateWithMarker = advanceFailed ? `${formatFactoryStateLabel(row)} ${advanceErrorMarker}` : formatFactoryStateLabel(row);
+	const advanceErrorMarker = advanceErrorPhase ? formatAdvanceErrorMarker(advanceErrorPhase) : undefined;
+	const stateWithMarker = advanceErrorMarker ? `${formatFactoryStateLabel(row)} ${advanceErrorMarker}` : formatFactoryStateLabel(row);
 	const full = [`${name} · ${stateWithMarker}`, version, refused ? `${management} ${refusalMarker}` : management, ...fields].join(" · ");
 	if (clipGraphText(full, width) === full) return [full];
 	const baseState = formatFactoryStateLabel({ ...row, needs_you: false });
 	const narrowFields = [...(row.needs_you ? ["needs you"] : []), ...fields];
-	const showState = refused || advanceFailed || (row.summary.evidence === "available" && Boolean(row.summary.progress || (isLastRunSummary(row.last_run) && row.last_run.restart_pending && lastRunMatchesSummaryRun(row))));
-	return [factoryIdentity(name, refused ? refusalMarker : advanceFailed ? advanceErrorMarker : state, width), ...packMonitorFields([
+	const showState = refused || Boolean(advanceErrorPhase) || (row.summary.evidence === "available" && Boolean(row.summary.progress || (isLastRunSummary(row.last_run) && row.last_run.restart_pending && lastRunMatchesSummaryRun(row))));
+	return [factoryIdentity(name, refused ? refusalMarker : advanceErrorMarker ?? state, width), ...packMonitorFields([
 		...(showState ? [`State: ${baseState}`] : []),
 		version, management, ...narrowFields,
 	], width)];
@@ -627,10 +629,10 @@ function formatMonitorList(result: StatusListResult, showAll: boolean, width: nu
 		"Evidence: damaged/uncertain", `Version: ${cleanMonitorText(row.current_version)}`, "Mgmt: unknown", "Stopped: unknown", "Queue: ?", "Attention: ?",
 	], width)]);
 	const refusedIds = takeoverRefusedFactoryIds(result.daemon);
-	const advanceErrorIds = advanceErrorFactoryIds(result.daemon);
-	const priority = (row: StatusFactoryRow) => factoryListPriority(row, refusedIds.has(row.factory_id), advanceErrorIds.has(row.factory_id));
+	const advanceErrorPhases = advanceErrorPhasesByFactoryId(result.daemon);
+	const priority = (row: StatusFactoryRow) => factoryListPriority(row, refusedIds.has(row.factory_id), advanceErrorPhases.has(row.factory_id));
 	const orderedFactories = [...result.factories].sort((left, right) => priority(left) - priority(right));
-	groups.push(...orderedFactories.map(row => formatMonitorListGroup(row, width, refusedIds.has(row.factory_id), advanceErrorIds.has(row.factory_id))));
+	groups.push(...orderedFactories.map(row => formatMonitorListGroup(row, width, refusedIds.has(row.factory_id), advanceErrorPhases.get(row.factory_id))));
 	if (showAll) {
 		for (const row of result.deleted) {
 			groups.push([factoryIdentity(cleanMonitorText(row.name), "deleted", width), ...packMonitorFields([

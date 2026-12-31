@@ -7,7 +7,7 @@ import {
 } from "../bootstrap/graph-view.ts";
 import { readCancelRecordSafe, readRunCancelRecordSafe } from "../bootstrap/cancellation.ts";
 import type { DirectionRequestView } from "../bootstrap/factory-requests.ts";
-import { resolveFactoryStatePath, type DaemonAdvanceError, type DaemonStatusInfo, type DaemonTakeoverFailure } from "./daemon.ts";
+import { resolveFactoryStatePath, type DaemonAdvanceError, type DaemonAdvanceErrorPhase, type DaemonStatusInfo, type DaemonTakeoverFailure } from "./daemon.ts";
 import { type Inspection, type ReleasedFactoryRun } from "./operations.ts";
 import { validateToken } from "./storage.ts";
 import { buildQueueView, deriveRunOutcome, formatQueueTable, type QueueView } from "./queue.ts";
@@ -1431,16 +1431,22 @@ function sanitizeDaemonInfo(
 	const advance_errors: DaemonAdvanceError[] = filtered.map(entry => ({
 		factory_id: entry.factory_id,
 		...(entry.factory_name ? { factory_name: sanitizeOperatorText(entry.factory_name, 128, blockedPaths) } : {}),
+		phase: entry.phase === "launch" ? "launch" : "advance",
 		reason: sanitizeOperatorText(entry.reason, 512, blockedPaths) || "advance failed",
 	}));
 	return { ...daemon, advance_errors };
+}
+
+export function formatAdvanceErrorMarker(phase: DaemonAdvanceErrorPhase): string {
+	return phase === "launch" ? "[launch could not start]" : "[advance failed]";
 }
 
 function formatAdvanceErrorLine(error: DaemonAdvanceError): string {
 	const who = error.factory_name
 		? `${stripTerminalControl(error.factory_name)} (${stripTerminalControl(error.factory_id)})`
 		: stripTerminalControl(error.factory_id);
-	return `  Launch could not start: ${who} — ${stripTerminalControl(error.reason)}`;
+	const label = error.phase === "launch" ? "Launch could not start" : "Automatic advance failed";
+	return `  ${label}: ${who} — ${stripTerminalControl(error.reason)}`;
 }
 
 export function formatAdvanceErrorLines(daemon: DaemonStatusInfo | undefined, factoryId?: string): string[] {
@@ -1450,9 +1456,13 @@ export function formatAdvanceErrorLines(daemon: DaemonStatusInfo | undefined, fa
 		.map(formatAdvanceErrorLine);
 }
 
-export function advanceErrorFactoryIds(daemon: DaemonStatusInfo | undefined): Set<string> {
-	if (!daemon?.running) return new Set();
-	return new Set((daemon.advance_errors ?? []).map(error => error.factory_id));
+export function advanceErrorPhasesByFactoryId(daemon: DaemonStatusInfo | undefined): Map<string, DaemonAdvanceErrorPhase> {
+	const map = new Map<string, DaemonAdvanceErrorPhase>();
+	if (!daemon?.running) return map;
+	for (const error of daemon.advance_errors ?? []) {
+		map.set(error.factory_id, error.phase === "launch" ? "launch" : "advance");
+	}
+	return map;
 }
 
 export function formatDaemonStatusLine(daemon: DaemonStatusInfo): string {
@@ -1466,7 +1476,7 @@ export function formatStatusList(result: StatusListResult, options: { all?: bool
 	const showDeleted = options.all === true;
 	const visibleDeleted = showDeleted ? result.deleted : [];
 	const takeoverFailureIds = takeoverRefusedFactoryIds(result.daemon);
-	const advanceErrorIds = advanceErrorFactoryIds(result.daemon);
+	const advanceErrorPhases = advanceErrorPhasesByFactoryId(result.daemon);
 	const header = result.daemon
 		? [
 			formatDaemonStatusLine(result.daemon),
@@ -1490,7 +1500,8 @@ export function formatStatusList(result: StatusListResult, options: { all?: bool
 				: baseMgmt;
 		const mgmt = takeoverFailureIds.has(row.factory_id) ? `${mgmtBase} [takeover refused]` : mgmtBase;
 		const baseStateLabel = formatFactoryStateLabel(row);
-		const stateLabel = advanceErrorIds.has(row.factory_id) ? `${baseStateLabel} [launch could not start]` : baseStateLabel;
+		const advanceErrorPhase = advanceErrorPhases.get(row.factory_id);
+		const stateLabel = advanceErrorPhase ? `${baseStateLabel} ${formatAdvanceErrorMarker(advanceErrorPhase)}` : baseStateLabel;
 		const lastRunLabel = row.summary.evidence === "available" && row.summary.state !== "ended" && row.last_run
 			? `  last=${formatLastRunShortWord(row.last_run)}`
 			: "";

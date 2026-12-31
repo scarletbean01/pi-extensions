@@ -5,6 +5,7 @@ import {
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
+	renameSync,
 	rmSync,
 	statSync,
 	unlinkSync,
@@ -2519,13 +2520,14 @@ test("fake hc preflight failure reports bounded scrubbed advance error in status
 	const listJsonRes = runCli(["status", "--json"], env);
 	assert.equal(listJsonRes.status, 0, `status --json stderr: ${listJsonRes.stderr}`);
 	const listJson = JSON.parse(listJsonRes.stdout) as {
-		daemon: { running: boolean; advance_errors?: Array<{ factory_id: string; factory_name?: string; reason: string }> };
+		daemon: { running: boolean; advance_errors?: Array<{ factory_id: string; factory_name?: string; phase?: string; reason: string }> };
 	};
 	assert.equal(listJson.daemon.running, true);
 	assert.equal(listJson.daemon.advance_errors?.length, 1);
 	const advErr = listJson.daemon.advance_errors![0]!;
 	assert.equal(advErr.factory_id, errFac.factory_id);
 	assert.equal(advErr.factory_name, "err-fac");
+	assert.equal(advErr.phase, "launch");
 	assert.match(advErr.reason, /hc preflight/i);
 	assert.match(advErr.reason, /fake-hc-preflight-boom/);
 	assert.match(advErr.reason, /\[redacted-path\]/);
@@ -2635,6 +2637,114 @@ test("fake hc preflight failure reports bounded scrubbed advance error in status
 	assert.doesNotMatch(runCli(["status", "err-fac"], env).stdout, /Launch could not start|fake-hc-preflight-boom/);
 	assert.doesNotMatch(captureMonitorFrame(["monitor"], env, 120, 36), /Launch could not start|fake-hc-preflight-boom/);
 	assert.doesNotMatch(captureMonitorFrame(["monitor", "err-fac"], env, 80, 24), /Launch could not start|fake-hc-preflight-boom/);
+
+	await stopDaemon();
+});
+
+test("running-run advance error uses neutral wording and phase=advance in status, monitor, and --json", { timeout: 90_000 }, async t => {
+	const root = mkdtempSync(join(tmpdir(), "pi-fd-running-adv-err-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const checkout = join(root, "checkout");
+	const movedCheckout = join(root, "checkout-moved");
+	mkdirSync(checkout, { recursive: true });
+	const fakeHc = setupFakeHcOnPath(root);
+	t.after(() => fakeHc.cleanup());
+
+	const env = makeDaemonEnv(root, {
+		PATH: `${fakeHc.binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+		HERDR_ENV: undefined,
+		HERDR_PANE_ID: undefined,
+		HC_TERMINAL_ID: undefined,
+	});
+	if (!gate(t, await probeCommand("pi", ["--version"], env))) return;
+	if (!gate(t, await probeCommand("python3", ["--version"], env))) return;
+
+	const statePath = join(env.PI_FACTORY_STATE_DIR!, "factories.sqlite");
+	const coordPath = join(env.PI_FACTORY_COORDINATION_DIR!, "factory-coordination.sqlite");
+	const startedFile = join(root, "started.txt");
+	const gateFile = join(root, "release-gate.txt");
+	const emptySvc = serviceFixture(t).service;
+	const ops = factoryOperations(statePath, emptySvc, { coordinationPath: coordPath });
+	const draft = commandDraftForControl(
+		checkout,
+		`const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(startedFile)}, "1"); const t = setInterval(() => { if (fs.existsSync(${JSON.stringify(gateFile)})) { clearInterval(t); } }, 50);`,
+	);
+	const fac = ops({ action: "publish", name: "run-fac", draft, sessionModel });
+
+	writeFileSync(join(env.PI_CODING_AGENT_DIR!, "trust.json"), JSON.stringify({ [checkout]: true }), "utf8");
+	const socketPath = join(env.PI_FACTORY_STATE_DIR!, "daemon.sock");
+	let daemonStderr = "";
+	const daemonChild = spawn(PI_FACTORY_BIN, ["serve", "--service"], { env, cwd: root, stdio: ["ignore", "pipe", "pipe"] });
+	daemonChild.stderr?.on("data", chunk => { daemonStderr += chunk.toString(); });
+	const stopDaemon = async () => {
+		if (existsSync(root)) writeFileSync(gateFile, "go", "utf8");
+		if (existsSync(movedCheckout) && !existsSync(checkout)) renameSync(movedCheckout, checkout);
+		if (daemonChild.exitCode !== null || daemonChild.signalCode !== null) return;
+		daemonChild.kill("SIGTERM");
+		await new Promise<void>(resolveStop => {
+			const timer = setTimeout(() => { try { daemonChild.kill("SIGKILL"); } catch { /* gone */ } }, 5_000);
+			timer.unref?.();
+			daemonChild.once("exit", () => { clearTimeout(timer); resolveStop(); });
+		});
+	};
+	t.after(stopDaemon);
+	await waitFor(() => existsSync(socketPath) || daemonChild.exitCode !== null, `daemon did not start\nstderr: ${daemonStderr}`);
+	assert.equal(daemonChild.exitCode, null, `daemon exited early\nstderr: ${daemonStderr}`);
+
+	assert.equal(runCli(["add", "run-fac", "--yes"], env).status, 0);
+	assert.equal(runCli(["submit", "run-fac", "live-run-ref"], env, { input: "keep running" }).status, 0);
+	await waitFor(() => existsSync(startedFile), `command node did not start\ndaemon stderr: ${daemonStderr}`, 30_000);
+
+	// Confirm the attempt is already released, then move the checkout so advance_run throws.
+	const beforeInsp = ops({ action: "inspect", factory_id: fac.factory_id });
+	assert.equal(beforeInsp.attempts.some(a => a.release_authorized), true, "expected released attempt");
+	renameSync(checkout, movedCheckout);
+
+	await waitFor(() => {
+		const res = runCli(["status", "run-fac", "--json"], env);
+		if (res.status !== 0) return false;
+		const parsed = JSON.parse(res.stdout) as { daemon?: { advance_errors?: Array<{ factory_id: string }> } };
+		return Boolean(parsed.daemon?.advance_errors?.some(e => e.factory_id === fac.factory_id));
+	}, `running-run advance error did not appear\ndaemon stderr: ${daemonStderr}`, 30_000);
+
+	const jsonRes = runCli(["status", "run-fac", "--json"], env);
+	assert.equal(jsonRes.status, 0);
+	const detailJson = JSON.parse(jsonRes.stdout) as {
+		daemon?: { advance_errors?: Array<{ factory_id: string; phase?: string; reason: string }> };
+	};
+	const advErr = detailJson.daemon?.advance_errors?.[0];
+	assert.ok(advErr, jsonRes.stdout);
+	assert.equal(advErr.factory_id, fac.factory_id);
+	assert.equal(advErr.phase, "advance");
+	assert.match(advErr.reason, /ENOENT|no such file/i);
+
+	const listText = runCli(["status"], env).stdout;
+	assert.match(listText, /Automatic advance failed: run-fac .*ENOENT/i);
+	assert.match(listText, /^run-fac\b.*\[advance failed\]/m);
+	assert.doesNotMatch(listText, /Launch could not start|\[launch could not start\]/);
+
+	const detailText = runCli(["status", "run-fac"], env).stdout;
+	assert.match(detailText, /Automatic advance failed: run-fac .*ENOENT/i);
+	assert.doesNotMatch(detailText, /Launch could not start|\[launch could not start\]/);
+
+	const monitorList = captureMonitorFrame(["monitor"], env, 120, 36);
+	assert.match(monitorList, /Automatic advance failed: run-fac/);
+	assert.match(monitorList, /^run-fac\b.*\[advance failed\]/m);
+	assert.doesNotMatch(monitorList, /Launch could not start|\[launch could not start\]/);
+
+	const monitorDetail = captureMonitorFrame(["monitor", "run-fac"], env, 80, 24);
+	assert.match(monitorDetail, /Automatic advance failed: run-fac/);
+	assert.doesNotMatch(monitorDetail, /Launch could not start|\[launch could not start\]/);
+
+	// Restoring the checkout lets advance_run succeed and clears the error.
+	renameSync(movedCheckout, checkout);
+	writeFileSync(gateFile, "go", "utf8");
+	await waitFor(() => {
+		const res = runCli(["status", "run-fac", "--json"], env);
+		if (res.status !== 0) return false;
+		const parsed = JSON.parse(res.stdout) as { daemon?: { advance_errors?: unknown[] } };
+		return parsed.daemon?.advance_errors === undefined;
+	}, `running-run advance error did not clear after checkout restored\ndaemon stderr: ${daemonStderr}`, 30_000);
 
 	await stopDaemon();
 });

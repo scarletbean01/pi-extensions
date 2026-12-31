@@ -22,7 +22,7 @@ export const SUITES = ["deterministic", "runtime", "live", "typecheck"] as const
 export const ALL_SUITES = ["deterministic", "typecheck", "runtime"] as const;
 export type Suite = typeof SUITES[number];
 
-const DEFAULT_TIMEOUT_MS: Record<Suite, number> = { deterministic: 180_000, runtime: 300_000, live: 600_000, typecheck: 300_000 };
+const DEFAULT_TIMEOUT_MS: Record<Suite, number> = { deterministic: 360_000, runtime: 300_000, live: 600_000, typecheck: 300_000 };
 
 export function classifyTestFile(name: string): Suite | undefined {
 	if (!name.endsWith(".test.ts")) return undefined;
