@@ -9,7 +9,7 @@ import type { DirectionRequestView } from "../bootstrap/factory-requests.ts";
 import { resolveFactoryStatePath, type DaemonStatusInfo, type DaemonTakeoverFailure } from "./daemon.ts";
 import { type Inspection, type ReleasedFactoryRun } from "./operations.ts";
 import { validateToken } from "./storage.ts";
-import { buildQueueView, formatQueueTable, type QueueView } from "./queue.ts";
+import { buildQueueView, deriveRunOutcome, formatQueueTable, type QueueView } from "./queue.ts";
 import { liveSnapshot } from "./viewer/live.ts";
 import { queueSnapshot } from "./viewer/queue.ts";
 import { projectViewerDeletion, type ViewerDeletionSummary } from "./viewer/sanitize.ts";
@@ -25,6 +25,20 @@ export type LiveGraphNode = Extract<LiveGraphResult, { evidence: "available" }>[
 export type AttentionSummary = SharedAttentionSummary;
 export type FactoryManagement = "managed" | "unmanaged" | null;
 
+export interface LastRunSummary {
+	attempt_id: string;
+	run_id: string;
+	input_id: string;
+	reference: string;
+	state: "settled" | "cleared";
+	outcome: string | null;
+	ended_at: string | null;
+	restart_pending: boolean;
+	restart_seq?: number;
+	max_restarts?: number;
+	remaining_restarts?: number;
+}
+
 export interface StatusFactoryRow {
 	factory_id: string;
 	name: string;
@@ -36,6 +50,7 @@ export interface StatusFactoryRow {
 	control_error: string | null;
 	current_error: string | null;
 	summary: FactorySummary;
+	last_run: LastRunSummary | null;
 }
 
 export interface StatusDamagedRow {
@@ -103,6 +118,7 @@ export interface StatusDetailResult {
 	uncertain: boolean;
 	uncertainty: string[];
 	summary: FactorySummary | null;
+	last_run: LastRunSummary | null;
 	attention: AttentionSummary | null;
 	queue: QueueView | null;
 	live: LiveSnapshotResult | null;
@@ -230,12 +246,60 @@ interface SharedFactoryEvidence {
 	queue: QueueView;
 	live: LiveSnapshotResult;
 	summary: FactorySummary | null;
+	lastRun: LastRunSummary | null;
 	attention: AttentionSummary | null;
 	pendingRequests: StatusPendingRequest[];
 	requestErrors: string[];
 	nodeErrors: string[];
 	uncertainty: string[];
 	uncertain: boolean;
+}
+
+export function deriveLastRun(inspection: Inspection): LastRunSummary | null {
+	const attempt = inspection.attempts.findLast(
+		a => a.release_authorized && (a.state === "settled" || a.state === "cleared"),
+	);
+	if (!attempt) return null;
+	const queueEntry = inspection.queue.find(entry => entry.input_id === attempt.input_id);
+	const reference = queueEntry?.reference ?? attempt.input_id;
+	const pending = queueEntry?.pending_restart;
+	const restartPending = Boolean(
+		queueEntry?.has_pending_restart && (!pending || pending.from_attempt_id === attempt.attempt_id),
+	);
+	const restartFields = restartPending && pending
+		? {
+			restart_seq: pending.restart_seq,
+			max_restarts: pending.max_restarts,
+			remaining_restarts: pending.remaining_restarts,
+		}
+		: {};
+	if (attempt.state === "cleared") {
+		const endedAt = attempt.clearance?.cleared_at ?? attempt.updated_at;
+		return {
+			attempt_id: attempt.attempt_id,
+			run_id: attempt.task_id,
+			input_id: attempt.input_id,
+			reference,
+			state: "cleared",
+			outcome: null,
+			ended_at: typeof endedAt === "string" && endedAt ? endedAt : null,
+			restart_pending: restartPending,
+			...restartFields,
+		};
+	}
+	const outcome = deriveRunOutcome(attempt) ?? "uncertain";
+	const endedAt = attempt.settlement?.settled_at ?? attempt.updated_at;
+	return {
+		attempt_id: attempt.attempt_id,
+		run_id: attempt.task_id,
+		input_id: attempt.input_id,
+		reference,
+		state: "settled",
+		outcome,
+		ended_at: typeof endedAt === "string" && endedAt ? endedAt : null,
+		restart_pending: restartPending,
+		...restartFields,
+	};
 }
 
 function collectFactoryEvidence(reader: ViewerReader, factoryId: string): SharedFactoryEvidence {
@@ -259,6 +323,7 @@ function collectFactoryEvidence(reader: ViewerReader, factoryId: string): Shared
 			summary = unavailableSummary(`This factory's summary could not be read: ${msg}`);
 		}
 	}
+	const lastRun = inspection.deleted ? null : deriveLastRun(inspection);
 	const { pendingRequests, requestErrors } = readFactoryRequestsEvidence(reader, factoryId, inspection);
 	const nodeErrors = collectNodeEvidenceErrors(live);
 	const uncertainty = [...new Set([
@@ -278,6 +343,7 @@ function collectFactoryEvidence(reader: ViewerReader, factoryId: string): Shared
 		queue,
 		live,
 		summary,
+		lastRun,
 		attention,
 		pendingRequests,
 		requestErrors,
@@ -380,6 +446,7 @@ export function readFactoryStatusList(reader: ViewerReader, daemon?: DaemonStatu
 				control_error: controlError,
 				current_error: currentError,
 				summary,
+				last_run: ev.lastRun,
 			});
 		} catch (error) {
 			const msg = error instanceof Error ? error.message : String(error);
@@ -395,6 +462,7 @@ export function readFactoryStatusList(reader: ViewerReader, daemon?: DaemonStatu
 				control_error: null,
 				current_error: null,
 				summary: unavailableSummary(explanation),
+				last_run: null,
 			});
 		}
 	}
@@ -427,6 +495,7 @@ function damagedDetailResult(
 		uncertain: true,
 		uncertainty: [entry.explanation],
 		summary: null,
+		last_run: null,
 		attention: null,
 		queue: null,
 		live: null,
@@ -508,6 +577,7 @@ export function readFactoryStatusDetail(reader: ViewerReader, rawTarget: string,
 		uncertain: ev.uncertain,
 		uncertainty: ev.uncertainty,
 		summary: ev.summary,
+		last_run: ev.lastRun,
 		attention: ev.attention,
 		queue: ev.queue,
 		live: ev.live,
@@ -624,14 +694,67 @@ export function formatNodeLine(node: LiveGraphNode): string {
 	return `  ${stripTerminalControl(node.id)}  ${state}${meta}${reason}`;
 }
 
+function pad2(value: number): string {
+	return String(value).padStart(2, "0");
+}
+
+function formatLastRunTime(iso: string | null): string | null {
+	if (!iso) return null;
+	const date = new Date(iso);
+	if (Number.isNaN(date.getTime())) return stripTerminalControl(iso);
+	const now = new Date();
+	const hhmm = `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+	const sameDay = date.getFullYear() === now.getFullYear()
+		&& date.getMonth() === now.getMonth()
+		&& date.getDate() === now.getDate();
+	if (sameDay) return hhmm;
+	return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${hhmm}`;
+}
+
+export function formatLastRunLine(lastRun: LastRunSummary | null): string {
+	if (!lastRun) return "Last run: none";
+	const ref = stripTerminalControl(lastRun.reference);
+	const time = formatLastRunTime(lastRun.ended_at);
+	const details = [ref, ...(time ? [time] : [])].join(", ");
+	const restart = lastRun.restart_pending
+		? (lastRun.restart_seq !== undefined && lastRun.max_restarts !== undefined
+			? ` — restart pending (${lastRun.restart_seq}/${lastRun.max_restarts})`
+			: " — restart pending")
+		: "";
+	if (lastRun.state === "cleared") {
+		return `Last run: CLEARED (${details})${restart}`;
+	}
+	const outcome = stripTerminalControl(lastRun.outcome ?? "uncertain").toUpperCase();
+	return `Last run: ${outcome} (${details})${restart}`;
+}
+
+export function formatLastRunShortWord(lastRun: LastRunSummary): string {
+	const word = lastRun.state === "cleared" ? "cleared" : stripTerminalControl(lastRun.outcome ?? "uncertain");
+	return lastRun.restart_pending ? `${word} (restart pending)` : word;
+}
+
+export function formatFactoryEndedWord(row: StatusFactoryRow): string | null {
+	if (row.summary.evidence === "available" && row.summary.state === "ended") {
+		if (row.last_run?.state === "cleared" && row.summary.settlement !== "unsettled") {
+			return "cleared";
+		}
+		if (row.summary.outcome) return stripTerminalControl(row.summary.outcome);
+	}
+	if (row.last_run) return row.last_run.state === "cleared" ? "cleared" : stripTerminalControl(row.last_run.outcome ?? "uncertain");
+	return null;
+}
+
 export function formatFactoryStateLabel(row: StatusFactoryRow): string {
 	if (row.summary.evidence === "unavailable") return "uncertain";
-	const { state, outcome, settlement, progress } = row.summary;
+	const { state, settlement, progress } = row.summary;
 	let label = state;
 	if (state === "running" && progress) label = `running (${progress.finished}/${progress.total})`;
-	else if (state === "ended" && (outcome || settlement)) {
-		const parts = [outcome, settlement].filter(Boolean);
-		label = `ended (${parts.join(", ")})`;
+	else if (state === "ended") {
+		const word = formatFactoryEndedWord(row);
+		if (word) {
+			const restartSuffix = row.last_run?.restart_pending && settlement !== "unsettled" ? ", restart pending" : "";
+			label = `ended (${word}${restartSuffix})`;
+		}
 	}
 	return row.uncertain && state !== "uncertain" ? `${label} [uncertain]` : label;
 }
@@ -683,6 +806,9 @@ export function formatStatusList(result: StatusListResult, options: { all?: bool
 				: baseMgmt;
 		const mgmt = takeoverFailureIds.has(row.factory_id) ? `${mgmtBase} [takeover refused]` : mgmtBase;
 		const stateLabel = formatFactoryStateLabel(row);
+		const lastRunLabel = row.summary.evidence === "available" && row.summary.state !== "ended" && row.last_run
+			? `  last=${formatLastRunShortWord(row.last_run)}`
+			: "";
 		const queueLabel = row.summary.evidence === "available" ? `queue=${row.summary.queue_depth}` : "queue=?";
 		const attnLabel = row.summary.evidence === "available" ? `attention=${row.summary.attention_count}` : "attention=?";
 		const noteText = row.uncertainty.length > 0
@@ -691,7 +817,7 @@ export function formatStatusList(result: StatusListResult, options: { all?: bool
 				? row.summary.explanation
 				: row.summary.reason ?? "";
 		const note = noteText ? ` — ${stripTerminalControl(noteText)}` : "";
-		lines.push(`${stripTerminalControl(row.name)} (${row.factory_id})  ${stripTerminalControl(row.current_version)}  ${mgmt}  ${stateLabel}  ${queueLabel}  ${attnLabel}${note}`);
+		lines.push(`${stripTerminalControl(row.name)} (${row.factory_id})  ${stripTerminalControl(row.current_version)}  ${mgmt}  ${stateLabel}${lastRunLabel}  ${queueLabel}  ${attnLabel}${note}`);
 	}
 	for (const row of result.damaged) {
 		lines.push(`${stripTerminalControl(row.name)} (${row.factory_id})  ${stripTerminalControl(row.current_version)}  damaged/uncertain — ${stripTerminalControl(row.explanation)}`);
@@ -787,6 +913,7 @@ export function formatStatusDetail(detail: StatusDetailResult, width = 100): str
 		...formatTakeoverFailureLines(detail.daemon, f.factory_id),
 		`Factory: ${stripTerminalControl(f.name)} (${f.factory_id})`,
 		`Version: ${stripTerminalControl(f.current_version)}  Management: ${mgmt}  Stopped: ${stopped}  State: ${stateLabel}`,
+		formatLastRunLine(detail.last_run),
 		`Reason: ${stripTerminalControl(detail.reason)}`,
 	];
 	if (detail.uncertainty.length > 0) {

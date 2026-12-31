@@ -27,7 +27,10 @@ import {
 	FactoryStatusNotFoundError,
 	formatAttentionLines,
 	formatDaemonStatusLine,
+	formatFactoryEndedWord,
 	formatFactoryStateLabel,
+	formatLastRunLine,
+	formatLastRunShortWord,
 	formatNodeLine,
 	liveGraphToViewModel,
 	formatStatusDetail,
@@ -553,8 +556,12 @@ function managementLabel(row: StatusFactoryRow): string {
 
 function listStateLabel(row: StatusFactoryRow): string {
 	if (row.summary.evidence === "unavailable") return "uncertain";
-	const { state, outcome } = row.summary;
-	const label = state === "ended" && outcome ? `ended/${outcome}` : state;
+	const { state } = row.summary;
+	let label = state;
+	if (state === "ended") {
+		const word = formatFactoryEndedWord(row);
+		if (word) label = `ended/${word}`;
+	}
 	return row.uncertain && state !== "uncertain" ? `${label} uncertain` : label;
 }
 
@@ -589,14 +596,18 @@ function formatMonitorListGroup(row: StatusFactoryRow, width: number, refused: b
 	const management = `Mgmt: ${managementLabel(row)}`;
 	const name = cleanMonitorText(row.name);
 	const state = listStateLabel(row);
+	const lastRunField = row.summary.evidence === "available" && row.summary.state !== "ended" && row.last_run
+		? [`Last: ${formatLastRunShortWord(row.last_run)}`]
+		: [];
 	const fields = [
+		...lastRunField,
 		`Stopped: ${stoppedLabel(row.stopped)}`, `Queue: ${queue}`, `Attention: ${attention}`,
 		...(row.uncertain || row.summary.evidence === "unavailable" ? ["Evidence: uncertain/damaged"] : []),
 	];
 	const refusalMarker = "[takeover refused]";
 	const full = [`${name} · ${formatFactoryStateLabel(row)}`, version, refused ? `${management} ${refusalMarker}` : management, ...fields].join(" · ");
 	if (clipGraphText(full, width) === full) return [full];
-	const showState = refused || (row.summary.evidence === "available" && (row.summary.progress || row.summary.settlement));
+	const showState = refused || (row.summary.evidence === "available" && Boolean(row.summary.progress || (row.last_run?.restart_pending && row.summary.settlement !== "unsettled")));
 	return [factoryIdentity(name, refused ? refusalMarker : state, width), ...packMonitorFields([
 		...(showState ? [`State: ${formatFactoryStateLabel(row)}`] : []),
 		version, management, ...fields,
@@ -739,7 +750,8 @@ function detailMonitorLines(detail: StatusDetailResult, width: number, height: n
 	add([monitorDaemonLine(detail.daemon, width)], 0);
 	add([`Factory: ${cleanMonitorText(f.name)} · Version: ${cleanMonitorText(f.current_version)}`], 1);
 	add([`State: ${cleanMonitorText(detail.state)}${detail.uncertain && detail.state !== "uncertain" ? " uncertain" : ""}`], 2);
-	for (const refusal of formatTakeoverFailureLines(detail.daemon, f.factory_id)) prose(refusal, 6);
+	prose(formatLastRunLine(detail.last_run), 3);
+	for (const refusal of formatTakeoverFailureLines(detail.daemon, f.factory_id)) prose(refusal, 7);
 	for (const field of packMonitorFields([`Mgmt: ${f.control_error ? "control uncertain" : f.deleted ? "deleted" : f.management ?? "unknown"}`, `Stopped: ${stoppedLabel(f.stopped)}`], width)) add([field], 10);
 	if (detail.damaged || detail.evidence === "unavailable" || detail.uncertain || detail.uncertainty.length > 0) {
 		add([detail.damaged ? "Evidence: damaged/uncertain" : "Evidence: uncertain"], 9);
@@ -751,7 +763,7 @@ function detailMonitorLines(detail: StatusDetailResult, width: number, height: n
 		: detail.uncertain ? "unknown" : 0;
 	add([`Attention: ${attentionCount}`], 8);
 	for (const item of formatAttentionLines(detail).slice(1)) prose(cleanMonitorText(item), 19);
-	for (const [index, row] of queueMonitorLines(detail, width).entries()) add([row], index < 2 ? 4 + index : 12);
+	for (const [index, row] of queueMonitorLines(detail, width).entries()) add([row], index < 2 ? 5 + index : 12);
 	const graph = graphMonitorLines(detail, width);
 	if (graph.length === 1) prose(graph[0]!, 13);
 	else add(graph, 13, Math.min(3, graph.length));
@@ -759,7 +771,7 @@ function detailMonitorLines(detail: StatusDetailResult, width: number, height: n
 	if (!nodes.length) add(["Nodes: 0"], 20);
 	for (const [index, node] of nodes.entries()) {
 		const rows = nodeMonitorLines(node, width);
-		if (index === 0) add([`Nodes: ${nodes.length}`, ...rows], 3, 2, true);
+		if (index === 0) add([`Nodes: ${nodes.length}`, ...rows], 4, 2, true);
 		else add(rows, 14, 1, true);
 	}
 	const [requestCount, firstQuestion, ...choices] = requestChoiceLines(detail);

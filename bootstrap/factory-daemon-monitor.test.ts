@@ -7,7 +7,8 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { clipGraphText } from "./graph-view.ts";
-import { createManagerAuthority, factoryOperations, revokeManagerAuthority } from "../factory/operations.ts";
+import { createManagerAuthority, factoryOperations, revokeManagerAuthority, type ClearanceDecision } from "../factory/operations.ts";
+import { buildInputRow } from "./factory-records.ts";
 import { createRequest, directionProcess, inTransaction, openRequestDatabase } from "./factory-requests.ts";
 import type { GenerateRequest } from "./lifecycle.ts";
 import { atomicJson, completionRecord, readJson, readyPath, resultPath, type WorkerConfig } from "./session-store.ts";
@@ -905,6 +906,153 @@ test("pi-factory monitor shows takeover refusals like status and prioritizes aff
 	const healthy = firstScreenFrame(read(["monitor", "aaa-healthy"]));
 	assert.ok(healthy.includes(refusalLines[1]!), healthy);
 	assert.doesNotMatch(healthy, /Still managed by Pi|zzz-refused/);
+});
+
+test("pi-factory monitor shows last run line, running overlap, clearance, restart pending, none, and omits settled in narrow list", { timeout: 90_000 }, async t => {
+	const f = serviceFixture(t, ["builder"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(statePath, f.service, { coordinationPath });
+	const baseDraft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Monitor last run test",
+		agents: [{ node_id: "build", persona: "builder", sub_task: "Work" }],
+	};
+
+	const settleSingleRun = async (
+		factoryId: string,
+		authority: ReturnType<typeof createManagerAuthority>,
+		reference: string,
+		status: "success" | "failure",
+	) => {
+		ops({ action: "submit", factory_id: factoryId, authority, reference, brief: `Brief for ${reference}` });
+		const run = await ops({ action: "launch", factory_id: factoryId, authority });
+		const buildEntry = run.manifest.pane_manifest[0]!;
+		const buildConfig = readJson<WorkerConfig>(join(run.manifest.session_dir, `${buildEntry.instance_id}.config.json`));
+		atomicJson(
+			resultPath(run.manifest.session_dir, buildEntry.instance_id),
+			completionRecord(buildConfig, { agent_name: buildEntry.persona_name, node_id: "build", status, summary: `${reference} ${status}`, detail: `${reference} ${status}` }, "not_required"),
+		);
+		const settled = await ops({ action: "settle_run", factory_id: factoryId, authority });
+		assert.equal(settled.settled, true);
+	};
+
+	ops({ action: "publish", name: "mon-none", draft: baseDraft, sessionModel });
+
+	const okPub = ops({ action: "publish", name: "mon-ok", draft: baseDraft, sessionModel });
+	const okAuth = createManagerAuthority({ pi_session_id: "sess-mon-ok" });
+	ops({ action: "resume", factory_id: okPub.factory_id, authority: okAuth });
+	await settleSingleRun(okPub.factory_id, okAuth, "mon-ref-ok", "success");
+	revokeManagerAuthority(okAuth);
+
+	const rstPub = ops({ action: "publish", name: "mon-restart", draft: { ...baseDraft, restart: { max_restarts: 2 } }, sessionModel });
+	const rstAuth = createManagerAuthority({ pi_session_id: "sess-mon-restart" });
+	ops({ action: "resume", factory_id: rstPub.factory_id, authority: rstAuth });
+	await settleSingleRun(rstPub.factory_id, rstAuth, "mon-ref-rst", "failure");
+	revokeManagerAuthority(rstAuth);
+
+	const clrPub = ops({ action: "publish", name: "mon-cleared", draft: baseDraft, sessionModel });
+	const clrAuth = createManagerAuthority({ pi_session_id: "sess-mon-cleared" });
+	ops({ action: "resume", factory_id: clrPub.factory_id, authority: clrAuth });
+	ops({ action: "submit", factory_id: clrPub.factory_id, authority: clrAuth, reference: "mon-ref-clr", brief: "Uncertain" });
+	const stuck = await ops({ action: "launch", factory_id: clrPub.factory_id, authority: clrAuth });
+	const stuckEntry = stuck.manifest.pane_manifest[0]!;
+	const stuckConfig = readJson<WorkerConfig>(join(stuck.manifest.session_dir, `${stuckEntry.instance_id}.config.json`));
+	atomicJson(
+		resultPath(stuck.manifest.session_dir, stuckEntry.instance_id),
+		completionRecord(stuckConfig, { agent_name: stuckEntry.persona_name, node_id: "build", status: "failure", summary: "Boom", detail: "Boom" }, "not_required"),
+	);
+	const db = new DatabaseSync(statePath);
+	try {
+		const row = db.prepare("SELECT * FROM factory_inputs WHERE input_id = ?").get(stuck.input_id) as Parameters<typeof buildInputRow>[0];
+		const bad = buildInputRow({ ...row, disposition: "blocked" });
+		db.prepare("UPDATE factory_inputs SET disposition = ?, record_digest = ? WHERE input_id = ?").run(bad.disposition, bad.record_digest, stuck.input_id);
+	} finally {
+		db.close();
+	}
+	const decision: ClearanceDecision = { reason: "Verified exited", evidence: "No process alive", acknowledged_unknown_effects: true };
+	const cleared = await ops({ action: "clear_hold", factory_id: clrPub.factory_id, input_id: stuck.input_id, attempt_id: stuck.attempt_id, task_id: stuck.task_id, authority: clrAuth, confirm: async () => decision });
+	assert.equal(cleared.cleared, true);
+	revokeManagerAuthority(clrAuth);
+
+	// Launch running overlap factory last so it can hold the shared checkout.
+	const runPub = ops({ action: "publish", name: "mon-running", draft: baseDraft, sessionModel });
+	const runAuth = createManagerAuthority({ pi_session_id: "sess-mon-running" });
+	ops({ action: "resume", factory_id: runPub.factory_id, authority: runAuth });
+	await settleSingleRun(runPub.factory_id, runAuth, "mon-ref-prev", "failure");
+	ops({ action: "submit", factory_id: runPub.factory_id, authority: runAuth, reference: "mon-ref-now", brief: "Second run" });
+	const activeRun = await ops({ action: "launch", factory_id: runPub.factory_id, authority: runAuth });
+	const activeBuild = activeRun.manifest.pane_manifest[0]!;
+	const proc = directionProcess(process.pid);
+	atomicJson(readyPath(activeRun.manifest.session_dir, activeBuild.instance_id), {
+		version: 2 as const,
+		task_id: activeRun.task_id,
+		token: activeRun.manifest.token,
+		instance_id: activeBuild.instance_id,
+		session_id: `sess-${activeBuild.instance_id}`,
+		direction_incarnation: "inc-mon-running-1",
+		pid: process.pid,
+		start_time: proc.start,
+		recorded_at: new Date().toISOString(),
+	});
+	atomicJson(join(activeRun.manifest.session_dir, `${activeBuild.instance_id}.progress.json`), {
+		token: activeRun.manifest.token,
+		state: "working",
+		attempt_id: activeBuild.attempt_id,
+		updated_at: Date.now(),
+		started_at: Date.now(),
+	});
+	revokeManagerAuthority(runAuth);
+
+	const env = makeEnv(f.root);
+	env.HOME = f.home;
+	env.PI_BOOTSTRAP_STATE_DIR = join(f.home, ".pi", "agent", "bootstrap-sessions");
+	env.PI_FACTORY_STATE_DIR = f.root;
+	env.PI_FACTORY_COORDINATION_DIR = f.root;
+	env.PI_FACTORY_DAEMON_SOCKET = join(f.root, "absent.sock");
+
+	const monitorFrame = (args: string[], width = 80, rows = 24) => {
+		const res = runInPty(["monitor", ...args, "--interval", "0.1"], env, 0.1, width, rows);
+		assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+		assertPtyRestored(res.stdout);
+		const frame = firstScreenFrame(res.stdout);
+		assertLinesFit(frame, width);
+		return frame;
+	};
+
+	const wideList = monitorFrame([], 140, 24);
+	assert.doesNotMatch(wideList, /\bsettled\b/i, wideList);
+	assert.match(wideList, /mon-ok.*ended \(succeeded\)/);
+	assert.match(wideList, /mon-restart.*ended \(failed, restart pending\)/);
+	assert.match(wideList, /mon-cleared · ended\/cleared/);
+	assert.match(wideList, /mon-running · running[\s\S]*?Last: failed/);
+
+	const narrowList = monitorFrame([], 40, 30);
+	assert.doesNotMatch(narrowList, /\bsettled\b/i, narrowList);
+	assert.match(narrowList, /mon-ok · ended\/succeeded/);
+	assert.match(narrowList, /mon-restart · ended\/failed/);
+	assert.match(narrowList, /State: ended \(failed, restart pending\)/);
+	assert.match(narrowList, /mon-cleared · ended\/cleared/);
+	assert.match(narrowList, /mon-running · running/);
+	assert.match(narrowList, /Last: failed/);
+
+	const noneDetail = monitorFrame(["mon-none"]);
+	assert.match(noneDetail, /Last run: none/);
+
+	const okDetail = monitorFrame(["mon-ok"]);
+	assert.match(okDetail, /Last run: SUCCEEDED \(mon-ref-ok, \d{2}:\d{2}\)/);
+
+	const runDetail = monitorFrame(["mon-running"]);
+	assert.match(runDetail, /State: running/);
+	assert.match(runDetail, /Last run: FAILED \(mon-ref-prev, \d{2}:\d{2}\)/);
+
+	const rstDetail = monitorFrame(["mon-restart"]);
+	assert.match(rstDetail, /Last run: FAILED \(mon-ref-rst, \d{2}:\d{2}\) — restart pending \(1\/2\)/);
+
+	const clrDetail = monitorFrame(["mon-cleared"]);
+	const clrLine = clrDetail.split("\n").find(l => l.startsWith("Last run:"))!;
+	assert.match(clrLine, /^Last run: CLEARED \(mon-ref-clr, \d{2}:\d{2}\)$/);
 });
 
 test("pi-factory monitor refuses non-terminal output and points to status without changing storage", () => {
