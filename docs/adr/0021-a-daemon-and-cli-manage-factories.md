@@ -30,3 +30,10 @@ Factories originally required an interactive Pi session for management. The **Fa
 - **Human-only is no longer enforced by the interface.** An agent with `bash` can run the CLI, including to submit work to its own factory or answer its own direction requests. Refusing Bootstrap worker sessions is a guard, not a security boundary.
 - Constraint proposals are written by the managing session's model, so a daemon that never prompts its model produces none. Adding them later costs model tokens.
 - A Factory file is not the only source of a new version: a changed persona file or model alias also changes the resolved definition.
+
+## Amendment: one-shot runs (2026-12-31, not built yet)
+
+`pi-factory run <factory>` is an exception to "the daemon is the manager". For a factory the daemon does not manage, it starts a private manager, a wrapped Pi as `serve` is, for that one factory, runs one **Factory input** until it is final, releases management and exits. It does not take over the daemon's factories or take its lock or socket, and never replaces a live manager. When the daemon already manages the factory, `run` submits through the daemon and waits.
+
+This gives a command line a result without a long-running daemon, while reusing Pi's trust check, the factory handlers and the queue watcher. An in-process manager without Pi stays deferred, so that those rules do not exist twice. `run` alone waits and exits with a code for the outcome.
+

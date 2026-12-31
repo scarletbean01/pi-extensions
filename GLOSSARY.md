@@ -94,6 +94,10 @@ _Avoid_: Free-text guidance, verdict
 One launch of a plan of nodes, from release to cleanup, identified by its task ID.
 _Avoid_: Job, session (for the whole launch)
 
+**Run outcome**:
+What a **Run** ended as, judged from its **Nodes**: succeeded, partial, skipped, cancelled, blocked or failed, and succeeded only when every node succeeded. A run that has not ended is incomplete or needs a person. It is separate from **Settlement**, which says only that nothing from the run can still act.
+_Avoid_: Result, status, settled or done (to mean succeeded)
+
 **Direct run**:
 A run launched by the `bootstrap` tool itself, with no factory managing it. It has the same node behaviour as a factory run; a factory adds only supervision and durable records around it.
 _Avoid_: Standalone run, unmanaged run
