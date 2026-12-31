@@ -38,7 +38,7 @@ import {
 	type FactoryCommandMessage,
 } from "./factory/daemon.ts";
 import { sanitizeOperatorText } from "./factory/viewer/sanitize.ts";
-import { buildQueueView, formatQueueTable } from "./factory/queue.ts";
+import { attemptCannotSettle, buildQueueView, formatQueueTable, formatRemovableInputChoice, listRemovableInputs, type RemovableInputEntry } from "./factory/queue.ts";
 import { classifyRunAttentionForDaemon, createDaemonRunLogStore, planDaemonRunLogLines, type DaemonRunLogStore } from "./factory/daemon-run-log.ts";
 import { createFactoryQueueScheduler } from "./factory/scheduler.ts";
 import { readFactoryFile } from "./factory/draft.ts";
@@ -933,7 +933,11 @@ export default function (pi: ExtensionAPI) {
 
 	const COMPLETION_CACHE_TTL_MS = 2000;
 	let completionCache: { expiresAt: number; entries: Array<{ factory_id: string; name: string; current_version?: string; management?: string; deleted?: boolean }>; fallback?: boolean } | undefined;
-	const invalidateCompletionCache = () => { completionCache = undefined; };
+	const discardInputCompletionCache = new Map<string, { expiresAt: number; entries: RemovableInputEntry[] }>();
+	const invalidateCompletionCache = () => {
+		completionCache = undefined;
+		discardInputCompletionCache.clear();
+	};
 
 	type FactoryCommandOptions = { watchCtx?: ExtensionContext; controlRequest?: DaemonRequest };
 	const controlText = (req: DaemonRequest, key: string): string | undefined => {
@@ -1374,7 +1378,56 @@ export default function (pi: ExtensionAPI) {
 			}
 			return null;
 		}
-		if (!FACTORY_TARGET_SUBCOMMANDS.has(sub) || argPrefix.includes(" ")) return null;
+		if (!FACTORY_TARGET_SUBCOMMANDS.has(sub)) return null;
+		if (argPrefix.includes(" ")) {
+			if (sub !== "discard") return null;
+			const argSpaceIdx = argPrefix.indexOf(" ");
+			const factoryToken = argPrefix.slice(0, argSpaceIdx);
+			const inputPrefix = argPrefix.slice(argSpaceIdx + 1);
+			if (!factoryToken || inputPrefix.includes(" ")) return null;
+			const now = Date.now();
+			let entries: Array<{ factory_id: string; name: string; current_version?: string; management?: string; deleted?: boolean }>;
+			let isFallback = false;
+			if (completionCache && now < completionCache.expiresAt) {
+				entries = completionCache.entries;
+				isFallback = Boolean(completionCache.fallback);
+			} else {
+				try { entries = factory({ action: "list", all: true }); }
+				catch {
+					isFallback = true;
+					try { entries = factory({ action: "identities" }); }
+					catch { return null; }
+				}
+				completionCache = { expiresAt: now + COMPLETION_CACHE_TTL_MS, entries, fallback: isFallback };
+			}
+			if (isFallback) return null;
+			const activeEntries = entries.filter(entry => !entry.deleted);
+			const idMatch = activeEntries.find(entry => entry.factory_id === factoryToken);
+			const nameMatches = idMatch ? [idMatch] : activeEntries.filter(entry => entry.name === factoryToken);
+			if (nameMatches.length !== 1) return null;
+			const resolved = nameMatches[0]!;
+			let cachedInputs = discardInputCompletionCache.get(resolved.factory_id);
+			if (!cachedInputs || now >= cachedInputs.expiresAt) {
+				try {
+					const view = factory({ action: "inspect", factory_id: resolved.factory_id });
+					cachedInputs = {
+						expiresAt: now + COMPLETION_CACHE_TTL_MS,
+						entries: listRemovableInputs(view).filter(item => item.discardable),
+					};
+					discardInputCompletionCache.set(resolved.factory_id, cachedInputs);
+				} catch {
+					return null;
+				}
+			}
+			const matches = cachedInputs.entries
+				.filter(item => item.input_id.startsWith(inputPrefix))
+				.map(item => ({
+					value: `discard ${factoryToken} ${item.input_id}`,
+					label: item.input_id,
+					description: formatRemovableInputChoice(item),
+				}));
+			return matches.length > 0 ? matches : null;
+		}
 		const now = Date.now();
 		let entries: Array<{ factory_id: string; name: string; current_version?: string; management?: string; deleted?: boolean }>;
 		let isFallback = false;
@@ -1665,22 +1718,188 @@ export default function (pi: ExtensionAPI) {
 					return stopped;
 				}
 				if (action === "discard") {
-					const { factoryId, factoryName, capturedBinding, authority } = beginManagerCommand(ctx, rest, { usage: "/factory discard <factory> <input-id>", args: 2, subject: "discard", needsUi: true });
-					const inputId = validateFactoryToken(rest[1], "input_id");
-					const result = await factory({ action: "discard", factory_id: factoryId, input_id: inputId, authority, assertAuthority: () => assertLiveAuthority(ctx, authority, capturedBinding), confirm: async target => {
+					const runDiscardInput = async (
+						factoryId: string,
+						factoryName: string,
+						inputId: string,
+						capturedBinding: SessionBinding,
+						authority: ManagerAuthority,
+					) => {
+						const result = await factory({ action: "discard", factory_id: factoryId, input_id: inputId, authority, assertAuthority: () => assertLiveAuthority(ctx, authority, capturedBinding), confirm: async target => {
+							assertLiveAuthority(ctx, authority, capturedBinding);
+							if (target.discard_kind === "pending_restart" && target.pending_restart) {
+								const r = target.pending_restart;
+								return ctx.ui.confirm("Call off pending factory restart?", `Factory ${factoryName} (${target.factory_id}), input ${target.input_id}, reference ${target.reference}, pending restart ${r.restart_seq}/${r.max_restarts} (${r.remaining_restarts} remaining, trigger: ${r.trigger}, reason: ${r.reason}), bound ${target.bound_version}. ${target.consequences}`);
+							}
+							if (target.discard_kind === "failed_launch" && target.failed_attempt) {
+								const a = target.failed_attempt;
+								return ctx.ui.confirm("Discard failed factory launch?", `Factory ${factoryName} (${target.factory_id}), input ${target.input_id}, reference ${target.reference}, failed launch ${a.task_id} (attempt ${a.attempt_id}${a.cause ? `, cause: ${a.cause}` : ""}), bound ${target.bound_version}. ${target.consequences}`);
+							}
+							return ctx.ui.confirm("Discard unstarted factory input?", `Factory ${factoryName} (${target.factory_id}), input ${target.input_id}, reference ${target.reference}, ${target.queue_position_kind === "waiting" ? "queue position" : "acceptance ordinal (waiting position unavailable)"} ${target.queue_position}, bound ${target.bound_version}. ${target.consequences}`);
+						} });
+						ctx.ui.notify(result ? JSON.stringify(result, null, 2) : "Discard cancelled; nothing changed", "info");
+						return result ?? { discarded: false };
+					};
+					const runCancelFromDiscard = async (
+						factoryId: string,
+						factoryName: string,
+						capturedBinding: SessionBinding,
+						authority: ManagerAuthority,
+					) => {
+						assertDaemonManagesFactory(factoryId, factoryName, authority, "cancel");
+						const currentView = factory({ action: "inspect", factory_id: factoryId });
+						const held = heldReleasedAttempt(currentView);
+						if (!held) throw new Error("No released run currently holds this factory's capacity; inspect again");
+						const cannotSettleBefore = attemptCannotSettle(held);
+						const invokeCancel = () => factory({
+							action: "cancel_run",
+							factory_id: factoryId,
+							input_id: held.input_id,
+							attempt_id: held.attempt_id,
+							task_id: held.task_id,
+							authority,
+							assertAuthority: () => assertLiveAuthority(ctx, authority, capturedBinding),
+							confirm: target => {
+								assertLiveAuthority(ctx, authority, capturedBinding);
+								const clearanceNote = cannotSettleBefore
+									? ` This run cannot settle and needs operator clearance (/factory clear ${factoryId}); discard never clears a hold on its own.`
+									: ` If it cannot settle, it will need operator clearance (/factory clear ${factoryId}); discard never clears a hold on its own.`;
+								return ctx.ui.confirm(
+									"Cancel running factory input?",
+									`This is a cancellation, not a discard. Factory ${factoryName} (${factoryId}), input ${target.input_id}, attempt ${target.attempt_id}, run ${target.task_id}, version ${target.bound_version}. Cancellation is not instant; capacity stays held until the run settles, and no restart will follow.${clearanceNote} ${target.consequences}`,
+								);
+							},
+						});
+						let result: Awaited<ReturnType<typeof invokeCancel>>;
+						try {
+							result = await invokeCancel();
+						} catch (error) {
+							if (cannotSettleBefore) {
+								throw new Error(`${errorMessage(error)}. This run cannot settle and needs operator clearance (/factory clear ${factoryId}); discard never clears a hold on its own.`);
+							}
+							throw error;
+						}
+						if (!result.cancelled) {
+							ctx.ui.notify("Cancellation declined; nothing changed", "info");
+							return result;
+						}
+						let cannotSettleAfter = cannotSettleBefore;
+						try {
+							const afterView = factory({ action: "inspect", factory_id: factoryId });
+							const afterHeld = heldReleasedAttempt(afterView);
+							if (afterHeld && afterHeld.attempt_id === result.target.attempt_id) {
+								cannotSettleAfter = attemptCannotSettle(afterHeld);
+							}
+						} catch { /* fall back to pre-cancel observation */ }
+						if (cannotSettleAfter) {
+							ctx.ui.notify(
+								`Cancellation requested for ${result.target.task_id} (input ${result.target.input_id}); no restart will follow. This run cannot settle and needs operator clearance (/factory clear ${factoryId}). Capacity stays held until settled or cleared; discard never clears a hold on its own.`,
+								"warning",
+							);
+						} else {
+							ctx.ui.notify(
+								`Cancellation requested for ${result.target.task_id} (input ${result.target.input_id}); no restart will follow. Cancellation is not instant; capacity stays held until the run settles. Use /factory inspect ${factoryId} to watch settlement. If the run cannot settle, it needs operator clearance (/factory clear ${factoryId}); discard never clears a hold on its own.`,
+								"info",
+							);
+						}
+						return result;
+					};
+
+					if (rest.length > 2) throw new Error("Usage: /factory discard [factory [input-id]]");
+					if (rest.length === 2) {
+						const { factoryId, factoryName, capturedBinding, authority } = beginManagerCommand(ctx, rest, { usage: "/factory discard [factory [input-id]]", args: [1, 2], subject: "discard", needsUi: true });
+						const inputId = validateFactoryToken(rest[1], "input_id");
+						return await runDiscardInput(factoryId, factoryName, inputId, capturedBinding, authority);
+					}
+					if (inAgentSession()) throw new Error("Factory discard cannot run from a Bootstrap worker session");
+					if (!ctx.hasUI) throw new Error("Factory discard requires an interactive Pi session with a UI");
+					if (typeof ctx.ui?.select !== "function") throw new Error("Interactive /factory discard requires Pi UI picker support");
+
+					let factoryId: string;
+					let factoryName: string;
+					let entries: RemovableInputEntry[];
+					let capturedBinding: SessionBinding;
+					let authority: ManagerAuthority;
+					if (rest.length === 1) {
+						({ factoryId, factoryName, capturedBinding, authority } = beginManagerCommand(ctx, rest, { usage: "/factory discard [factory [input-id]]", args: [1, 2], subject: "discard", needsUi: true }));
+						const view = factory({ action: "inspect", factory_id: factoryId });
+						entries = listRemovableInputs(view);
+						if (entries.length === 0) {
+							ctx.ui.notify(`Nothing to discard or cancel in ${factoryName} (${factoryId}).`, "info");
+							return { discarded: false };
+						}
+					} else {
+						capturedBinding = currentBinding(ctx);
+						authority = ensureAuthority(ctx);
+						const listed = factory({ action: "list" });
+						const candidates: Array<{ factoryId: string; factoryName: string; entries: RemovableInputEntry[] }> = [];
+						let skippedCount = 0;
+						for (const item of listed) {
+							try {
+								const view = factory({ action: "inspect", factory_id: item.factory_id });
+								const itemEntries = listRemovableInputs(view);
+								if (itemEntries.length > 0) {
+									candidates.push({ factoryId: item.factory_id, factoryName: view.factory.name, entries: itemEntries });
+								}
+							} catch {
+								skippedCount++;
+							}
+						}
+						if (candidates.length === 0) {
+							const skippedNote = skippedCount > 0 ? ` (${skippedCount} ${skippedCount === 1 ? "factory" : "factories"} could not be inspected)` : "";
+							ctx.ui.notify(`Nothing to discard or cancel in any factory.${skippedNote}`, "info");
+							return { discarded: false };
+						}
+						let chosen = candidates[0]!;
+						if (candidates.length > 1) {
+							const factoryChoices = candidates.map(c => {
+								const discardable = c.entries.filter(e => e.discardable).length;
+								const running = c.entries.filter(e => !e.discardable).length;
+								const parts = [
+									discardable > 0 ? `${discardable} discardable` : undefined,
+									running > 0 ? `${running} running` : undefined,
+								].filter(Boolean);
+								return `${c.factoryName} (${c.factoryId}) — ${parts.join(", ")}`;
+							});
+							const selectedFactory = await ctx.ui.select("Select a factory to discard or cancel work from", factoryChoices);
+							if (typeof selectedFactory !== "string") {
+								ctx.ui.notify("Discard cancelled; nothing changed", "info");
+								return { discarded: false };
+							}
+							const factoryIdx = factoryChoices.indexOf(selectedFactory);
+							if (factoryIdx < 0 || !candidates[factoryIdx]) {
+								ctx.ui.notify("Discard cancelled; nothing changed", "info");
+								return { discarded: false };
+							}
+							chosen = candidates[factoryIdx]!;
+						}
 						assertLiveAuthority(ctx, authority, capturedBinding);
-						if (target.discard_kind === "pending_restart" && target.pending_restart) {
-							const r = target.pending_restart;
-							return ctx.ui.confirm("Call off pending factory restart?", `Factory ${factoryName} (${target.factory_id}), input ${target.input_id}, reference ${target.reference}, pending restart ${r.restart_seq}/${r.max_restarts} (${r.remaining_restarts} remaining, trigger: ${r.trigger}, reason: ${r.reason}), bound ${target.bound_version}. ${target.consequences}`);
-						}
-						if (target.discard_kind === "failed_launch" && target.failed_attempt) {
-							const a = target.failed_attempt;
-							return ctx.ui.confirm("Discard failed factory launch?", `Factory ${factoryName} (${target.factory_id}), input ${target.input_id}, reference ${target.reference}, failed launch ${a.task_id} (attempt ${a.attempt_id}${a.cause ? `, cause: ${a.cause}` : ""}), bound ${target.bound_version}. ${target.consequences}`);
-						}
-						return ctx.ui.confirm("Discard unstarted factory input?", `Factory ${factoryName} (${target.factory_id}), input ${target.input_id}, reference ${target.reference}, ${target.queue_position_kind === "waiting" ? "queue position" : "acceptance ordinal (waiting position unavailable)"} ${target.queue_position}, bound ${target.bound_version}. ${target.consequences}`);
-					} });
-					ctx.ui.notify(result ? JSON.stringify(result, null, 2) : "Discard cancelled; nothing changed", "info");
-					return result ?? { discarded: false };
+						factoryId = chosen.factoryId;
+						factoryName = chosen.factoryName;
+						entries = chosen.entries;
+					}
+
+					factory({ action: "verify_manager", factory_id: factoryId, authority });
+					const entryChoices = entries.map(formatRemovableInputChoice);
+					const selectedEntry = await ctx.ui.select(
+						`Select work to discard or cancel in ${factoryName} (${factoryId})`,
+						entryChoices,
+					);
+					if (typeof selectedEntry !== "string") {
+						ctx.ui.notify("Discard cancelled; nothing changed", "info");
+						return { discarded: false };
+					}
+					const entryIdx = entryChoices.indexOf(selectedEntry);
+					const entry = entryIdx >= 0 ? entries[entryIdx] : undefined;
+					if (!entry) {
+						ctx.ui.notify("Discard cancelled; nothing changed", "info");
+						return { discarded: false };
+					}
+					assertLiveAuthority(ctx, authority, capturedBinding);
+					if (entry.discardable) {
+						return await runDiscardInput(factoryId, factoryName, entry.input_id, capturedBinding, authority);
+					}
+					return await runCancelFromDiscard(factoryId, factoryName, capturedBinding, authority);
 				}
 				if (action === "delete") {
 					const { factoryId, capturedBinding, authority } = beginManagerCommand(ctx, rest, { usage: "/factory delete <factory>", args: 1, subject: "deletion", needsUi: true, allowDeleted: true });
@@ -2278,11 +2497,11 @@ export default function (pi: ExtensionAPI) {
 					ctx.ui.notify(JSON.stringify(launchPayload, null, 2), "info");
 					return launchPayload;
 				}
-				throw new Error("Usage: /factory [list | inspect <factory> [version] | queue <factory> [--open | --all] [--json] | metrics <factory> [--json] | outcome <factory> <input-id> <merged|reverted|abandoned|escaped-defect> [note] | receipt <factory> <reference> | viewer [stop | status] | publish | update <factory> | restore <factory> <version> | add <factory> | resume <factory> | takeover <factory> | stop <factory> | discard <factory> <input-id> | delete <factory> | submit <factory> [reference] | launch <factory> | retry <factory> <input-id> <previous-attempt-id> | cancel <factory> | settle <factory> | clear <factory> | redeliver <factory> <successor-node> [source-node] | requests <factory> | respond <factory> <request-id> | wake <factory> <request-id> | proposals <factory> | review-proposal <factory> <proposal-id> | retire-constraint <factory> <constraint-id> | resolve-conflict <factory> <proposal-id>]");
+				throw new Error("Usage: /factory [list | inspect <factory> [version] | queue <factory> [--open | --all] [--json] | metrics <factory> [--json] | outcome <factory> <input-id> <merged|reverted|abandoned|escaped-defect> [note] | receipt <factory> <reference> | viewer [stop | status] | publish | update <factory> | restore <factory> <version> | add <factory> | resume <factory> | takeover <factory> | stop <factory> | discard [factory [input-id]] | delete <factory> | submit <factory> [reference] | launch <factory> | retry <factory> <input-id> <previous-attempt-id> | cancel <factory> | settle <factory> | clear <factory> | redeliver <factory> <successor-node> [source-node] | requests <factory> | respond <factory> <request-id> | wake <factory> <request-id> | proposals <factory> | review-proposal <factory> <proposal-id> | retire-constraint <factory> <constraint-id> | resolve-conflict <factory> <proposal-id>]");
 	};
 
 	pi.registerCommand("factory", {
-		description: "Discover, inspect, publish, update or restore versions, explicitly resume management, submit plain-text briefs, launch the FIFO head, retry an unreleased launch, discard an unstarted input or pending restart, cancel a run, settle a finished one or clear an uncertain hold, record post-settlement outcomes, view metrics, or recover receipts for a software factory",
+		description: "Discover, inspect, publish, update or restore versions, explicitly resume management, submit plain-text briefs, launch the FIFO head, retry an unreleased launch, discard an unstarted input, failed launch, or pending restart (or cancel the running input from a list), cancel a run, settle a finished one or clear an uncertain hold, record post-settlement outcomes, view metrics, or recover receipts for a software factory",
 		getArgumentCompletions: getFactoryArgumentCompletions,
 		async handler(args, ctx) {
 			activate("factory_inspect");

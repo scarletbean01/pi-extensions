@@ -50,6 +50,7 @@ function setupUiHarness(t: test.TestContext) {
 	const tabs: Array<{ tab_id: string; pane_id: string; terminal_id: string; label: string; cwd: string }> = [];
 	let seq = 0;
 	let tabCreateError: string | undefined;
+	let paneRunError: string | undefined;
 	registerBootstrap({
 		sendMessage: () => {},
 		registerTool: () => {},
@@ -89,6 +90,11 @@ function setupUiHarness(t: test.TestContext) {
 				const regDir = join(cfg.coms_dir, "projects", cfg.coms_project, "agents");
 				mkdirSync(regDir, { recursive: true });
 				atomicJson(join(regDir, `${instance}.json`), ready);
+				if (paneRunError) {
+					const err = paneRunError;
+					paneRunError = undefined;
+					return { code: 1, stdout: "", stderr: err };
+				}
 				return ok();
 			}
 			return ok();
@@ -108,8 +114,10 @@ function setupUiHarness(t: test.TestContext) {
 	const makeCtx = (overrides: {
 		sessionId?: string;
 		sessionFile?: string;
+		hasUI?: boolean;
 		editor?: (title: string, initial?: string) => Promise<string | undefined>;
 		confirm?: (title: string, message: string) => Promise<boolean>;
+		select?: (title: string, choices: string[]) => Promise<string | undefined>;
 	} = {}) => {
 		const notifications: Array<[string, string]> = [];
 		const sid = overrides.sessionId ?? "rst-ui-sess";
@@ -118,7 +126,7 @@ function setupUiHarness(t: test.TestContext) {
 			cwd,
 			model: { provider: "provider", id: "model" },
 			thinkingLevel: "medium",
-			hasUI: true,
+			hasUI: overrides.hasUI ?? true,
 			isProjectTrusted: () => true,
 			sessionManager: { getSessionId: () => sid, getSessionFile: () => sfile },
 			executeTool: async () => ({ isError: false, content: [{ type: "text", text: JSON.stringify({ status: "sent" }) }] }),
@@ -126,7 +134,7 @@ function setupUiHarness(t: test.TestContext) {
 				notify: (message: string, level: string) => { notifications.push([message, level]); },
 				editor: overrides.editor ?? (async () => undefined),
 				confirm: overrides.confirm ?? (async () => true),
-				select: async (_t: string, choices: string[]) => choices[0],
+				select: overrides.select ?? (async (_t: string, choices: string[]) => choices[0]),
 				input: async () => "reason",
 				setTheme: () => ({ success: true }),
 				setStatus: () => {},
@@ -156,7 +164,16 @@ function setupUiHarness(t: test.TestContext) {
 		throw new Error(`Timed out waiting for ${label}`);
 	};
 
-	return { root, cwd, commands, makeCtx, failRun, waitFor, setNextTabCreateError: (err: string | undefined) => { tabCreateError = err; } };
+	return {
+		root,
+		cwd,
+		commands,
+		makeCtx,
+		failRun,
+		waitFor,
+		setNextTabCreateError: (err: string | undefined) => { tabCreateError = err; },
+		setNextPaneRunError: (err: string | undefined) => { paneRunError = err; },
+	};
 }
 
 test("fr-05 fix S4 & N3: bootstrap watcher emits single pending/exhausted alerts and discard confirms with restart title", async t => {
@@ -386,4 +403,371 @@ test("/factory discard confirms failed launch with which launch failed and that 
 	const recAfterAccept = h.makeCtx({ sessionId: "dfl-ui-1" });
 	await factoryCmd.handler(`receipt ${fac.factory_id} dfl-ui-ref`, recAfterAccept.ctx);
 	assert.equal(JSON.parse(recAfterAccept.notifications.at(-1)![0]).disposition, "discarded");
+});
+
+test("/factory discard picker: factory selection, skip-when-one, Esc no-op, empty message, no-UI refusal, and usage text", async t => {
+	const h = setupUiHarness(t);
+	const factoryCmd = h.commands.get("factory");
+	assert.ok(factoryCmd);
+
+	const publishFactory = async (name: string) => {
+		const pub = h.makeCtx({
+			editor: async () => JSON.stringify({
+				name,
+				draft: {
+					topology: "graph",
+					task: `Discard picker test ${name}`,
+					project_cwd: h.cwd,
+					agents: [{ node_id: "impl", persona: "implementer", sub_task: "Do work" }],
+				},
+			}),
+			confirm: async () => true,
+		});
+		await factoryCmd.handler("publish", pub.ctx);
+		return JSON.parse(pub.notifications.at(-1)![0]) as { factory_id: string };
+	};
+
+	const facA = await publishFactory("dp-alpha");
+	const facB = await publishFactory("dp-beta");
+
+	// Without UI, all forms refuse.
+	for (const cmdArgs of ["discard", `discard ${facA.factory_id}`, `discard ${facA.factory_id} some-id`]) {
+		const noUi = h.makeCtx({ sessionId: "dp-noui", hasUI: false });
+		await factoryCmd.handler(cmdArgs, noUi.ctx);
+		assert.equal(noUi.notifications.at(-1)?.[1], "error", cmdArgs);
+		assert.match(noUi.notifications.at(-1)![0], /requires an interactive Pi session with a UI/i);
+	}
+
+	// Usage text reflects optional factory and input-id.
+	const badSub = h.makeCtx({ sessionId: "dp-usage" });
+	await factoryCmd.handler("not-a-subcommand", badSub.ctx);
+	assert.match(badSub.notifications.at(-1)![0], /discard \[factory \[input-id\]\]/);
+	const tooMany = h.makeCtx({ sessionId: "dp-usage" });
+	await factoryCmd.handler(`discard ${facA.factory_id} inp-1 extra`, tooMany.ctx);
+	assert.match(tooMany.notifications.at(-1)![0], /Usage: \/factory discard \[factory \[input-id\]\]/);
+
+	// Nothing to remove says so for both /factory discard and /factory discard <factory>.
+	const emptyAll = h.makeCtx({ sessionId: "dp-s" });
+	await factoryCmd.handler("discard", emptyAll.ctx);
+	assert.match(emptyAll.notifications.at(-1)![0], /Nothing to discard or cancel/i);
+	const emptyOne = h.makeCtx({ sessionId: "dp-s" });
+	await factoryCmd.handler(`discard ${facA.factory_id}`, emptyOne.ctx);
+	assert.match(emptyOne.notifications.at(-1)![0], /Nothing to discard or cancel/i);
+
+	// Resume, submit, and immediately stop both factories so the watcher never auto-launches queued inputs.
+	await factoryCmd.handler(`resume ${facA.factory_id}`, h.makeCtx({ sessionId: "dp-s" }).ctx);
+	const subA = h.makeCtx({ sessionId: "dp-s", editor: async () => "Alpha brief text" });
+	await factoryCmd.handler(`submit ${facA.factory_id} alpha-ref`, subA.ctx);
+	await factoryCmd.handler(`stop ${facA.factory_id}`, h.makeCtx({ sessionId: "dp-s", confirm: async () => true }).ctx);
+	const inpA = JSON.parse(subA.notifications.at(-1)![0]) as { input_id: string };
+
+	// Only one factory (facA) has something to remove -> factory picker is skipped.
+	const promptsWhenOne: string[] = [];
+	let seenChoicesWhenOne: string[] = [];
+	const escEntry = h.makeCtx({
+		sessionId: "dp-s",
+		select: async (title, choices) => {
+			promptsWhenOne.push(title);
+			seenChoicesWhenOne = choices;
+			return undefined;
+		},
+	});
+	await factoryCmd.handler("discard", escEntry.ctx);
+	assert.equal(promptsWhenOne.length, 1, "must skip factory picker when only one factory has removable work");
+	assert.match(promptsWhenOne[0]!, /dp-alpha/);
+	assert.ok(seenChoicesWhenOne.some(c => c.includes("alpha-ref") && c.includes("Alpha brief text") && c.includes("queued")));
+	const recAAfterEsc = h.makeCtx({ sessionId: "dp-s" });
+	await factoryCmd.handler(`receipt ${facA.factory_id} alpha-ref`, recAAfterEsc.ctx);
+	assert.equal(JSON.parse(recAAfterEsc.notifications.at(-1)![0]).disposition, "queued", "Esc at entry list must change nothing");
+
+	// Add removable work to facB -> now factory picker is shown first.
+	await factoryCmd.handler(`resume ${facB.factory_id}`, h.makeCtx({ sessionId: "dp-s" }).ctx);
+	const subB = h.makeCtx({ sessionId: "dp-s", editor: async () => "Beta brief text" });
+	await factoryCmd.handler(`submit ${facB.factory_id} beta-ref`, subB.ctx);
+	await factoryCmd.handler(`stop ${facB.factory_id}`, h.makeCtx({ sessionId: "dp-s", confirm: async () => true }).ctx);
+	const inpB = JSON.parse(subB.notifications.at(-1)![0]) as { input_id: string };
+
+	// Esc at factory list changes nothing.
+	const promptsEscFac: string[] = [];
+	const escFac = h.makeCtx({
+		sessionId: "dp-s",
+		select: async (title, choices) => {
+			promptsEscFac.push(title);
+			assert.ok(choices.some(c => c.includes("dp-alpha")));
+			assert.ok(choices.some(c => c.includes("dp-beta")));
+			return undefined;
+		},
+	});
+	await factoryCmd.handler("discard", escFac.ctx);
+	assert.equal(promptsEscFac.length, 1);
+	assert.match(promptsEscFac[0]!, /Select a factory/i);
+	for (const [facId, ref] of [[facA.factory_id, "alpha-ref"], [facB.factory_id, "beta-ref"]] as const) {
+		const rec = h.makeCtx({ sessionId: "dp-s" });
+		await factoryCmd.handler(`receipt ${facId} ${ref}`, rec.ctx);
+		assert.equal(JSON.parse(rec.notifications.at(-1)![0]).disposition, "queued");
+	}
+
+	// Pick facB from factory picker, then pick its queued input and confirm -> discarded.
+	const pickB = h.makeCtx({
+		sessionId: "dp-s",
+		select: async (_title, choices) => choices.find(c => c.includes("dp-beta") || c.includes("beta-ref")),
+		confirm: async (title) => {
+			assert.equal(title, "Discard unstarted factory input?");
+			return true;
+		},
+	});
+	await factoryCmd.handler("discard", pickB.ctx);
+	const recBAfter = h.makeCtx({ sessionId: "dp-s" });
+	await factoryCmd.handler(`receipt ${facB.factory_id} beta-ref`, recBAfter.ctx);
+	assert.equal(JSON.parse(recBAfter.notifications.at(-1)![0]).disposition, "discarded");
+
+	// Argument completions suggest discardable input IDs for facA (not facB's discarded input).
+	const compsA = (factoryCmd.getArgumentCompletions(`discard ${facA.factory_id} `) ?? []) as Array<{ value: string; label: string; description?: string }>;
+	assert.ok(compsA.some(c => c.value === `discard ${facA.factory_id} ${inpA.input_id}` && c.label === inpA.input_id), JSON.stringify(compsA));
+	const compsAPrefix = (factoryCmd.getArgumentCompletions(`discard dp-alpha ${inpA.input_id.slice(0, 6)}`) ?? []) as Array<{ value: string; label: string }>;
+	assert.ok(compsAPrefix.some(c => c.value === `discard dp-alpha ${inpA.input_id}`));
+	assert.equal(factoryCmd.getArgumentCompletions(`discard ${facB.factory_id} `), null);
+	assert.equal(factoryCmd.getArgumentCompletions(`discard ${facA.factory_id} ${inpA.input_id} `), null);
+	assert.ok(inpB.input_id.length > 0);
+});
+
+test("/factory discard picker: pending restart, running input cancellation (no restart, not called discarded), and failed launch", async t => {
+	const h = setupUiHarness(t);
+	const factoryCmd = h.commands.get("factory");
+	assert.ok(factoryCmd);
+
+	const pub = h.makeCtx({
+		editor: async () => JSON.stringify({
+			name: "dp-mixed",
+			draft: {
+				topology: "graph",
+				task: "Discard picker mixed entries",
+				project_cwd: h.cwd,
+				restart: true,
+				agents: [{ node_id: "impl", persona: "implementer", sub_task: "Do work" }],
+			},
+		}),
+		confirm: async () => true,
+	});
+	await factoryCmd.handler("publish", pub.ctx);
+	const fac = JSON.parse(pub.notifications.at(-1)![0]) as { factory_id: string };
+
+	// Submit three inputs before stopping so mix-q2 and mix-q3 remain queued while mix-rst holds a pending restart.
+	await factoryCmd.handler(`resume ${fac.factory_id}`, h.makeCtx({ sessionId: "dp-mix" }).ctx);
+	const sub1 = h.makeCtx({ sessionId: "dp-mix", editor: async () => "First restartable brief" });
+	await factoryCmd.handler(`submit ${fac.factory_id} mix-rst`, sub1.ctx);
+	const sub2 = h.makeCtx({ sessionId: "dp-mix", editor: async () => "Second queued brief" });
+	await factoryCmd.handler(`submit ${fac.factory_id} mix-q2`, sub2.ctx);
+	const inp2 = JSON.parse(sub2.notifications.at(-1)![0]) as { input_id: string };
+	const sub3 = h.makeCtx({ sessionId: "dp-mix", editor: async () => "Third queued brief" });
+	await factoryCmd.handler(`submit ${fac.factory_id} mix-q3`, sub3.ctx);
+	const inp3 = JSON.parse(sub3.notifications.at(-1)![0]) as { input_id: string };
+	await factoryCmd.handler(`launch ${fac.factory_id}`, h.makeCtx({ sessionId: "dp-mix" }).ctx);
+	await factoryCmd.handler(`stop ${fac.factory_id}`, h.makeCtx({ sessionId: "dp-mix", confirm: async () => true }).ctx);
+	const rec1 = h.makeCtx({ sessionId: "dp-mix" });
+	await factoryCmd.handler(`receipt ${fac.factory_id} mix-rst`, rec1.ctx);
+	const task1 = JSON.parse(rec1.notifications.at(-1)![0]).attempt.task_id as string;
+	await h.failRun(task1, "Boom for restart");
+	await factoryCmd.handler(`settle ${fac.factory_id}`, h.makeCtx({ sessionId: "dp-mix" }).ctx);
+
+	// Pick the pending restart and call it off with today's confirmation.
+	let restartChoices: string[] = [];
+	let restartConfirmTitle = "";
+	await factoryCmd.handler(`discard ${fac.factory_id}`, h.makeCtx({
+		sessionId: "dp-mix",
+		select: async (_title, choices) => {
+			restartChoices = choices;
+			return choices.find(c => c.includes("mix-rst"));
+		},
+		confirm: async (title) => {
+			restartConfirmTitle = title;
+			return true;
+		},
+	}).ctx);
+	assert.ok(restartChoices.some(c => c.includes("mix-rst") && c.includes("First restartable brief") && /pending restart 1\/1/i.test(c)), JSON.stringify(restartChoices));
+	assert.ok(restartChoices.some(c => c.includes("mix-q2") && c.includes("Second queued brief") && /queued/i.test(c)), JSON.stringify(restartChoices));
+	assert.equal(restartConfirmTitle, "Call off pending factory restart?");
+
+	// Now resume, launch mix-q2 (if watcher hasn't already), and stop so we can inspect/cancel deterministically.
+	await factoryCmd.handler(`resume ${fac.factory_id}`, h.makeCtx({ sessionId: "dp-mix" }).ctx);
+	await factoryCmd.handler(`launch ${fac.factory_id}`, h.makeCtx({ sessionId: "dp-mix" }).ctx);
+	await factoryCmd.handler(`stop ${fac.factory_id}`, h.makeCtx({ sessionId: "dp-mix", confirm: async () => true }).ctx);
+	const r2Post = h.makeCtx({ sessionId: "dp-mix" });
+	await factoryCmd.handler(`receipt ${fac.factory_id} mix-q2`, r2Post.ctx);
+	const mix2Rec = JSON.parse(r2Post.notifications.at(-1)![0]);
+	assert.ok(mix2Rec.attempt?.task_id, `expected mix-q2 to be launched, got ${JSON.stringify(mix2Rec)}`);
+	const mix2Task = mix2Rec.attempt.task_id as string;
+
+	// Completions for running factory include queued inp3 and exclude running inp2.
+	const runComps = (factoryCmd.getArgumentCompletions(`discard ${fac.factory_id} `) ?? []) as Array<{ label: string }>;
+	assert.ok(runComps.some(c => c.label === inp3.input_id), JSON.stringify(runComps));
+	assert.equal(runComps.some(c => c.label === inp2.input_id), false, "running input must not be completed as directly discardable");
+
+	// Start the worker before cancelling (just as a live worker does), then pick the running input in /factory discard.
+	const mix2Dir = join(h.cwd, ".pi", "agent-sessions", mix2Task);
+	const mix2Cfg = readdirSync(mix2Dir).find(name => name.endsWith(".config.json"))!;
+	const mix2Worker = workerFromConfig(t, join(mix2Dir, mix2Cfg), { model: { provider: "provider", id: "model", thinkingLevel: "medium" as const } });
+	await mix2Worker.start();
+	await mix2Worker.beforeStart();
+
+	// Pick the running input mix-q2 -> confirmation says cancellation, not instant, capacity stays held until settled.
+	let cancelChoices: string[] = [];
+	let cancelConfirmTitle = "";
+	let cancelConfirmMsg = "";
+	const cancelCtx = h.makeCtx({
+		sessionId: "dp-mix",
+		select: async (_title, choices) => {
+			cancelChoices = choices;
+			return choices.find(c => c.includes("mix-q2"));
+		},
+		confirm: async (title, message) => {
+			cancelConfirmTitle = title;
+			cancelConfirmMsg = message;
+			return true;
+		},
+	});
+	await factoryCmd.handler(`discard ${fac.factory_id}`, cancelCtx.ctx);
+	assert.ok(cancelChoices.some(c => c.includes("mix-q2") && c.includes("Second queued brief") && /running/i.test(c)), JSON.stringify(cancelChoices));
+	assert.equal(cancelConfirmTitle, "Cancel running factory input?");
+	assert.match(cancelConfirmMsg, /cancellation/i);
+	assert.match(cancelConfirmMsg, /not instant/i);
+	assert.match(cancelConfirmMsg, /capacity stays held until the run settles/i);
+	assert.doesNotMatch(cancelConfirmMsg, /\bdiscarded\b/i);
+	const cancelNote = cancelCtx.notifications.at(-1)![0];
+	assert.match(cancelNote, /Cancellation requested/i);
+	assert.match(cancelNote, /no restart will follow/i);
+	assert.doesNotMatch(cancelNote, /\bdiscarded\b/i);
+
+	// Settle the cancelled run after worker failure -> no restart follows, input is not called discarded.
+	await mix2Worker.complete({ status: "failure", summary: "Cancelled worker stopped", detail: "cancelled" });
+	await factoryCmd.handler(`settle ${fac.factory_id}`, h.makeCtx({ sessionId: "dp-mix" }).ctx);
+	const r2Final = h.makeCtx({ sessionId: "dp-mix" });
+	await factoryCmd.handler(`receipt ${fac.factory_id} mix-q2`, r2Final.ctx);
+	const mix2Final = JSON.parse(r2Final.notifications.at(-1)![0]);
+	assert.equal(mix2Final.has_pending_restart, undefined, "no restart must follow a cancelled run");
+	assert.notEqual(mix2Final.disposition, "discarded", "cancelled input must not have discarded disposition");
+	assert.equal(mix2Final.disposition, "settled");
+});
+
+test("/factory discard picker: discardable failed launch shown while unproven is hidden, and cannot-settle run reports operator clearance", async t => {
+	const h = setupUiHarness(t);
+	const factoryCmd = h.commands.get("factory");
+	assert.ok(factoryCmd);
+
+	const pub = h.makeCtx({
+		editor: async () => JSON.stringify({
+			name: "dp-fl-clr",
+			draft: {
+				topology: "graph",
+				task: "Failed launch and clearance picker test",
+				project_cwd: h.cwd,
+				agents: [{ node_id: "impl", persona: "implementer", sub_task: "Do work" }],
+			},
+		}),
+		confirm: async () => true,
+	});
+	await factoryCmd.handler("publish", pub.ctx);
+	const fac = JSON.parse(pub.notifications.at(-1)![0]) as { factory_id: string };
+	await factoryCmd.handler(`resume ${fac.factory_id}`, h.makeCtx({ sessionId: "dp-fc" }).ctx);
+	const sub1 = h.makeCtx({ sessionId: "dp-fc", editor: async () => "Broken launch brief" });
+	await factoryCmd.handler(`submit ${fac.factory_id} fl-ref`, sub1.ctx);
+
+	// Launch fails after a node wrote ready.json -> stays failed_before_release (not yet proven).
+	h.setNextPaneRunError("picker pane boom");
+	await factoryCmd.handler(`launch ${fac.factory_id}`, h.makeCtx({ sessionId: "dp-fc" }).ctx);
+	await factoryCmd.handler(`stop ${fac.factory_id}`, h.makeCtx({ sessionId: "dp-fc", confirm: async () => true }).ctx);
+
+	// Before non-release is proven (failed_before_release), picker must NOT list it.
+	const beforeProven = h.makeCtx({
+		sessionId: "dp-fc",
+		select: async (_title, choices) => {
+			assert.fail(`picker should not be shown for unproven failed_before_release launch, got choices: ${JSON.stringify(choices)}`);
+		},
+	});
+	await factoryCmd.handler(`discard ${fac.factory_id}`, beforeProven.ctx);
+	assert.match(beforeProven.notifications.at(-1)![0], /Nothing to discard or cancel/i);
+
+	// Mark nodes exited (with a non-running PID) and settle -> proven_not_released.
+	const recFl = h.makeCtx({ sessionId: "dp-fc" });
+	await factoryCmd.handler(`receipt ${fac.factory_id} fl-ref`, recFl.ctx);
+	const flTaskId = JSON.parse(recFl.notifications.at(-1)![0]).attempt.task_id as string;
+	const flSessionDir = join(h.cwd, ".pi", "agent-sessions", flTaskId);
+	for (const name of readdirSync(flSessionDir)) {
+		if (name.endsWith(".ready.json")) {
+			const file = join(flSessionDir, name);
+			const r = readJson<{ token: string; node_id: string; pid: number }>(file);
+			atomicJson(file, { ...r, pid: 999999999 });
+			atomicJson(join(flSessionDir, `${name.slice(0, -".ready.json".length)}.disposition.json`), { task_id: flTaskId, token: r.token, node_id: r.node_id, disposition: "exited", at: new Date().toISOString() });
+		}
+	}
+	const settleFl = h.makeCtx({ sessionId: "dp-fc" });
+	await factoryCmd.handler(`settle ${fac.factory_id}`, settleFl.ctx);
+	assert.equal(settleFl.notifications.at(-1)?.[1], "info", JSON.stringify(settleFl.notifications));
+	const recAfterSettle = h.makeCtx({ sessionId: "dp-fc" });
+	await factoryCmd.handler(`receipt ${fac.factory_id} fl-ref`, recAfterSettle.ctx);
+	const settledFlRec = JSON.parse(recAfterSettle.notifications.at(-1)![0]);
+	assert.equal(settledFlRec.attempt?.state, "proven_not_released", `settle=${JSON.stringify(settleFl.notifications)} rec=${JSON.stringify(settledFlRec)}`);
+
+	// Now picker lists the failed launch with reference, brief start, and state; picking discards it.
+	let flChoices: string[] = [];
+	let flConfirmTitle = "";
+	const flDiscard = h.makeCtx({
+		sessionId: "dp-fc",
+		select: async (_title, choices) => {
+			flChoices = choices;
+			return choices[0];
+		},
+		confirm: async (title) => {
+			flConfirmTitle = title;
+			return true;
+		},
+	});
+	await factoryCmd.handler(`discard ${fac.factory_id}`, flDiscard.ctx);
+	assert.ok(flChoices.some(c => c.includes("fl-ref") && c.includes("Broken launch brief") && /failed launch/i.test(c)), `flChoices=${JSON.stringify(flChoices)} notifications=${JSON.stringify(flDiscard.notifications)}`);
+	assert.equal(flConfirmTitle, "Discard failed factory launch?");
+	const recFlAfter = h.makeCtx({ sessionId: "dp-fc" });
+	await factoryCmd.handler(`receipt ${fac.factory_id} fl-ref`, recFlAfter.ctx);
+	assert.equal(JSON.parse(recFlAfter.notifications.at(-1)![0]).disposition, "discarded");
+
+	// Launch a run whose evidence becomes unreadable so it cannot settle.
+	await factoryCmd.handler(`resume ${fac.factory_id}`, h.makeCtx({ sessionId: "dp-fc" }).ctx);
+	const sub2 = h.makeCtx({ sessionId: "dp-fc", editor: async () => "Unsettleable run brief" });
+	await factoryCmd.handler(`submit ${fac.factory_id} clr-ref`, sub2.ctx);
+	await factoryCmd.handler(`launch ${fac.factory_id}`, h.makeCtx({ sessionId: "dp-fc" }).ctx);
+	await factoryCmd.handler(`stop ${fac.factory_id}`, h.makeCtx({ sessionId: "dp-fc", confirm: async () => true }).ctx);
+	const recClr = h.makeCtx({ sessionId: "dp-fc" });
+	await factoryCmd.handler(`receipt ${fac.factory_id} clr-ref`, recClr.ctx);
+	const clrTaskId = JSON.parse(recClr.notifications.at(-1)![0]).attempt.task_id as string;
+	const clrSessionDir = join(h.cwd, ".pi", "agent-sessions", clrTaskId);
+	await h.failRun(clrTaskId, "Fail before evidence corruption");
+	const resName = readdirSync(clrSessionDir).find(name => name.endsWith(".result.json"))!;
+	// Write malformed disposition/result evidence so execution_settlement becomes unknown and clearance is needed.
+	writeFileSync(join(clrSessionDir, resName), "{not-json");
+	writeFileSync(join(clrSessionDir, resName.replace(/\.result\.json$/, ".disposition.json")), "{not-json");
+
+	let clrChoices: string[] = [];
+	let clrConfirmMsg = "";
+	const clrDiscardCtx = h.makeCtx({
+		sessionId: "dp-fc",
+		select: async (_title, choices) => {
+			clrChoices = choices;
+			return choices.find(c => c.includes("clr-ref"));
+		},
+		confirm: async (_title, message) => {
+			clrConfirmMsg = message;
+			return true;
+		},
+	});
+	await factoryCmd.handler(`discard ${fac.factory_id}`, clrDiscardCtx.ctx);
+	assert.ok(clrChoices.some(c => c.includes("clr-ref") && c.includes("Unsettleable run brief") && /operator clearance/i.test(c)), JSON.stringify(clrChoices));
+	assert.match(clrConfirmMsg, /operator clearance/i);
+	assert.match(clrConfirmMsg, /never clears/i);
+	assert.match(clrDiscardCtx.notifications.at(-1)![0], /operator clearance/i);
+	assert.match(clrDiscardCtx.notifications.at(-1)![0], /never clears/i);
+
+	// Capacity hold stays held; discard never cleared it.
+	const inspectAfter = h.makeCtx({ sessionId: "dp-fc" });
+	await factoryCmd.handler(`inspect ${fac.factory_id}`, inspectAfter.ctx);
+	const inspected = JSON.parse(inspectAfter.notifications.at(-1)![0]);
+	assert.equal(inspected.capacity.factory_slot, "held", "discard must never clear a capacity hold on its own");
 });

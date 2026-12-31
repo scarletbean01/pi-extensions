@@ -1,5 +1,5 @@
 import { isInputFinal } from "../bootstrap/factory-records.ts";
-import type { AttemptSummary, FactoryDeletionInfo, HeadStatus, Inspection, InputDisposition, PendingRestartView } from "./operations.ts";
+import { heldReleasedAttempt, type AttemptSummary, type FactoryDeletionInfo, type HeadStatus, type Inspection, type InputDisposition, type PendingRestartView } from "./operations.ts";
 
 const BRIEF_PREVIEW_MAX = 60;
 const SHORT_TASK_ID_MAX = 16;
@@ -289,4 +289,153 @@ export function formatQueueTable(q: QueueView): string {
 	const capacityLine = `Capacity: ${q.capacity.queue_used}/${q.capacity.queue_limit} queued · factory_slot=${q.capacity.factory_slot} · checkout_slot=${q.capacity.checkout_slot}${holdNote}`;
 	lines.push(headLine, capacityLine);
 	return lines.join("\n");
+}
+
+export type RemovableEntryKind =
+	| "queued_input"
+	| "pending_restart"
+	| "failed_launch"
+	| "running_input";
+
+export interface RemovableInputEntry {
+	kind: RemovableEntryKind;
+	input_id: string;
+	reference: string;
+	queue_position: number;
+	brief_preview: string;
+	state_label: string;
+	/** True when accepted by `action: "discard"`; false for `running_input` (routed to `cancel_run`). */
+	discardable: boolean;
+	attempt_id?: string;
+	task_id?: string;
+	cannot_settle?: boolean;
+	clearance_eligible?: boolean;
+}
+
+export function attemptCannotSettle(attempt: AttemptSummary): boolean {
+	return Boolean(
+		attempt.clearance_eligibility?.eligible
+		|| attempt.settlement?.evidence_unreadable
+		|| attempt.settlement?.execution_settlement.state === "unknown"
+		|| attempt.uncertainty?.length,
+	);
+}
+
+/**
+ * List entries in a factory inspection that can be removed via `/factory discard`,
+ * matching the durable eligibility rules in `factory/admission.ts` (discard) and
+ * `factory/settlement.ts` (running input cancellation). Ordered by queue position.
+ */
+export function listRemovableInputs(view: Inspection): RemovableInputEntry[] {
+	const held = heldReleasedAttempt(view);
+	const attemptsById = new Map(view.attempts.map(a => [a.attempt_id, a]));
+	const sorted = [...view.queue].sort((a, b) => a.queue_position - b.queue_position);
+	const entries: RemovableInputEntry[] = [];
+	for (const item of sorted) {
+		const reference = stripControlToSingleLine(item.reference);
+		const brief_preview = sanitizeBriefPreview(item.brief);
+		if (item.disposition === "queued") {
+			entries.push({
+				kind: "queued_input",
+				input_id: item.input_id,
+				reference,
+				queue_position: item.queue_position,
+				brief_preview,
+				state_label: "queued",
+				discardable: true,
+			});
+			continue;
+		}
+		if (item.disposition === "settled" && item.has_pending_restart && item.pending_restart) {
+			const r = item.pending_restart;
+			entries.push({
+				kind: "pending_restart",
+				input_id: item.input_id,
+				reference,
+				queue_position: item.queue_position,
+				brief_preview,
+				state_label: `pending restart ${r.restart_seq}/${r.max_restarts}`,
+				discardable: true,
+			});
+			continue;
+		}
+		if (held && held.input_id === item.input_id) {
+			const cannotSettle = attemptCannotSettle(held);
+			entries.push({
+				kind: "running_input",
+				input_id: item.input_id,
+				reference,
+				queue_position: item.queue_position,
+				brief_preview,
+				state_label: cannotSettle
+					? "running — cannot settle; needs operator clearance"
+					: "running — cancels run",
+				discardable: false,
+				attempt_id: held.attempt_id,
+				task_id: held.task_id,
+				cannot_settle: cannotSettle,
+				clearance_eligible: Boolean(held.clearance_eligibility?.eligible),
+			});
+			continue;
+		}
+		if (item.disposition === "launching") {
+			if (item.has_pending_restart && item.pending_restart) {
+				const r = item.pending_restart;
+				if (r.trigger === "launch_not_released") {
+					const prior = attemptsById.get(r.from_attempt_id) ?? item.attempt;
+					if (
+						prior
+						&& prior.attempt_id === r.from_attempt_id
+						&& prior.state === "proven_not_released"
+						&& !prior.release_authorized
+						&& prior.factory_id === view.factory.factory_id
+						&& prior.input_id === item.input_id
+					) {
+						entries.push({
+							kind: "pending_restart",
+							input_id: item.input_id,
+							reference,
+							queue_position: item.queue_position,
+							brief_preview,
+							state_label: `pending restart ${r.restart_seq}/${r.max_restarts}, launch not released`,
+							discardable: true,
+							attempt_id: prior.attempt_id,
+							task_id: prior.task_id,
+						});
+					}
+				}
+				continue;
+			}
+			const att = item.attempt;
+			if (
+				att
+				&& att.state === "proven_not_released"
+				&& !att.release_authorized
+				&& !att.historical
+				&& att.factory_id === view.factory.factory_id
+				&& att.input_id === item.input_id
+				&& att.bound_version === item.bound_version
+				&& !att.uncertainty?.length
+				&& att.non_release_proof?.status !== "not_proven"
+			) {
+				entries.push({
+					kind: "failed_launch",
+					input_id: item.input_id,
+					reference,
+					queue_position: item.queue_position,
+					brief_preview,
+					state_label: "failed launch, not released",
+					discardable: true,
+					attempt_id: att.attempt_id,
+					task_id: att.task_id,
+				});
+			}
+		}
+	}
+	return entries;
+}
+
+export function formatRemovableInputChoice(entry: RemovableInputEntry): string {
+	const brief = entry.brief_preview || "(empty brief)";
+	return `${entry.reference} — ${brief} [${entry.state_label}]`;
 }
