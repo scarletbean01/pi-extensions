@@ -535,8 +535,13 @@ function stoppedLabel(stopped: boolean | null): string {
 	return stopped === true ? "stopped" : stopped === false ? "active" : "unknown";
 }
 
-function monitorDaemonLine(daemon: DaemonStatusInfo | undefined): string {
-	return daemon ? formatDaemonStatusLine(daemon) : "Daemon: unknown";
+function monitorDaemonLine(daemon: DaemonStatusInfo | undefined, width: number): string {
+	if (!daemon) return "Daemon: unknown";
+	const core = daemon.running ? "Daemon: running" : "Daemon: down";
+	const fitted = fitMonitorLine(formatDaemonStatusLine(daemon), width);
+	if (fitted.startsWith(core)) return fitted;
+	if (core.length <= width) return core;
+	return daemon.running ? "Running" : "Down";
 }
 
 function managementLabel(row: StatusFactoryRow): string {
@@ -610,9 +615,10 @@ function formatMonitorList(result: StatusListResult, showAll: boolean, width: nu
 		const empty = result.deleted.length > 0
 			? `No active factories published (${result.deleted.length} deleted; pass --all to show).`
 			: "No factories published.";
-		return `${monitorDaemonLine(result.daemon)}\n${empty}`;
+		return `${monitorDaemonLine(result.daemon, width)}\n${empty}`;
 	}
-	const lines: string[] = [monitorDaemonLine(result.daemon)];
+	const lines: string[] = [monitorDaemonLine(result.daemon, width)];
+	if (height <= 2) return [...lines, groups[0]![0]!].join("\n");
 	const budget = Math.max(0, height - 2);
 	if (groups.flat().length <= budget) return [...lines, ...groups.flat()].join("\n");
 	const shown = groups.slice(0, Math.max(0, budget - 1));
@@ -714,7 +720,7 @@ function detailMonitorLines(detail: StatusDetailResult, width: number, height: n
 		if (rows.length) blocks.push({ rows, priority, minimum, prose, shown: 0 });
 	};
 	const prose = (text: string, priority: number) => add(wrapMonitorText(text, width), priority, 1, true);
-	add([monitorDaemonLine(detail.daemon)], 0);
+	add([monitorDaemonLine(detail.daemon, width)], 0);
 	add([`Factory: ${cleanMonitorText(f.name)} · Version: ${cleanMonitorText(f.current_version)}`], 1);
 	add([`State: ${cleanMonitorText(detail.state)}${detail.uncertain && detail.state !== "uncertain" ? " uncertain" : ""}`], 2);
 	for (const field of packMonitorFields([`Mgmt: ${f.control_error ? "control uncertain" : f.deleted ? "deleted" : f.management ?? "unknown"}`, `Stopped: ${stoppedLabel(f.stopped)}`], width)) add([field], 10);
@@ -744,8 +750,9 @@ function detailMonitorLines(detail: StatusDetailResult, width: number, height: n
 	for (const choice of choices) prose(choice, 16);
 	for (const explanation of requestExplanationLines(detail)) prose(explanation, 22);
 
-	const budget = height - 1;
 	const full = blocks.flatMap(block => block.rows);
+	if (height <= 2) return full.slice(0, height);
+	const budget = height - 1;
 	if (full.length <= budget) return full;
 	let remaining = Math.max(0, budget - 1);
 	const ordered = [...blocks].sort((a, b) => a.priority - b.priority);
@@ -789,15 +796,17 @@ async function readStatusForMonitor(statePath: string, options: MonitorOptions, 
 		return readMonitorStatusText(statePath, options, width, height, daemon);
 	} catch (error) {
 		if (initialRead && error instanceof FactoryStatusNotFoundError) throw error;
-		return `${monitorDaemonLine(daemon)}\nStatus unavailable: ${stripTerminalControl(error instanceof Error ? error.message : String(error))}`;
+		return `${monitorDaemonLine(daemon, width)}\nStatus unavailable: ${stripTerminalControl(error instanceof Error ? error.message : String(error))}`;
 	}
 }
 
 function fitMonitorFrame(header: string, statusText: string, width: number, height: number): string {
-	const lines = [header, ...statusText.split("\n")].map(line => fitMonitorLine(line, width));
+	const statusLines = statusText.split("\n").map(line => fitMonitorLine(line, width));
+	// In a collapsed pane, keep liveness and the first status row ahead of the banner.
+	if (height <= 2) return statusLines.slice(0, height).join("\n");
+	const lines = [fitMonitorLine(header, width), ...statusLines];
 	if (lines.length <= height) return lines.join("\n");
 	const truncation = fitMonitorLine("… output truncated; use status for full view …", width);
-	if (height <= 1) return truncation;
 	return [...lines.slice(0, height - 1), truncation].join("\n");
 }
 

@@ -4,10 +4,10 @@
 
 **Blocked by:** 01. The daemon-down indicator needs 02.
 
-**Status:** ready-for-agent
+**Status:** ready-for-review
 
-- [ ] It refreshes every 3 seconds, and `--interval` changes that.
-- [ ] With no name it summarises every factory; with a name it shows queue, Run graph, node statuses and pending items.
-- [ ] It is view-only, and leaving it restores the terminal.
-- [ ] It fits a narrow terminal without breaking the layout, and refuses with a hint to use `status` when there is no terminal.
-- [ ] It keeps working with the daemon down and says that it is down.
+- [x] It refreshes every 3 seconds, and `--interval` changes that.
+- [x] With no name it summarises every factory; with a name it shows queue, Run graph, node statuses and pending items.
+- [x] It is view-only, and leaving it restores the terminal.
+- [x] It fits a narrow terminal without breaking the layout, and refuses with a hint to use `status` when there is no terminal.
+- [x] It keeps working with the daemon down and says that it is down.

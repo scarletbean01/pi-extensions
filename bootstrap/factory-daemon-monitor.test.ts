@@ -65,7 +65,7 @@ function runInPty(args: string[], env: NodeJS.ProcessEnv, seconds = 0.4, columns
 import fcntl, json, os, select, signal, socket, struct, sys, termios, time
 mode = sys.argv[5]
 slow_probe = mode.startswith("slow-probe-")
-signal_name = mode.removeprefix("slow-probe-") if slow_probe else ("SIGINT" if mode == "daemon-transition" else mode)
+signal_name = mode.removeprefix("slow-probe-") if slow_probe else ("SIGINT" if mode in ("daemon-transition", "ctrl-c-key") else mode)
 daemon_listener = None
 daemon_connection = None
 daemon_pings = 0
@@ -200,7 +200,9 @@ if started and status is None:
             except OSError: pass
     elif status is None:
         interrupt_at = time.monotonic()
-        try: os.kill(pid, getattr(signal, signal_name))
+        try:
+            if mode == "ctrl-c-key": os.write(fd, b"\x03")
+            else: os.kill(pid, getattr(signal, signal_name))
         except OSError: pass
 end = time.monotonic() + 3
 while status is None and time.monotonic() < end:
@@ -251,7 +253,7 @@ test("pi-factory monitor refreshes status in place and restores the terminal on 
 		const before = snapshotStateDir(root);
 		const status = runCli(["status"], env);
 		assert.equal(status.status, 0, `stderr: ${status.stderr}`);
-		const monitor = runInPty(["monitor", "--interval", "0.1"], env, 0.45);
+		const monitor = runInPty(["monitor", "--interval", "0.1"], env, 0.45, 28, 24, "ctrl-c-key");
 		assert.equal(monitor.status, 0, `stderr: ${monitor.stderr}`);
 		assert.match(monitor.stdout, /monitor 0\.1s/);
 		assert.ok((monitor.stdout.match(/No factories published\./g) ?? []).length >= 2, monitor.stdout);
@@ -437,6 +439,13 @@ test("pi-factory monitor keeps status detail content and uses a narrow Run graph
 	assertLinesFit(shortFrame, 28);
 	assert.equal(shortFrame.split("\n").length, 8, shortFrame);
 	assert.match(shortFrame, /truncated/i);
+	const collapsed = runInPty(["monitor", "monitor-detail", "--interval", "0.1"], env, 0.1, 28, 2);
+	assert.equal(collapsed.status, 0, `stderr: ${collapsed.stderr}`);
+	assertPtyRestored(collapsed.stdout);
+	const collapsedFrame = firstScreenFrame(collapsed.stdout);
+	assertLinesFit(collapsedFrame, 28);
+	assert.equal(collapsedFrame.split("\n").length, 2, collapsedFrame);
+	assert.match(collapsedFrame, /^Daemon: down[^\n]*\nFactory: monitor-detail/);
 	assertStateDirUnchanged(f.root, before, "monitor detail refresh");
 
 	const damagedRequestDb = openRequestDatabase(statePath);
@@ -788,6 +797,21 @@ test("pi-factory monitor probes daemon state on every refresh, including failed 
 		const frames = JSON.parse(/__FRAME_TIMES__=(\[[^\n]*\])/.exec(monitor.stdout)?.[1] ?? "[]") as number[];
 		assert.ok(frames.length >= 2, `expected running and down refreshes: ${monitor.stdout}`);
 		assert.deepEqual(readFileSync(statePath), before, "monitor status failures must remain read-only");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("pi-factory monitor keeps daemon-down status live in a one-row terminal", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-factory-monitor-one-row-"));
+	try {
+		const env = makeEnv(root);
+		env.PI_FACTORY_DAEMON_SOCKET = join(root, "absent.sock");
+		const result = runInPty(["monitor", "--interval", "0.1"], env, 0.45, 12, 1);
+		assert.equal(result.status, 0, `stderr: ${result.stderr}`);
+		assertPtyRestored(result.stdout);
+		assert.equal(firstScreenFrame(result.stdout), "Daemon: down");
+		assert.ok((result.stdout.match(/Daemon: down/g) ?? []).length >= 2, result.stdout);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
