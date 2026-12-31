@@ -637,6 +637,8 @@ export type Inspection = {
 	queue: InputReceipt[];
 	/** Durable stop fence; absent when unmanaged or the control evidence is unreadable. */
 	stopped?: boolean;
+	/** Active managing process ID when managed; absent when unmanaged. */
+	manager_pid?: number | null;
 	control_error?: string;
 	deleted?: boolean;
 	deletion?: FactoryDeletionInfo;

@@ -612,6 +612,65 @@ function damagedDetailResult(
 	};
 }
 
+function boundOperatorReason(value: string, maxChars = 512): string {
+	const chars = Array.from(value);
+	return chars.length > maxChars ? `${chars.slice(0, maxChars - 1).join("")}…` : value;
+}
+
+function applyDaemonRetryGate(
+	attention: AttentionSummary | null,
+	params: {
+		factoryId: string;
+		stopped: boolean | null;
+		managerPid: number | null;
+		daemon?: DaemonStatusInfo;
+	},
+): AttentionSummary | null {
+	const { factoryId, stopped, managerPid, daemon } = params;
+	if (!attention || !daemon || attention.deleted || !attention.readable) return attention;
+	const takeoverFailureIds = takeoverRefusedFactoryIds(daemon);
+	const piRetryTarget = (item: SharedAttentionItem): string =>
+		item.inputId && item.attemptId ? `${factoryId} ${item.inputId} ${item.attemptId}` : factoryId;
+	const computeBlocker = (item: SharedAttentionItem): string | undefined => {
+		if (!item.retryCommand) return undefined;
+		if (takeoverFailureIds.has(factoryId)) {
+			return stopped
+				? `managed by a Pi session and stopped (daemon takeover refused); use /factory resume ${factoryId}, then /factory retry ${piRetryTarget(item)} in Pi`
+				: `managed by a Pi session (daemon takeover refused); use /factory retry ${piRetryTarget(item)} in Pi (or close that session and restart the daemon)`;
+		}
+		if (!daemon.running) {
+			return stopped
+				? `daemon is not running and factory is stopped; start it with pi-factory serve and run pi-factory resume ${factoryId}, or use /factory resume and /factory retry in Pi`
+				: "daemon is not running; start it with pi-factory serve before retrying (or use /factory retry in Pi if managed by a Pi session)";
+		}
+		if (daemon.starting) {
+			return "daemon is still starting; wait and check status before retrying";
+		}
+		if (daemon.pid === undefined || managerPid === null || managerPid !== daemon.pid) {
+			return stopped
+				? `managed by a Pi session and stopped; use /factory resume ${factoryId}, then /factory retry ${piRetryTarget(item)} in Pi`
+				: `managed by a Pi session; use /factory retry ${piRetryTarget(item)} in Pi (or close that session and restart the daemon)`;
+		}
+		return undefined;
+	};
+	let changed = false;
+	const items = attention.items.map(item => {
+		const blocker = computeBlocker(item);
+		if (!blocker) return item;
+		changed = true;
+		const { retryCommand: _omitted, ...rest } = item;
+		const oldReason = item.reason ?? "";
+		const replaced = oldReason.includes("; manual retry will replace it with an unavailable-report notice")
+			? oldReason.replace("; manual retry will replace it with an unavailable-report notice", `; ${blocker}`)
+			: (oldReason ? `${blocker} — ${oldReason}` : blocker);
+		return {
+			...rest,
+			reason: boundOperatorReason(replaced),
+		};
+	});
+	return changed ? { ...attention, items } : attention;
+}
+
 export function readFactoryStatusDetail(reader: ViewerReader, rawTarget: string, daemon?: DaemonStatusInfo): StatusDetailResult {
 	const { blockedPaths } = reader;
 	let factoryId: string;
@@ -679,7 +738,12 @@ export function readFactoryStatusDetail(reader: ViewerReader, rawTarget: string,
 		uncertainty: ev.uncertainty,
 		summary: ev.summary,
 		last_run: ev.lastRun,
-		attention: ev.attention,
+		attention: applyDaemonRetryGate(ev.attention, {
+			factoryId: ev.inspection.factory.factory_id,
+			stopped: ev.inspection.stopped ?? null,
+			managerPid: ev.inspection.manager_pid ?? null,
+			daemon,
+		}),
 		queue: ev.queue,
 		live: ev.live,
 		graph,

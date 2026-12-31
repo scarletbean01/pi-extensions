@@ -10,7 +10,8 @@ import { fileURLToPath } from "node:url";
 import { readRunCancelRecordSafe } from "../bootstrap/cancellation.ts";
 import { createManagerAuthority, factoryOperations, revokeManagerAuthority, type ClearanceDecision } from "../factory/operations.ts";
 import { encodeSettlement } from "../factory/settlement.ts";
-import { deriveLastRun, formatFactoryEndedWord, formatFactoryStateLabel, formatLastRunLine, readFactoryStatusList, type StatusFactoryRow } from "../factory/status.ts";
+import { deriveLastRun, formatFactoryEndedWord, formatFactoryStateLabel, formatLastRunLine, readFactoryStatusDetail, readFactoryStatusList, type StatusFactoryRow } from "../factory/status.ts";
+import { createViewerReader } from "../factory/viewer/server.ts";
 import { PROVEN_NON_RELEASE_ERROR } from "./factory-evidence.ts";
 import { buildAttemptRow, buildDaemonMemberRow, buildInputRow, type StoredAttempt } from "./factory-records.ts";
 import { createRequest, directionProcess, inTransaction, openRequestDatabase } from "./factory-requests.ts";
@@ -1549,7 +1550,10 @@ test("pending launch_not_released restart shows cause with no retry command, and
 	assert.equal(exhaustedJson.attention.items.some(i => i.attemptId === att1.attempt_id), false, "prior attempt attention must clear when restart launches");
 	const exhaustedItem = exhaustedJson.attention.items.find(i => i.source === "restart_exhausted" && i.attemptId === att2.attempt_id)!;
 	assert.ok(exhaustedItem, `expected restart_exhausted item:\n${exhaustedJsonRes.stdout}`);
-	assert.equal(exhaustedItem.retryCommand, `pi-factory retry ${published.factory_id} ${submitted.input_id} ${att2.attempt_id}`);
+	// Daemon is not running in this fixture, so CLI status fails closed with no retryCommand.
+	assert.equal(exhaustedItem.retryCommand, undefined, "daemon-down status must fail closed and omit retryCommand");
+	assert.match(exhaustedItem.reason ?? "", /daemon is not running/i);
+	assert.match(exhaustedItem.reason ?? "", /pi-factory serve/i);
 	assert.match(exhaustedItem.reason ?? "", /hc-restart-boom/);
 	assert.equal((exhaustedItem.reason ?? "").includes(secret), false);
 	assert.equal((exhaustedItem.reason ?? "").includes(leakedPath), false);
@@ -1557,8 +1561,44 @@ test("pending launch_not_released restart shows cause with no retry command, and
 
 	const exhaustedText = runCli(["status", "restart-attn-factory"], env).stdout;
 	assert.match(exhaustedText, /Restart limit exhausted \(1\/1\)/);
+	assert.match(exhaustedText, /daemon is not running/i);
 	assert.match(exhaustedText, /hc-restart-boom/);
-	assert.ok(exhaustedText.includes(`pi-factory retry ${published.factory_id} ${submitted.input_id} ${att2.attempt_id}`), exhaustedText);
+	assert.equal(exhaustedText.includes("pi-factory retry"), false, exhaustedText);
+
+	// With a live matching daemon (daemon.pid === manager.pid), retryCommand is present.
+	const reader = createViewerReader({ statePath, coordinationPath, blockedPaths: [f.cwd, f.root, f.home] });
+	const expectedRetry = `pi-factory retry ${published.factory_id} ${submitted.input_id} ${att2.attempt_id}`;
+	const matchingDetail = readFactoryStatusDetail(reader, published.factory_id, {
+		running: true,
+		socket_path: join(f.root, "daemon.sock"),
+		pid: process.pid,
+	});
+	const matchingItem = matchingDetail.attention?.items.find(i => i.source === "restart_exhausted" && i.attemptId === att2.attempt_id)!;
+	assert.equal(matchingItem.retryCommand, expectedRetry);
+
+	// With a takeover failure recorded for the factory, retryCommand is dropped and Pi step is shown.
+	const takeoverDetail = readFactoryStatusDetail(reader, published.factory_id, {
+		running: true,
+		socket_path: join(f.root, "daemon.sock"),
+		pid: process.pid,
+		takeover_failures: [{ factory_id: published.factory_id, reason: "live Pi session holds management" }],
+	});
+	const takeoverItem = takeoverDetail.attention?.items.find(i => i.source === "restart_exhausted" && i.attemptId === att2.attempt_id)!;
+	assert.equal(takeoverItem.retryCommand, undefined);
+	assert.match(takeoverItem.reason ?? "", /managed by a Pi session/i);
+	assert.match(takeoverItem.reason ?? "", /daemon takeover refused/i);
+	assert.match(takeoverItem.reason ?? "", /\/factory retry/);
+
+	// With a competing live manager PID (Pi took over after daemon startup), retryCommand is dropped.
+	const competingDetail = readFactoryStatusDetail(reader, published.factory_id, {
+		running: true,
+		socket_path: join(f.root, "daemon.sock"),
+		pid: process.pid + 1,
+	});
+	const competingItem = competingDetail.attention?.items.find(i => i.source === "restart_exhausted" && i.attemptId === att2.attempt_id)!;
+	assert.equal(competingItem.retryCommand, undefined);
+	assert.match(competingItem.reason ?? "", /managed by a Pi session/i);
+	assert.match(competingItem.reason ?? "", /\/factory retry/);
 
 	failNextLaunch = false;
 	revokeManagerAuthority(auth);
@@ -1604,7 +1644,7 @@ test("retry command is omitted with required next step when factory is stopped, 
 		PI_FACTORY_COORDINATION_DIR: f.root,
 	});
 
-	// 1. Pi-session-managed (no factory_daemon_members row): omits retryCommand, names /factory retry and pi-factory add.
+	// 1. Pi-session-managed (no factory_daemon_members row): omits retryCommand, names /factory retry and close-before-add.
 	const piJson = JSON.parse(runCli(["status", "retry-gate-factory", "--json"], env).stdout) as {
 		attention: { items: Array<{ source: string; reason?: string; retryCommand?: string; attemptId?: string }> };
 	};
@@ -1613,19 +1653,38 @@ test("retry command is omitted with required next step when factory is stopped, 
 	assert.equal(piItem.retryCommand, undefined);
 	assert.match(piItem.reason ?? "", /managed by a Pi session/i);
 	assert.match(piItem.reason ?? "", /\/factory retry/);
+	assert.match(piItem.reason ?? "", /close that session/i);
 	assert.match(piItem.reason ?? "", /hc-gate-boom/);
 	const piText = runCli(["status", "retry-gate-factory"], env).stdout;
 	assert.equal(piText.includes("pi-factory retry"), false, piText);
 	assert.match(piText, /managed by a Pi session/i);
+	assert.match(piText, /close that session/i);
 
-	// 2. Daemon-managed + stopped: omits retryCommand, tells operator to run pi-factory resume.
+	// 2. Pi-session-managed AND stopped: names /factory resume then /factory retry in Pi, never pi-factory resume.
+	ops({ action: "stop", factory_id: published.factory_id, authority: auth });
+	const piStoppedJson = JSON.parse(runCli(["status", "retry-gate-factory", "--json"], env).stdout) as {
+		attention: { items: Array<{ source: string; reason?: string; retryCommand?: string; attemptId?: string }> };
+	};
+	const piStoppedItem = piStoppedJson.attention.items.find(i => i.source === "failed_run" && i.attemptId === failedAtt.attempt_id)!;
+	assert.ok(piStoppedItem, JSON.stringify(piStoppedJson.attention));
+	assert.equal(piStoppedItem.retryCommand, undefined);
+	assert.match(piStoppedItem.reason ?? "", /managed by a Pi session and stopped/i);
+	assert.ok((piStoppedItem.reason ?? "").includes(`/factory resume ${published.factory_id}`), piStoppedItem.reason);
+	assert.ok((piStoppedItem.reason ?? "").includes(`/factory retry ${published.factory_id} ${submitted.input_id} ${failedAtt.attempt_id}`), piStoppedItem.reason);
+	assert.equal((piStoppedItem.reason ?? "").includes("pi-factory resume"), false, piStoppedItem.reason);
+	assert.match(piStoppedItem.reason ?? "", /hc-gate-boom/);
+	const piStoppedText = runCli(["status", "retry-gate-factory"], env).stdout;
+	assert.equal(piStoppedText.includes("pi-factory retry"), false, piStoppedText);
+	assert.equal(piStoppedText.includes("pi-factory resume"), false, piStoppedText);
+	assert.ok(piStoppedText.includes(`/factory resume ${published.factory_id}`), piStoppedText);
+
+	// 3. Daemon-managed + stopped: omits retryCommand, tells operator to run pi-factory resume.
 	{
 		const dmDb = new DatabaseSync(statePath);
 		const dmRow = buildDaemonMemberRow({ factory_id: published.factory_id, added_at: new Date().toISOString() });
 		dmDb.prepare("INSERT INTO factory_daemon_members (factory_id, added_at, record_digest) VALUES (?, ?, ?)").run(dmRow.factory_id, dmRow.added_at, dmRow.record_digest);
 		dmDb.close();
 	}
-	ops({ action: "stop", factory_id: published.factory_id, authority: auth });
 	const stoppedJson = JSON.parse(runCli(["status", "retry-gate-factory", "--json"], env).stdout) as {
 		attention: { items: Array<{ source: string; reason?: string; retryCommand?: string; attemptId?: string }> };
 	};

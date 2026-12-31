@@ -3631,8 +3631,11 @@ test("fr-04 fix S5: confirmed manual retry atomically replaces a pending launch_
 	assert.match(prior.retry_eligibility?.reason ?? "", /will replace it with an unavailable-report notice/i);
 	const piPendingAttn = view.attention.find(a => a.kind === "pending_restart" && a.attempt_id === prior.attempt_id);
 	assert.ok(piPendingAttn, `expected pending_restart attention item:\n${JSON.stringify(view.attention)}`);
-	assert.match(piPendingAttn.reason, /cannot launch because previous run report is unavailable/i);
+	assert.match(piPendingAttn.reason, /cannot launch/i);
+	assert.match(piPendingAttn.reason, /report unavailable/i);
+	assert.match(piPendingAttn.reason, /r2 fail/, "launch cause must survive in Pi-managed cannot-launch restart reason");
 	assert.match(piPendingAttn.reason, /managed by a Pi session/i);
+	assert.match(piPendingAttn.reason, /close that session/i);
 	assert.equal(piPendingAttn.retry_eligible, undefined, "Pi-session-managed pending restart must not advertise pi-factory retry");
 
 	const dmDb = new DatabaseSync(f.dbPath);
@@ -3642,14 +3645,17 @@ test("fr-04 fix S5: confirmed manual retry atomically replaces a pending launch_
 	const daemonView = f.open()({ action: "inspect", factory_id: fac.factory_id });
 	const daemonPendingAttn = daemonView.attention.find(a => a.kind === "pending_restart" && a.attempt_id === prior.attempt_id);
 	assert.ok(daemonPendingAttn);
-	assert.match(daemonPendingAttn.reason, /cannot launch because previous run report is unavailable/i);
+	assert.match(daemonPendingAttn.reason, /cannot launch/i);
+	assert.match(daemonPendingAttn.reason, /r2 fail/, "launch cause must survive in daemon-managed cannot-launch restart reason");
 	assert.equal(daemonPendingAttn.retry_eligible, true);
 	const daemonQueue = queueSnapshot(daemonView, fac.factory_id, "all", [f.cwd, f.root]);
 	const safeSummary = loadSafeApi().summarizeAttentionItems({ state: "uncertain" }, daemonQueue);
 	const safePending = safeSummary.items.find(i => i.source === "pending_restart" && i.attemptId === prior.attempt_id);
 	assert.ok(safePending, `expected shared pending_restart item:\n${JSON.stringify(safeSummary)}`);
 	assert.equal(safePending.retryCommand, `pi-factory retry ${fac.factory_id} ${inp.input_id} ${prior.attempt_id}`);
-	assert.match(safePending.reason ?? "", /cannot launch because previous run report is unavailable/i);
+	assert.match(safePending.reason ?? "", /cannot launch/i);
+	assert.match(safePending.reason ?? "", /r2 fail/, "launch cause must survive sanitization in cannot-launch restart reason");
+	assert.ok(Array.from(safePending.reason ?? "").length <= 512);
 
 	await assert.rejects(() => f.open()({ action: "launch", factory_id: fac.factory_id, input_id: inp.input_id, authority: auth }), /Restart refused:/i);
 
@@ -3680,6 +3686,77 @@ test("fr-04 fix S5: confirmed manual retry atomically replaces a pending launch_
 		attempt_id: entry.attempt_id!,
 	});
 	assert.match(taskIn.brief.previous_run_report?.report_text ?? "", /Previous run report unavailable/i);
+});
+
+test("cannot-launch pending_restart keeps launch cause in Pi-managed, daemon-managed, and stopped states with long cause", async t => {
+	const f = restartFixture(t);
+	const fac = f.publish("fr04-long-cause", { ...f.draft, restart: { max_restarts: 2 } });
+	let auth = createManagerAuthority({ pi_session_id: "lc-0", pi_session_file: join(f.root, "lc-0.jsonl"), pid: 999999911 });
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	const inp = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-lc", brief: "Work", authority: auth });
+
+	const r1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	await f.runWorkers(r1.task_id, { builder: { status: "failure", summary: "R1_FAIL" } });
+	await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+
+	const longCause = `LONG-CAUSE-MARKER ${"c".repeat(320)}`;
+	const bad = f.open({ atLaunchCommit: p => { if (p === "release_before_commit") throw new Error(longCause); } });
+	await assert.rejects(() => bad({ action: "launch", factory_id: fac.factory_id, input_id: inp.input_id, authority: auth }), /LONG-CAUSE-MARKER/);
+	const inc = (new DatabaseSync(f.dbPath, { readOnly: true }).prepare("SELECT incarnation_id FROM factory_managers WHERE factory_id = ?").get(fac.factory_id) as { incarnation_id: string }).incarnation_id;
+	f.markLatestAttemptExited(fac.factory_id);
+	revokeManagerAuthority(auth);
+	auth = f.makeAuthority("lc-1");
+	f.open()({ action: "takeover", factory_id: fac.factory_id, authority: auth, confirmed_manager_incarnation_id: inc });
+
+	const db = new DatabaseSync(f.dbPath);
+	db.prepare("UPDATE factory_restart_reports SET report_text = 'tampered'").run();
+	db.close();
+
+	// Pi-managed + active
+	const piView = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	const piItem = piView.attention.find(a => a.kind === "pending_restart" && a.input_id === inp.input_id)!;
+	assert.match(piItem.reason, /LONG-CAUSE-MARKER/);
+	assert.match(piItem.reason, /cannot launch/i);
+	assert.equal(piItem.retry_eligible, undefined);
+
+	// Pi-managed + stopped
+	f.open()({ action: "stop", factory_id: fac.factory_id, authority: auth });
+	const piStoppedView = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	const piStoppedItem = piStoppedView.attention.find(a => a.kind === "pending_restart" && a.input_id === inp.input_id)!;
+	assert.match(piStoppedItem.reason, /LONG-CAUSE-MARKER/);
+	assert.match(piStoppedItem.reason, /managed by a Pi session and stopped/i);
+	assert.ok(piStoppedItem.reason.includes(`/factory resume ${fac.factory_id}`), piStoppedItem.reason);
+	assert.equal(piStoppedItem.reason.includes("pi-factory resume"), false, piStoppedItem.reason);
+	assert.equal(piStoppedItem.retry_eligible, undefined);
+
+	// Daemon-managed + stopped
+	const dmDb = new DatabaseSync(f.dbPath);
+	const dmRow = buildDaemonMemberRow({ factory_id: fac.factory_id, added_at: new Date().toISOString() });
+	dmDb.prepare("INSERT INTO factory_daemon_members (factory_id, added_at, record_digest) VALUES (?, ?, ?)").run(dmRow.factory_id, dmRow.added_at, dmRow.record_digest);
+	dmDb.close();
+	const daemonStoppedView = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	const daemonStoppedItem = daemonStoppedView.attention.find(a => a.kind === "pending_restart" && a.input_id === inp.input_id)!;
+	assert.match(daemonStoppedItem.reason, /LONG-CAUSE-MARKER/);
+	assert.match(daemonStoppedItem.reason, /factory is stopped/i);
+	assert.ok(daemonStoppedItem.reason.includes(`pi-factory resume ${fac.factory_id}`), daemonStoppedItem.reason);
+	assert.equal(daemonStoppedItem.retry_eligible, undefined);
+	const safeStopped = loadSafeApi().summarizeAttentionItems({ state: "uncertain" }, queueSnapshot(daemonStoppedView, fac.factory_id, "all", [f.cwd, f.root]));
+	const safeStoppedItem = safeStopped.items.find(i => i.source === "pending_restart" && i.inputId === inp.input_id)!;
+	assert.match(safeStoppedItem.reason ?? "", /LONG-CAUSE-MARKER/);
+	assert.ok(Array.from(safeStoppedItem.reason ?? "").length <= 512);
+	assert.equal(safeStoppedItem.retryCommand, undefined);
+
+	// Daemon-managed + active
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	const daemonView = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	const daemonItem = daemonView.attention.find(a => a.kind === "pending_restart" && a.input_id === inp.input_id)!;
+	assert.match(daemonItem.reason, /LONG-CAUSE-MARKER/);
+	assert.equal(daemonItem.retry_eligible, true);
+	const safeActive = loadSafeApi().summarizeAttentionItems({ state: "uncertain" }, queueSnapshot(daemonView, fac.factory_id, "all", [f.cwd, f.root]));
+	const safeActiveItem = safeActive.items.find(i => i.source === "pending_restart" && i.inputId === inp.input_id)!;
+	assert.match(safeActiveItem.reason ?? "", /LONG-CAUSE-MARKER/);
+	assert.ok(Array.from(safeActiveItem.reason ?? "").length <= 512);
+	assert.ok(safeActiveItem.retryCommand?.startsWith(`pi-factory retry ${fac.factory_id} ${inp.input_id} `));
 });
 
 test("fr-07 fix N5: /factory retry confirm dialog warns when replacing an unreadable pending restart", async t => {

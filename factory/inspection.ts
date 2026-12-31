@@ -1606,6 +1606,12 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 	};
 }
 
+function boundReasonSegment(value: string, maxChars: number): string {
+	const trimmed = value.trim();
+	const chars = Array.from(trimmed);
+	return chars.length > maxChars ? `${chars.slice(0, maxChars - 1).join("")}…` : trimmed;
+}
+
 function readAbortError(abortPath: string): string | undefined {
 	try {
 		if (!pathEntryExists(abortPath)) return undefined;
@@ -2313,8 +2319,12 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 				if (pendingNonReleaseRestartByInput.has(inputId) && !eligibility.replaces_pending_restart) return undefined;
 				if (!isActivelyManaged) return `factory is unmanaged; run pi-factory add ${factoryId} before retrying`;
 				if (controlError) return "control state is uncertain; inspect before retrying";
+				if (!daemonManaged) {
+					return stopped
+						? `managed by a Pi session and stopped; use /factory resume ${factoryId}, then /factory retry ${factoryId} ${inputId} ${attemptId} in Pi`
+						: `managed by a Pi session; use /factory retry ${factoryId} ${inputId} ${attemptId} in Pi (or close that session and run pi-factory add ${factoryId})`;
+				}
 				if (stopped) return `factory is stopped; run pi-factory resume ${factoryId} before retrying`;
-				if (!daemonManaged) return `managed by a Pi session; use /factory retry ${factoryId} ${inputId} ${attemptId} in Pi or hand it to the daemon with pi-factory add ${factoryId}`;
 				return undefined;
 			};
 			const handledNonReleaseAttemptIds = new Set<string>();
@@ -2347,11 +2357,11 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 				if (replacesPending) {
 					const blocker = retryBlocker(pending.from_attempt_id, pending.input_id);
 					const cause = launchCauseByAttempt.get(pending.from_attempt_id) ?? pending.reason;
-					const causeSuffix = cause ? ` — ${cause}` : "";
-					const nextStep = blocker
-						? `${blocker}; manual retry will replace it with an unavailable-report notice`
-						: "manual retry will replace it with an unavailable-report notice";
-					const reportReason = restartReportError ? ` (${restartReportError})` : "";
+					const shortCause = cause ? boundReasonSegment(cause, 140) : undefined;
+					const causePart = shortCause ? ` (${shortCause})` : "";
+					const shortReportReason = restartReportError ? boundReasonSegment(restartReportError, 100) : undefined;
+					const reportPart = shortReportReason ? ` (${shortReportReason})` : "";
+					const nextStep = blocker ?? "manual retry will replace it with an unavailable-report notice";
 					return {
 						kind: "pending_restart",
 						input_id: pending.input_id,
@@ -2364,7 +2374,7 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 						trigger: pending.trigger,
 						...(stopped ? { stopped: true } : {}),
 						...(isManualRetryEligible(pending.from_attempt_id, pending.input_id) ? { retry_eligible: true } : {}),
-						reason: `Restart ${pending.restart_seq}/${pending.max_restarts} pending (${remaining} remaining) after ${triggerPhrase} cannot launch because previous run report is unavailable${reportReason}; ${nextStep}${causeSuffix}`,
+						reason: `Restart ${pending.restart_seq}/${pending.max_restarts} cannot launch${causePart} — report unavailable${reportPart}; ${nextStep}`,
 					};
 				}
 				return {
@@ -2415,6 +2425,7 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 				attempts: annotatedAttempts,
 				head_status: effectiveHeadStatus,
 				...(controlError ? { control_error: controlError } : { stopped }),
+				...(isActivelyManaged && manager?.pid != null ? { manager_pid: manager.pid } : {}),
 				...deletionFields,
 				...(stopped || controlError ? { head_status: {
 					...effectiveHeadStatus, eligible: false, blocking_kind: stopped ? "stopped" : "uncertain",
