@@ -778,8 +778,9 @@ function detailMonitorLines(detail: StatusDetailResult, width: number, height: n
 		: [];
 	const attentionLines = formatAttentionLines(detail).slice(1);
 	for (const [index, line] of attentionLines.entries()) {
-		const retryCommand = attentionItems[index]?.retryCommand;
-		const respondCommand = attentionItems[index]?.respondCommand;
+		const item = attentionItems[index];
+		const retryCommand = item?.retryCommand;
+		const respondCommand = item?.respondCommand;
 		if (retryCommand) {
 			const cleanRetry = cleanMonitorText(retryCommand);
 			const retryRows = wrapMonitorText(`Retry: ${cleanRetry}`, width);
@@ -790,7 +791,13 @@ function detailMonitorLines(detail: StatusDetailResult, width: number, height: n
 			const respondRows = wrapMonitorText(`Respond: ${cleanRespond}`, width);
 			add(respondRows, 15, respondRows.length, true);
 			prose(cleanMonitorText(line).replace(` — respond: ${cleanRespond}`, ""), 19);
-		} else if (attentionItems[index]?.source === "needs_you") {
+		} else if (item?.source === "request" && item.requestState === "awaiting_answer" && item.whereToLook) {
+			const respondRows = wrapMonitorText(`Respond: ${cleanMonitorText(item.whereToLook)}`, width);
+			add(respondRows, 15, respondRows.length, true);
+			prose(cleanMonitorText(line), 19);
+		} else if (item?.source === "request" && item.requestState === "awaiting_consumption") {
+			prose(cleanMonitorText(line), 15);
+		} else if (item?.source === "needs_you") {
 			prose(cleanMonitorText(line), 8);
 		} else {
 			prose(cleanMonitorText(line), 19);

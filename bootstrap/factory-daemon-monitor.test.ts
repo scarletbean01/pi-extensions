@@ -1221,7 +1221,28 @@ test("pi-factory monitor shows exhausted review loop as needs you without uncert
 	assert.match(detail, /State: running needs you/);
 	assert.doesNotMatch(detail, /Evidence: uncertain|Uncertainty:|DAMAGED EVIDENCE/i);
 	assert.match(detail, /Node: review\s+needs you\b/);
-	assert.ok(detail.replace(/\s+/g, " ").includes(`Respond: ${expectedCmd}`), detail);
+	const detailFlat = detail.replace(/\s+/g, " ");
+	assert.equal(detailFlat.includes(expectedCmd), false, `daemon-down monitor must omit pi-factory respond:\n${detail}`);
+	assert.match(detailFlat, /Respond: start the daemon with pi-factory serve/);
+	assert.ok(detailFlat.includes(`/factory respond ${published.factory_id} ${requestId} in Pi`), detail);
+
+	// Running daemon where another session (Pi) manages the factory: omits pi-factory respond and names /factory respond in Pi.
+	const piSocket = join(f.root, "pi-managed.sock");
+	const piEnv = {
+		...env,
+		PI_FACTORY_DAEMON_SOCKET: piSocket,
+		PI_FACTORY_TEST_MODE: "takeover",
+		PI_FACTORY_TEST_TAKEOVER_FAILURES: JSON.stringify([{ factory_id: published.factory_id, reason: "managed by a live Pi session" }]),
+	};
+	const piRes = runInPty(["monitor", "mon-exhaust", "--interval", "0.1"], piEnv, 0.1, 120, 40, "takeover");
+	assert.equal(piRes.status, 0, `stderr: ${piRes.stderr}`);
+	assertPtyRestored(piRes.stdout);
+	const piFrame = firstScreenFrame(piRes.stdout);
+	assertLinesFit(piFrame, 120);
+	const piFlat = piFrame.replace(/\s+/g, " ");
+	assert.equal(piFlat.includes(expectedCmd), false, `Pi-managed monitor must omit pi-factory respond:\n${piFrame}`);
+	assert.equal(piFlat.includes("pi-factory serve"), false, piFrame);
+	assert.ok(piFlat.includes(`Respond: /factory respond ${published.factory_id} ${requestId} in Pi`), piFrame);
 
 	// After answering, monitor still shows needs you and prints no respond command.
 	const target = {

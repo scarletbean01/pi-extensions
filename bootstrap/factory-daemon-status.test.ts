@@ -11,7 +11,7 @@ import { claimOutcome, readRunCancelRecordSafe } from "../bootstrap/cancellation
 import { claimHandoff, offerHandoff } from "../bootstrap/handoff.ts";
 import { createManagerAuthority, factoryOperations, revokeManagerAuthority, type ClearanceDecision } from "../factory/operations.ts";
 import { encodeSettlement } from "../factory/settlement.ts";
-import { deriveLastRun, formatFactoryEndedWord, formatFactoryStateLabel, formatLastRunLine, readFactoryStatusDetail, readFactoryStatusList, type StatusFactoryRow } from "../factory/status.ts";
+import { deriveLastRun, formatFactoryEndedWord, formatFactoryStateLabel, formatLastRunLine, formatStatusDetail, readFactoryStatusDetail, readFactoryStatusList, type StatusFactoryRow } from "../factory/status.ts";
 import { liveSnapshot } from "../factory/viewer/live.ts";
 import { createViewerReader } from "../factory/viewer/server.ts";
 import { PROVEN_NON_RELEASE_ERROR } from "./factory-evidence.ts";
@@ -1904,17 +1904,73 @@ test("exhausted review loop shows needs you (not uncertain), prints respond comm
 	assert.equal(detailJson.pending_requests.length, 1);
 	const req = detailJson.pending_requests[0]!;
 	const expectedCmd = `pi-factory respond ${published.factory_id} ${req.request_id}`;
+	const expectedPiCmd = `/factory respond ${published.factory_id} ${req.request_id}`;
 	const reqAttn = detailJson.attention.items.find(i => i.source === "request" && i.requestId === req.request_id)!;
 	assert.ok(reqAttn, JSON.stringify(detailJson.attention));
 	assert.equal(reqAttn.nodeId, "review");
 	assert.equal(reqAttn.question, req.question);
-	assert.equal(reqAttn.respondCommand, expectedCmd);
-	assert.ok(detailText.stdout.includes(`- review needs you: ${req.question} — respond: ${expectedCmd}`), detailText.stdout);
+	assert.equal(reqAttn.respondCommand, undefined, "daemon-down status must omit respondCommand");
+	assert.match(reqAttn.whereToLook ?? "", /pi-factory serve/);
+	assert.ok((reqAttn.whereToLook ?? "").includes(`${expectedPiCmd} in Pi`), reqAttn.whereToLook);
+	assert.equal(detailText.stdout.includes(expectedCmd), false, `daemon-down text must omit pi-factory respond:\n${detailText.stdout}`);
+	assert.ok(detailText.stdout.includes(`- review needs you: ${req.question}`), detailText.stdout);
+	assert.match(detailText.stdout, /pi-factory serve/);
+	assert.ok(detailText.stdout.includes(`${expectedPiCmd} in Pi`), detailText.stdout);
 	assert.equal(detailJson.needs_you_items.length, 1);
 	assert.equal(detailJson.needs_you_items[0]?.node_id, "review");
 	assert.equal(detailJson.needs_you_items[0]?.request_id, req.request_id);
 	assert.equal(detailJson.needs_you_items[0]?.question, req.question);
-	assert.equal(detailJson.needs_you_items[0]?.respond_command, expectedCmd);
+	assert.equal(detailJson.needs_you_items[0]?.respond_command, undefined);
+	assert.ok((detailJson.needs_you_items[0]?.where_to_look ?? "").includes(`${expectedPiCmd} in Pi`));
+
+	// 1b. Running daemon managing the factory: respondCommand IS populated.
+	const matchingDetail = readFactoryStatusDetail(reader, published.factory_id, {
+		running: true,
+		socket_path: join(f.root, "daemon.sock"),
+		pid: process.pid,
+	});
+	const matchingAttn = matchingDetail.attention?.items.find(i => i.source === "request" && i.requestId === req.request_id)!;
+	assert.equal(matchingAttn.respondCommand, expectedCmd);
+	assert.equal(matchingDetail.needs_you_items[0]?.respond_command, expectedCmd);
+	assert.ok(formatStatusDetail(matchingDetail).includes(`- review needs you: ${req.question} — respond: ${expectedCmd}`));
+
+	// 1c. Running daemon with a Pi-managed factory (PID mismatch and takeover refusal): omits respondCommand and names /factory respond in Pi.
+	for (const daemonInfo of [
+		{ running: true, socket_path: join(f.root, "daemon.sock"), pid: process.pid + 1 },
+		{
+			running: true,
+			socket_path: join(f.root, "daemon.sock"),
+			pid: process.pid,
+			takeover_failures: [{ factory_id: published.factory_id, reason: "managed by a live Pi session" }],
+		},
+	]) {
+		const piManaged = readFactoryStatusDetail(reader, published.factory_id, daemonInfo);
+		const piAttn = piManaged.attention?.items.find(i => i.source === "request" && i.requestId === req.request_id)!;
+		assert.equal(piAttn.nodeId, "review");
+		assert.equal(piAttn.question, req.question);
+		assert.equal(piAttn.respondCommand, undefined);
+		assert.equal(piManaged.needs_you_items[0]?.respond_command, undefined);
+		assert.ok((piAttn.whereToLook ?? "").includes(`${expectedPiCmd} in Pi`), piAttn.whereToLook);
+		assert.ok((piManaged.needs_you_items[0]?.where_to_look ?? "").includes(`${expectedPiCmd} in Pi`));
+		const piText = formatStatusDetail(piManaged);
+		assert.equal(piText.includes(expectedCmd), false, piText);
+		assert.ok(piText.includes(`- review needs you: ${req.question}`), piText);
+		assert.ok(piText.includes(`${expectedPiCmd} in Pi`), piText);
+		assert.equal(piText.includes("pi-factory serve"), false, piText);
+	}
+
+	// 1d. Starting daemon: omits respondCommand and tells operator to wait or use /factory respond in Pi.
+	const startingDetail = readFactoryStatusDetail(reader, published.factory_id, {
+		running: true,
+		starting: true,
+		socket_path: join(f.root, "daemon.sock"),
+		pid: process.pid,
+	});
+	const startingAttn = startingDetail.attention?.items.find(i => i.source === "request" && i.requestId === req.request_id)!;
+	assert.equal(startingAttn.respondCommand, undefined);
+	assert.equal(startingDetail.needs_you_items[0]?.respond_command, undefined);
+	assert.match(startingAttn.whereToLook ?? "", /wait/i);
+	assert.ok((startingAttn.whereToLook ?? "").includes(`${expectedPiCmd} in Pi`));
 
 	// 2. Answer the exhaustion request with an offered choice; run still needs you with NO pending request.
 	const target = {
@@ -2018,4 +2074,196 @@ test("pi-factory status handles a needs_attention node with damaged finalize evi
 	const text = runCli(["status", "damaged-node-factory"], env).stdout;
 	assert.match(text, /UNCERTAIN \/ DAMAGED EVIDENCE/i);
 	assert.doesNotMatch(text, /\[needs you\]/i);
+});
+
+test("awaiting_consumption request is not needs you and does not hide another node's needs_you guidance", { timeout: 90_000 }, async t => {
+	const f = serviceFixture(t, ["builder", "reviewer"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(statePath, f.service, { coordinationPath });
+	const draft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Two-node awaiting_consumption and exhaustion test",
+		agents: [
+			{ node_id: "build", persona: "builder", sub_task: "Build" },
+			{
+				node_id: "review",
+				persona: "reviewer",
+				sub_task: "Review",
+				depends_on: ["build"],
+				decision: { field: "verdict", approve: "approve", reject: "reject", on_reject: "build", max_revisions: 1, on_exhausted: "needs_attention" },
+			},
+			{
+				node_id: "docs",
+				persona: "builder",
+				sub_task: "Docs",
+				intervention: {
+					choices: [{ choice_id: "ok", label: "Proceed" }],
+				},
+			},
+		],
+	};
+	const published = ops({ action: "publish", name: "two-node-req", draft, sessionModel });
+	const auth = createManagerAuthority({ pi_session_id: "sess-two-node" });
+	ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+	ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "two-ref-1", brief: "Two-node check" });
+	const run = await ops({ action: "launch", factory_id: published.factory_id, authority: auth });
+
+	const buildEntry = run.manifest.pane_manifest.find(e => e.node_id === "build")!;
+	const revEntry = run.manifest.pane_manifest.find(e => e.node_id === "review")!;
+	const docsEntry = run.manifest.pane_manifest.find(e => e.node_id === "docs")!;
+	const docsReady = readJson<{ session_id: string; direction_incarnation?: string; pid: number }>(readyPath(run.manifest.session_dir, docsEntry.instance_id));
+	const incarnation = docsReady.direction_incarnation ?? "inc-docs";
+	const proc = directionProcess(process.pid);
+	atomicJson(readyPath(run.manifest.session_dir, docsEntry.instance_id), {
+		...docsReady,
+		version: 2,
+		pid: process.pid,
+		start_time: proc.start,
+		recorded_at: new Date().toISOString(),
+		direction_incarnation: incarnation,
+	});
+	atomicJson(join(run.manifest.session_dir, `${docsEntry.instance_id}.progress.json`), {
+		token: run.manifest.token,
+		state: "working",
+		attempt_id: docsEntry.attempt_id,
+		updated_at: Date.now(),
+		started_at: Date.now(),
+		waiting_for_human_since: Date.now(),
+	});
+
+	const reqDb = openRequestDatabase(statePath);
+	let docsReqId = "";
+	try {
+		inTransaction(reqDb, () => {
+			docsReqId = createRequest(reqDb, {
+				factory_id: published.factory_id,
+				input_id: run.input_id,
+				attempt_id: run.attempt_id,
+				task_id: run.task_id,
+				node_id: "docs",
+				node_attempt_id: docsEntry.attempt_id,
+				question: "Should docs include examples?",
+				reason: "Scope clarification",
+				evidence: [],
+				choices: ["ok"],
+			}, {
+				instance_id: docsEntry.instance_id,
+				run_token: run.manifest.token,
+				session_id: docsReady.session_id,
+				incarnation,
+				pid: process.pid,
+				...proc,
+			}).request_id;
+		});
+	} finally {
+		reqDb.close();
+	}
+	ops({
+		action: "respond_request",
+		factory_id: published.factory_id,
+		request_id: docsReqId,
+		authority: auth,
+		response: { kind: "choice", choice_id: "ok" },
+	});
+
+	const reader = createViewerReader({ statePath, coordinationPath, blockedPaths: [f.cwd, f.root, f.home] });
+	const daemonRunning = { running: true, socket_path: join(f.root, "daemon.sock"), pid: process.pid };
+
+	// (a) docs alone has an answered request awaiting_consumption -> NOT needs you!
+	const docsOnly = readFactoryStatusDetail(reader, published.factory_id, daemonRunning);
+	assert.equal(docsOnly.needs_you, false, JSON.stringify(docsOnly.needs_you_items));
+	assert.deepEqual(docsOnly.needs_you_items, []);
+	const docsAttn = docsOnly.attention?.items.find(i => i.source === "request" && i.requestId === docsReqId)!;
+	assert.ok(docsAttn, JSON.stringify(docsOnly.attention));
+	assert.equal(docsAttn.requestState, "awaiting_consumption");
+	assert.equal(docsAttn.nodeId, "docs");
+	assert.match(docsAttn.reason ?? "", /answer recorded.*not yet consumed/i);
+	assert.match(docsAttn.whereToLook ?? "", /\/factory requests/);
+	assert.ok((docsAttn.whereToLook ?? "").includes(`/factory wake ${published.factory_id} ${docsReqId}`));
+	const docsOnlyText = formatStatusDetail(docsOnly);
+	assert.doesNotMatch(docsOnlyText, /\[needs you\]/i);
+	assert.doesNotMatch(docsOnlyText, /docs\s+needs you/i);
+	assert.match(docsOnlyText, /docs: answer recorded, not yet consumed\. Look in \/factory requests.*\/factory wake/);
+	const docsOnlyList = readFactoryStatusList(reader, daemonRunning);
+	assert.equal(docsOnlyList.factories.find(x => x.name === "two-node-req")?.needs_you, false);
+
+	// (b) Now also exhaust review and answer its exhaustion request with takeover.
+	const buildCfg = readJson<WorkerConfig>(join(run.manifest.session_dir, `${buildEntry.instance_id}.config.json`));
+	const revCfg = readJson<WorkerConfig>(join(run.manifest.session_dir, `${revEntry.instance_id}.config.json`));
+	const loop = reviewLoopFor(run.manifest.review_plan, revEntry.instance_id)!;
+	const writeSuccess = (entry: typeof buildEntry, cfg: WorkerConfig, n: number, ts: string) => {
+		const attId = `${entry.instance_id}.${n}`;
+		claimOutcome(
+			run.manifest.session_dir,
+			{ run_id: run.task_id, node_id: entry.node_id, persona_name: entry.persona_name, instance_id: entry.instance_id, attempt_id: attId },
+			"completed",
+			ts,
+			attId,
+		);
+		const rec = completionRecord(
+			{ ...cfg, attempt_id: attId },
+			{ agent_name: entry.persona_name, node_id: entry.node_id, status: "success", summary: `${entry.node_id} ${n}`, detail: `${entry.node_id} ${n}`, ...(entry.node_id === "review" ? { outputs: { verdict: "reject" } } : {}) },
+			"not_required",
+			ts,
+		);
+		const file = resultPath(run.manifest.session_dir, attId);
+		atomicJson(file, rec);
+		return { rec, file, attId };
+	};
+	const handoff = (srcCfg: WorkerConfig, srcComp: ReturnType<typeof writeSuccess>, dstCfg: WorkerConfig, dstAtt: number, ts: string) => {
+		const offer = offerHandoff({ ...srcCfg, attempt_id: srcComp.attId }, srcComp.rec, srcComp.file, ts, undefined, dstCfg.instance_id, srcCfg.instance_id, dstAtt);
+		const claimed = claimHandoff({ ...dstCfg, predecessor: srcCfg.instance_id, attempt_id: `${dstCfg.instance_id}.${dstAtt}` }, { outcome: "proceed", offer, input_digest: offer.input_digest, predecessor: srcComp.rec }, `sess-${srcCfg.instance_id}`, ts);
+		assert.equal(claimed.outcome, "accepted", JSON.stringify(claimed));
+	};
+	const b1 = writeSuccess(buildEntry, buildCfg, 1, "2026-01-01T00:01:00.000Z");
+	handoff(buildCfg, b1, revCfg, 1, "2026-01-01T00:01:05.000Z");
+	const r1 = writeSuccess(revEntry, revCfg, 1, "2026-01-01T00:01:30.000Z");
+	assert.equal(await reserveRevision(run.manifest.session_dir, run.task_id, run.manifest.review_plan!, loop, 2), undefined);
+	handoff(revCfg, r1, buildCfg, 2, "2026-01-01T00:01:35.000Z");
+	const b2 = writeSuccess(buildEntry, buildCfg, 2, "2026-01-01T00:02:00.000Z");
+	handoff(buildCfg, b2, revCfg, 2, "2026-01-01T00:02:05.000Z");
+	writeSuccess(revEntry, revCfg, 2, "2026-01-01T00:02:30.000Z");
+	finalizeReview(
+		run.manifest.session_dir,
+		run.task_id,
+		loop,
+		2,
+		revisionExhaustionReason(loop, "loop_limit"),
+		loop.reviewer,
+		{ force: true, exhaustedState: "needs_attention" },
+	);
+	const exhaustReq = reader.op({ action: "requests", factory_id: published.factory_id }).find(r => r.exhaustion)!;
+	ops({
+		action: "respond_request",
+		factory_id: published.factory_id,
+		request_id: exhaustReq.request_id,
+		authority: auth,
+		response: { kind: "choice", choice_id: "takeover" },
+		confirmExhaustion: observed => observed.request_id === exhaustReq.request_id && observed.choice === "takeover",
+	});
+	revokeManagerAuthority(auth);
+
+	// docs's awaiting_consumption request must NOT suppress review's needs_you guidance!
+	const both = readFactoryStatusDetail(reader, published.factory_id, daemonRunning);
+	assert.equal(both.needs_you, true);
+	assert.equal(both.uncertain, false);
+	const reviewItem = both.needs_you_items.find(i => i.node_id === "review")!;
+	assert.ok(reviewItem, JSON.stringify(both.needs_you_items));
+	assert.equal(reviewItem.respond_command, undefined);
+	assert.match(reviewItem.where_to_look ?? "", /\/factory requests/);
+	assert.equal(both.needs_you_items.some(i => i.node_id === "docs"), false, JSON.stringify(both.needs_you_items));
+	const reviewAttn = both.attention?.items.find(i => i.source === "needs_you" && i.nodeId === "review")!;
+	assert.ok(reviewAttn, JSON.stringify(both.attention));
+	assert.equal(reviewAttn.respondCommand, undefined);
+	assert.match(reviewAttn.whereToLook ?? "", /\/factory requests/);
+	const bothDocsAttn = both.attention?.items.find(i => i.source === "request" && i.requestId === docsReqId)!;
+	assert.ok(bothDocsAttn, JSON.stringify(both.attention));
+	assert.equal(bothDocsAttn.requestState, "awaiting_consumption");
+	assert.match(bothDocsAttn.reason ?? "", /answer recorded.*not yet consumed/i);
+	const bothText = formatStatusDetail(both);
+	assert.match(bothText, /review needs you:.*exhausted its revision limit.*\(no pending request\)\. Look in \/factory requests/i);
+	assert.match(bothText, /docs: answer recorded, not yet consumed\. Look in \/factory requests.*\/factory wake/);
+	assert.doesNotMatch(bothText, /\bpi-factory respond\b/i);
 });

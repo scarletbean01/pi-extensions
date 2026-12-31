@@ -204,7 +204,6 @@ function isNodeEvidenceError(node: LiveGraphNode, obs?: ResolvedNodeObservation)
 	if (obs) {
 		if (obs.corrupt_or_unverified || obs.handoff_error || Boolean(obs.evidence_problem)) return true;
 		if (node.status === "needs_attention" && obs.has_result && obs.finalized) return false;
-		return node.status_text === "Uncertain" || node.current_attempt.status_text === "Uncertain";
 	}
 	return node.status_text === "Uncertain" || node.current_attempt.status_text === "Uncertain";
 }
@@ -214,10 +213,62 @@ function isNeedsYouNode(node: LiveGraphNode, obs?: ResolvedNodeObservation): boo
 	return node.status === "needs_attention";
 }
 
-function buildRespondCommand(factoryId: string, requestId: string): string | undefined {
-	if (!UUID_PATTERN.test(factoryId)) return undefined;
-	if (!SAFE_COMMAND_TOKEN.test(requestId)) return undefined;
-	return `pi-factory respond ${factoryId} ${requestId}`;
+interface RespondAction {
+	respondCommand?: string;
+	whereToLook?: string;
+	blockerReason?: string;
+}
+
+function resolveRespondAction(params: {
+	factoryId: string;
+	requestId: string;
+	managerPid: number | null;
+	daemon?: DaemonStatusInfo;
+	blockedPaths: readonly string[];
+}): RespondAction {
+	const { factoryId, requestId, managerPid, daemon, blockedPaths } = params;
+	if (!UUID_PATTERN.test(factoryId) || !SAFE_COMMAND_TOKEN.test(requestId)) {
+		return {};
+	}
+	const cliCmd = `pi-factory respond ${factoryId} ${requestId}`;
+	const piCmd = `/factory respond ${factoryId} ${requestId}`;
+	if (!daemon) {
+		return { respondCommand: cliCmd };
+	}
+	const takeoverFailure = (daemon.takeover_failures ?? []).find(failure => failure.factory_id === factoryId);
+	if (takeoverFailure) {
+		const isPiManager = /live pi session|managed by.*pi|another session|competing.*pi/i.test(takeoverFailure.reason);
+		if (isPiManager) {
+			return {
+				whereToLook: `${piCmd} in Pi`,
+				blockerReason: `managed by a Pi session (daemon takeover refused); use ${piCmd} in Pi`,
+			};
+		}
+		const refusal = sanitizeOperatorText(takeoverFailure.reason, 120, blockedPaths);
+		return {
+			whereToLook: `${piCmd} in Pi (or resolve takeover refusal and restart the daemon)`,
+			blockerReason: `daemon takeover refused (${refusal}); use ${piCmd} in Pi or see Takeover refused above`,
+		};
+	}
+	if (!daemon.running) {
+		return {
+			whereToLook: `start the daemon with pi-factory serve, or use ${piCmd} in Pi`,
+			blockerReason: `daemon is not running; start it with pi-factory serve, or use ${piCmd} in Pi`,
+		};
+	}
+	if (daemon.starting) {
+		return {
+			whereToLook: `wait for the daemon to finish starting, or use ${piCmd} in Pi`,
+			blockerReason: `daemon is still starting; wait and check status, or use ${piCmd} in Pi`,
+		};
+	}
+	if (daemon.pid === undefined || managerPid === null || managerPid !== daemon.pid) {
+		return {
+			whereToLook: `${piCmd} in Pi`,
+			blockerReason: `managed by a Pi session; use ${piCmd} in Pi (or close that session and restart the daemon)`,
+		};
+	}
+	return { respondCommand: cliCmd };
 }
 
 function buildWhereToLook(factoryId: string, reference: string | undefined): string {
@@ -225,6 +276,13 @@ function buildWhereToLook(factoryId: string, reference: string | undefined): str
 		return `/factory requests ${factoryId} or /factory receipt ${factoryId} ${reference} in Pi`;
 	}
 	return `/factory requests ${factoryId} or /factory inspect ${factoryId} in Pi`;
+}
+
+function buildConsumptionWhereToLook(factoryId: string, requestId: string): string {
+	if (UUID_PATTERN.test(factoryId) && SAFE_COMMAND_TOKEN.test(requestId)) {
+		return `/factory requests ${factoryId} or /factory wake ${factoryId} ${requestId} in Pi`;
+	}
+	return `/factory requests ${factoryId} in Pi`;
 }
 
 function collectNodeEvidenceErrors(
@@ -245,19 +303,35 @@ function collectNodeEvidenceErrors(
 	return errors;
 }
 
+function nodeAttemptKeyOf(attemptId: string, nodeId: string): string {
+	return `${attemptId}\u0000${nodeId}`;
+}
+
 function readFactoryRequestsEvidence(
 	reader: ViewerReader,
 	factoryId: string,
 	inspection: Inspection,
-): { pendingRequests: StatusPendingRequest[]; requestErrors: string[] } {
+): {
+	pendingRequests: StatusPendingRequest[];
+	requestErrors: string[];
+	requestNodeById: Map<string, string>;
+	awaitingConsumptionKeys: Set<string>;
+	nonAwaitingRequestKeys: Set<string>;
+} {
 	const pendingRequests: StatusPendingRequest[] = [];
 	const requestErrors: string[] = [];
+	const requestNodeById = new Map<string, string>();
+	const awaitingConsumptionKeys = new Set<string>();
+	const nonAwaitingRequestKeys = new Set<string>();
 	if (inspection.request_evidence_error) {
 		requestErrors.push(inspection.request_evidence_error);
 	}
 	try {
 		const requests = reader.op({ action: "requests", factory_id: factoryId });
 		for (const item of requests) {
+			if (item.request_id && item.node_id) {
+				requestNodeById.set(item.request_id, item.node_id);
+			}
 			if (item.state === "unknown") {
 				requestErrors.push(`Direction request ${item.request_id || "(unknown id)"} is damaged or unreadable.`);
 				continue;
@@ -273,6 +347,13 @@ function readFactoryRequestsEvidence(
 				requestErrors.push(`Direction request ${item.request_id} has uncertain evidence (${damagedFields.join(", ")}).`);
 			}
 			if (item.state !== "pending") continue;
+			if (!item.can_respond && item.attempt_id && item.node_id) {
+				const key = nodeAttemptKeyOf(item.attempt_id, item.node_id);
+				nonAwaitingRequestKeys.add(key);
+				if (item.can_redeliver || item.consumption === "awaiting_consumption") {
+					awaitingConsumptionKeys.add(key);
+				}
+			}
 			pendingRequests.push({
 				request_id: item.request_id,
 				node_id: item.node_id,
@@ -309,7 +390,7 @@ function readFactoryRequestsEvidence(
 	} catch (error) {
 		requestErrors.push(error instanceof Error ? error.message : String(error));
 	}
-	return { pendingRequests, requestErrors };
+	return { pendingRequests, requestErrors, requestNodeById, awaitingConsumptionKeys, nonAwaitingRequestKeys };
 }
 
 interface SharedFactoryEvidence {
@@ -460,6 +541,22 @@ export function deriveLastRun(
 	return null;
 }
 
+function buildRequestNeedsYouItem(
+	nodeId: string,
+	reason: string,
+	req: StatusPendingRequest,
+	action: RespondAction,
+): StatusNeedsYouItem {
+	return {
+		node_id: nodeId,
+		reason,
+		request_id: req.request_id,
+		question: req.question,
+		...(action.respondCommand ? { respond_command: action.respondCommand } : {}),
+		...(action.whereToLook ? { where_to_look: action.whereToLook } : {}),
+	};
+}
+
 function enrichNeedsYouAndAttention(params: {
 	factoryId: string;
 	inspection: Inspection;
@@ -469,10 +566,15 @@ function enrichNeedsYouAndAttention(params: {
 	observations?: ReadonlyMap<string, ResolvedNodeObservation>;
 	pendingRequests: readonly StatusPendingRequest[];
 	requestErrors: readonly string[];
+	requestNodeById: ReadonlyMap<string, string>;
+	awaitingConsumptionKeys: ReadonlySet<string>;
+	nonAwaitingRequestKeys: ReadonlySet<string>;
 	nodeErrors: readonly string[];
 	queueUncertainty: readonly string[];
 	attention: SharedAttentionSummary | null;
 	summary: FactorySummary | null;
+	daemon?: DaemonStatusInfo;
+	blockedPaths: readonly string[];
 }): {
 	attention: StatusAttentionSummary | null;
 	summary: FactorySummary | null;
@@ -488,24 +590,59 @@ function enrichNeedsYouAndAttention(params: {
 		observations,
 		pendingRequests,
 		requestErrors,
+		requestNodeById,
 		nodeErrors,
 		queueUncertainty,
 		summary,
+		daemon,
+		blockedPaths,
 	} = params;
+	const managerPid = inspection.manager_pid ?? null;
 	const pendingById = new Map(pendingRequests.map(req => [req.request_id, req]));
+	const awaitingConsumptionKeys = new Set(params.awaitingConsumptionKeys);
+	const nonAwaitingRequestKeys = new Set(params.nonAwaitingRequestKeys);
+	const respondActionFor = (requestId: string): RespondAction => resolveRespondAction({
+		factoryId,
+		requestId,
+		managerPid,
+		daemon,
+		blockedPaths,
+	});
 	const existingItems: StatusAttentionItem[] = params.attention
 		? params.attention.items.map(item => {
-			if (item.source !== "request" || item.requestState !== "awaiting_answer" || !item.requestId) {
+			if (item.source !== "request" || !item.requestId) {
+				return { ...item };
+			}
+			const resolvedNodeId = requestNodeById.get(item.requestId) ?? pendingById.get(item.requestId)?.node_id;
+			if (item.requestState === "awaiting_consumption") {
+				if (item.attemptId && resolvedNodeId) {
+					const key = nodeAttemptKeyOf(item.attemptId, resolvedNodeId);
+					awaitingConsumptionKeys.add(key);
+					nonAwaitingRequestKeys.add(key);
+				}
+				return {
+					...item,
+					...(resolvedNodeId ? { nodeId: resolvedNodeId } : {}),
+					reason: "answer recorded, not yet consumed",
+					whereToLook: buildConsumptionWhereToLook(factoryId, item.requestId),
+				};
+			}
+			if (item.requestState !== "awaiting_answer") {
+				if (item.attemptId && resolvedNodeId) {
+					nonAwaitingRequestKeys.add(nodeAttemptKeyOf(item.attemptId, resolvedNodeId));
+				}
 				return { ...item };
 			}
 			const req = pendingById.get(item.requestId);
 			if (!req) return { ...item };
-			const respondCommand = buildRespondCommand(factoryId, req.request_id);
+			const action = respondActionFor(req.request_id);
 			return {
 				...item,
 				nodeId: req.node_id,
 				question: req.question,
-				...(respondCommand ? { respondCommand } : {}),
+				...(action.respondCommand ? { respondCommand: action.respondCommand } : {}),
+				...(action.whereToLook ? { whereToLook: action.whereToLook } : {}),
+				...(action.blockerReason ? { reason: action.blockerReason } : {}),
 			};
 		})
 		: [];
@@ -513,16 +650,6 @@ function enrichNeedsYouAndAttention(params: {
 	const awaitingRequests = existingItems.filter(
 		item => item.source === "request" && item.requestState === "awaiting_answer" && item.requestId && pendingById.has(item.requestId),
 	);
-	const requestByNodeAttempt = new Set<string>();
-	for (const req of pendingRequests) {
-		requestByNodeAttempt.add(`${req.attempt_id}\u0000${req.node_id}`);
-	}
-	const nonAwaitingRequestAttemptIds = new Set<string>();
-	for (const item of existingItems) {
-		if (item.source === "request" && item.requestState !== "awaiting_answer" && item.attemptId) {
-			nonAwaitingRequestAttemptIds.add(item.attemptId);
-		}
-	}
 
 	const inputIdForLiveAttempt = liveRunAttemptId
 		? inspection.attempts.find(a => a.attempt_id === liveRunAttemptId)?.input_id
@@ -543,6 +670,11 @@ function enrichNeedsYouAndAttention(params: {
 				&& node.status === "waiting"
 				&& Boolean(node.current_attempt.waiting_for_human_since);
 			if (!exhaustedNeedsYou && !waitingForHuman) continue;
+			const nodeAttemptKey = liveRunAttemptId ? nodeAttemptKeyOf(liveRunAttemptId, node.id) : "";
+			// An answered request waiting for worker consumption is not waiting on a person.
+			if (!exhaustedNeedsYou && waitingForHuman && nodeAttemptKey && awaitingConsumptionKeys.has(nodeAttemptKey)) {
+				continue;
+			}
 			liveRunHasNeedsYouNode = true;
 			const matchingReqs = liveRunAttemptId
 				? pendingRequests.filter(req => req.attempt_id === liveRunAttemptId && req.node_id === node.id)
@@ -553,19 +685,10 @@ function enrichNeedsYouAndAttention(params: {
 			const reason = node.reason ?? (waitingForHuman ? "Waiting for human direction." : "This node needs a person.");
 			if (awaitingMatch) {
 				coveredRequestIds.add(awaitingMatch.request_id);
-				const respondCommand = buildRespondCommand(factoryId, awaitingMatch.request_id);
-				needsYouItems.push({
-					node_id: node.id,
-					reason,
-					request_id: awaitingMatch.request_id,
-					question: awaitingMatch.question,
-					...(respondCommand ? { respond_command: respondCommand } : {}),
-				});
+				needsYouItems.push(buildRequestNeedsYouItem(node.id, reason, awaitingMatch, respondActionFor(awaitingMatch.request_id)));
 				continue;
 			}
-			const hasNonAwaitingRequest = Boolean(liveRunAttemptId && requestByNodeAttempt.has(`${liveRunAttemptId}\u0000${node.id}`))
-				|| Boolean(liveRunAttemptId && nonAwaitingRequestAttemptIds.has(liveRunAttemptId));
-			if (hasNonAwaitingRequest) {
+			if (nodeAttemptKey && nonAwaitingRequestKeys.has(nodeAttemptKey)) {
 				needsYouItems.push({ node_id: node.id, reason });
 				continue;
 			}
@@ -594,14 +717,7 @@ function enrichNeedsYouAndAttention(params: {
 	for (const item of awaitingRequests) {
 		const req = pendingById.get(item.requestId!);
 		if (!req || coveredRequestIds.has(req.request_id)) continue;
-		const respondCommand = buildRespondCommand(factoryId, req.request_id);
-		needsYouItems.push({
-			node_id: req.node_id,
-			reason: req.reason || req.question,
-			request_id: req.request_id,
-			question: req.question,
-			...(respondCommand ? { respond_command: respondCommand } : {}),
-		});
+		needsYouItems.push(buildRequestNeedsYouItem(req.node_id, req.reason || req.question, req, respondActionFor(req.request_id)));
 	}
 
 	const isClearedLiveRun = isLastRunSummary(lastRun) && lastRun.state === "cleared" && lastRun.attempt_id === liveRunAttemptId;
@@ -667,7 +783,7 @@ function enrichNeedsYouAndAttention(params: {
 	};
 }
 
-function collectFactoryEvidence(reader: ViewerReader, factoryId: string): SharedFactoryEvidence {
+function collectFactoryEvidence(reader: ViewerReader, factoryId: string, daemon?: DaemonStatusInfo): SharedFactoryEvidence {
 	const { blockedPaths } = reader;
 	const { inspection, releases } = reader.inspectLive(factoryId);
 	const queue = buildQueueView(inspection, false);
@@ -693,7 +809,13 @@ function collectFactoryEvidence(reader: ViewerReader, factoryId: string): Shared
 	}
 	const liveRunAttemptId = liveRunAttemptIdOf(live);
 	const lastRun = deriveLastRun(inspection, live, releases);
-	const { pendingRequests, requestErrors } = readFactoryRequestsEvidence(reader, factoryId, inspection);
+	const {
+		pendingRequests,
+		requestErrors,
+		requestNodeById,
+		awaitingConsumptionKeys,
+		nonAwaitingRequestKeys,
+	} = readFactoryRequestsEvidence(reader, factoryId, inspection);
 	const nodeErrors = collectNodeEvidenceErrors(live, runObservations);
 	const { attention, summary, needsYou, needsYouItems } = enrichNeedsYouAndAttention({
 		factoryId,
@@ -704,10 +826,15 @@ function collectFactoryEvidence(reader: ViewerReader, factoryId: string): Shared
 		observations: runObservations,
 		pendingRequests,
 		requestErrors,
+		requestNodeById,
+		awaitingConsumptionKeys,
+		nonAwaitingRequestKeys,
 		nodeErrors,
 		queueUncertainty: queue.uncertainty,
 		attention: rawAttention,
 		summary: rawSummary,
+		daemon,
+		blockedPaths,
 	});
 	const uncertainty = [...new Set([
 		...queue.uncertainty,
@@ -817,7 +944,7 @@ export function readFactoryStatusList(reader: ViewerReader, daemon?: DaemonStatu
 			continue;
 		}
 		try {
-			const ev = collectFactoryEvidence(reader, entry.factory_id);
+			const ev = collectFactoryEvidence(reader, entry.factory_id, daemon);
 			const controlError = ev.inspection.control_error ?? null;
 			const currentError = ev.inspection.current_error ?? null;
 			const summary = ev.summary ?? unavailableSummary("This factory's summary could not be read.");
@@ -1019,7 +1146,7 @@ export function readFactoryStatusDetail(reader: ViewerReader, rawTarget: string,
 	}
 	let ev: SharedFactoryEvidence;
 	try {
-		ev = collectFactoryEvidence(reader, factoryId);
+		ev = collectFactoryEvidence(reader, factoryId, daemon);
 	} catch (error) {
 		const management = lookupKnownManagement(reader, factoryId);
 		return damagedDetailResult({
@@ -1352,8 +1479,20 @@ function formatAttentionItem(item: StatusAttentionItem): string {
 		}
 		case "request": {
 			if (item.requestState === "awaiting_answer" && item.nodeId && item.question) {
-				const cmd = item.respondCommand ? ` — respond: ${stripTerminalControl(item.respondCommand)}` : "";
-				return `  - ${stripTerminalControl(item.nodeId)} needs you: ${stripTerminalControl(item.question)}${cmd}${suffix}`;
+				const action = item.respondCommand
+					? ` — respond: ${stripTerminalControl(item.respondCommand)}`
+					: item.reason
+						? ` — ${stripTerminalControl(item.reason)}`
+						: item.whereToLook
+							? ` — ${stripTerminalControl(item.whereToLook)}`
+							: "";
+				return `  - ${stripTerminalControl(item.nodeId)} needs you: ${stripTerminalControl(item.question)}${action}${suffix}`;
+			}
+			if (item.requestState === "awaiting_consumption") {
+				const who = item.nodeId ? `${stripTerminalControl(item.nodeId)}: ` : "";
+				const note = item.reason ? stripTerminalControl(item.reason) : "answer recorded, not yet consumed";
+				const where = item.whereToLook ? `. Look in ${stripTerminalControl(item.whereToLook)}` : "";
+				return `  - Direction request (awaiting_consumption) — ${who}${note}${where}${suffix}`;
 			}
 			const st = item.requestState ? stripTerminalControl(item.requestState) : "awaiting_answer";
 			return `  - Direction request (${st})${suffix}`;
