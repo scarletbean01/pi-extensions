@@ -30,13 +30,24 @@ export interface LastRunSummary {
 	run_id: string;
 	input_id: string;
 	reference: string;
-	state: "settled" | "cleared";
+	state: "settled" | "cleared" | "unsettled";
 	outcome: string | null;
 	ended_at: string | null;
 	restart_pending: boolean;
 	restart_seq?: number;
 	max_restarts?: number;
 	remaining_restarts?: number;
+}
+
+export interface LastRunUnknown {
+	state: "unknown";
+	reason: string;
+}
+
+export type LastRunValue = LastRunSummary | LastRunUnknown | null;
+
+export function isLastRunSummary(value: LastRunValue): value is LastRunSummary {
+	return value !== null && value.state !== "unknown";
 }
 
 export interface StatusFactoryRow {
@@ -50,7 +61,8 @@ export interface StatusFactoryRow {
 	control_error: string | null;
 	current_error: string | null;
 	summary: FactorySummary;
-	last_run: LastRunSummary | null;
+	run_attempt_id: string | null;
+	last_run: LastRunValue;
 }
 
 export interface StatusDamagedRow {
@@ -118,7 +130,7 @@ export interface StatusDetailResult {
 	uncertain: boolean;
 	uncertainty: string[];
 	summary: FactorySummary | null;
-	last_run: LastRunSummary | null;
+	last_run: LastRunValue;
 	attention: AttentionSummary | null;
 	queue: QueueView | null;
 	live: LiveSnapshotResult | null;
@@ -246,7 +258,8 @@ interface SharedFactoryEvidence {
 	queue: QueueView;
 	live: LiveSnapshotResult;
 	summary: FactorySummary | null;
-	lastRun: LastRunSummary | null;
+	liveRunAttemptId: string | null;
+	lastRun: LastRunValue;
 	attention: AttentionSummary | null;
 	pendingRequests: StatusPendingRequest[];
 	requestErrors: string[];
@@ -255,51 +268,92 @@ interface SharedFactoryEvidence {
 	uncertain: boolean;
 }
 
-export function deriveLastRun(inspection: Inspection): LastRunSummary | null {
-	const attempt = inspection.attempts.findLast(
-		a => a.release_authorized && (a.state === "settled" || a.state === "cleared"),
-	);
-	if (!attempt) return null;
+function liveRunAttemptIdOf(live: LiveSnapshotResult): string | null {
+	if (live.run && typeof live.run === "object" && "attempt_id" in live.run && typeof live.run.attempt_id === "string") {
+		return live.run.attempt_id;
+	}
+	return null;
+}
+
+function latestNodeCompletedAt(live: LiveSnapshotResult): string | null {
+	if (live.graph.evidence !== "available") return null;
+	let latestMs = -Infinity;
+	let latestIso: string | null = null;
+	for (const node of live.graph.nodes) {
+		const candidate = node.current_attempt.completed_at;
+		if (typeof candidate !== "string" || !candidate) continue;
+		const ms = Date.parse(candidate);
+		if (!Number.isFinite(ms)) continue;
+		if (ms > latestMs) {
+			latestMs = ms;
+			latestIso = candidate;
+		}
+	}
+	return latestIso;
+}
+
+function buildLastRunEntry(
+	inspection: Inspection,
+	attempt: Inspection["attempts"][number],
+	state: LastRunSummary["state"],
+	outcome: string | null,
+	endedAt: string | null,
+): LastRunSummary {
 	const queueEntry = inspection.queue.find(entry => entry.input_id === attempt.input_id);
 	const reference = queueEntry?.reference ?? attempt.input_id;
 	const pending = queueEntry?.pending_restart;
 	const restartPending = Boolean(
 		queueEntry?.has_pending_restart && (!pending || pending.from_attempt_id === attempt.attempt_id),
 	);
-	const restartFields = restartPending && pending
-		? {
-			restart_seq: pending.restart_seq,
-			max_restarts: pending.max_restarts,
-			remaining_restarts: pending.remaining_restarts,
-		}
-		: {};
-	if (attempt.state === "cleared") {
-		const endedAt = attempt.clearance?.cleared_at ?? attempt.updated_at;
-		return {
-			attempt_id: attempt.attempt_id,
-			run_id: attempt.task_id,
-			input_id: attempt.input_id,
-			reference,
-			state: "cleared",
-			outcome: null,
-			ended_at: typeof endedAt === "string" && endedAt ? endedAt : null,
-			restart_pending: restartPending,
-			...restartFields,
-		};
-	}
-	const outcome = deriveRunOutcome(attempt) ?? "uncertain";
-	const endedAt = attempt.settlement?.settled_at ?? attempt.updated_at;
 	return {
 		attempt_id: attempt.attempt_id,
 		run_id: attempt.task_id,
 		input_id: attempt.input_id,
 		reference,
-		state: "settled",
+		state,
 		outcome,
 		ended_at: typeof endedAt === "string" && endedAt ? endedAt : null,
 		restart_pending: restartPending,
-		...restartFields,
+		...(restartPending && pending
+			? {
+				restart_seq: pending.restart_seq,
+				max_restarts: pending.max_restarts,
+				remaining_restarts: pending.remaining_restarts,
+			}
+			: {}),
 	};
+}
+
+export function deriveLastRun(inspection: Inspection, live?: LiveSnapshotResult | null): LastRunValue {
+	if (live && live.state === "ended" && live.graph.evidence === "available") {
+		const liveAttemptId = liveRunAttemptIdOf(live);
+		const liveAttempt = liveAttemptId
+			? inspection.attempts.find(a => a.attempt_id === liveAttemptId && a.release_authorized && a.state === "released")
+			: undefined;
+		if (liveAttempt) {
+			const outcome = "outcome" in live && typeof live.outcome === "string" ? live.outcome : "uncertain";
+			return buildLastRunEntry(inspection, liveAttempt, "unsettled", outcome, latestNodeCompletedAt(live));
+		}
+	}
+	const attempt = inspection.attempts.findLast(
+		a => a.release_authorized && (a.state === "settled" || a.state === "cleared"),
+	);
+	if (attempt) {
+		if (attempt.state === "cleared") {
+			return buildLastRunEntry(inspection, attempt, "cleared", null, attempt.clearance?.cleared_at ?? attempt.updated_at);
+		}
+		return buildLastRunEntry(
+			inspection,
+			attempt,
+			"settled",
+			deriveRunOutcome(attempt) ?? "uncertain",
+			attempt.settlement?.settled_at ?? attempt.updated_at,
+		);
+	}
+	if (live?.state === "uncertain" && inspection.attempts.some(a => a.release_authorized)) {
+		return { state: "unknown", reason: live.reason };
+	}
+	return null;
 }
 
 function collectFactoryEvidence(reader: ViewerReader, factoryId: string): SharedFactoryEvidence {
@@ -323,7 +377,8 @@ function collectFactoryEvidence(reader: ViewerReader, factoryId: string): Shared
 			summary = unavailableSummary(`This factory's summary could not be read: ${msg}`);
 		}
 	}
-	const lastRun = inspection.deleted ? null : deriveLastRun(inspection);
+	const liveRunAttemptId = liveRunAttemptIdOf(live);
+	const lastRun = deriveLastRun(inspection, live);
 	const { pendingRequests, requestErrors } = readFactoryRequestsEvidence(reader, factoryId, inspection);
 	const nodeErrors = collectNodeEvidenceErrors(live);
 	const uncertainty = [...new Set([
@@ -343,6 +398,7 @@ function collectFactoryEvidence(reader: ViewerReader, factoryId: string): Shared
 		queue,
 		live,
 		summary,
+		liveRunAttemptId,
 		lastRun,
 		attention,
 		pendingRequests,
@@ -446,6 +502,7 @@ export function readFactoryStatusList(reader: ViewerReader, daemon?: DaemonStatu
 				control_error: controlError,
 				current_error: currentError,
 				summary,
+				run_attempt_id: ev.liveRunAttemptId,
 				last_run: ev.lastRun,
 			});
 		} catch (error) {
@@ -462,7 +519,8 @@ export function readFactoryStatusList(reader: ViewerReader, daemon?: DaemonStatu
 				control_error: null,
 				current_error: null,
 				summary: unavailableSummary(explanation),
-				last_run: null,
+				run_attempt_id: null,
+				last_run: { state: "unknown", reason: explanation },
 			});
 		}
 	}
@@ -495,7 +553,7 @@ function damagedDetailResult(
 		uncertain: true,
 		uncertainty: [entry.explanation],
 		summary: null,
-		last_run: null,
+		last_run: { state: "unknown", reason: entry.explanation },
 		attention: null,
 		queue: null,
 		live: null,
@@ -711,8 +769,15 @@ function formatLastRunTime(iso: string | null): string | null {
 	return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${hhmm}`;
 }
 
-export function formatLastRunLine(lastRun: LastRunSummary | null): string {
+export function lastRunMatchesSummaryRun(row: StatusFactoryRow): boolean {
+	return isLastRunSummary(row.last_run)
+		&& row.run_attempt_id !== null
+		&& row.last_run.attempt_id === row.run_attempt_id;
+}
+
+export function formatLastRunLine(lastRun: LastRunValue): string {
 	if (!lastRun) return "Last run: none";
+	if (lastRun.state === "unknown") return "Last run: unknown";
 	const ref = stripTerminalControl(lastRun.reference);
 	const time = formatLastRunTime(lastRun.ended_at);
 	const details = [ref, ...(time ? [time] : [])].join(", ");
@@ -728,31 +793,36 @@ export function formatLastRunLine(lastRun: LastRunSummary | null): string {
 	return `Last run: ${outcome} (${details})${restart}`;
 }
 
-export function formatLastRunShortWord(lastRun: LastRunSummary): string {
+export function formatLastRunShortWord(lastRun: LastRunSummary | LastRunUnknown): string {
+	if (lastRun.state === "unknown") return "unknown";
 	const word = lastRun.state === "cleared" ? "cleared" : stripTerminalControl(lastRun.outcome ?? "uncertain");
 	return lastRun.restart_pending ? `${word} (restart pending)` : word;
 }
 
 export function formatFactoryEndedWord(row: StatusFactoryRow): string | null {
 	if (row.summary.evidence === "available" && row.summary.state === "ended") {
-		if (row.last_run?.state === "cleared" && row.summary.settlement !== "unsettled") {
+		if (isLastRunSummary(row.last_run) && row.last_run.state === "cleared" && lastRunMatchesSummaryRun(row)) {
 			return "cleared";
 		}
 		if (row.summary.outcome) return stripTerminalControl(row.summary.outcome);
 	}
-	if (row.last_run) return row.last_run.state === "cleared" ? "cleared" : stripTerminalControl(row.last_run.outcome ?? "uncertain");
+	if (isLastRunSummary(row.last_run)) {
+		return row.last_run.state === "cleared" ? "cleared" : stripTerminalControl(row.last_run.outcome ?? "uncertain");
+	}
 	return null;
 }
 
 export function formatFactoryStateLabel(row: StatusFactoryRow): string {
 	if (row.summary.evidence === "unavailable") return "uncertain";
-	const { state, settlement, progress } = row.summary;
+	const { state, progress } = row.summary;
 	let label = state;
 	if (state === "running" && progress) label = `running (${progress.finished}/${progress.total})`;
 	else if (state === "ended") {
 		const word = formatFactoryEndedWord(row);
 		if (word) {
-			const restartSuffix = row.last_run?.restart_pending && settlement !== "unsettled" ? ", restart pending" : "";
+			const restartSuffix = isLastRunSummary(row.last_run) && row.last_run.restart_pending && lastRunMatchesSummaryRun(row)
+				? ", restart pending"
+				: "";
 			label = `ended (${word}${restartSuffix})`;
 		}
 	}

@@ -1055,6 +1055,63 @@ test("pi-factory monitor shows last run line, running overlap, clearance, restar
 	assert.match(clrLine, /^Last run: CLEARED \(mon-ref-clr, \d{2}:\d{2}\)$/);
 });
 
+test("pi-factory monitor shows newer ended unsettled run instead of older settled run", { timeout: 90_000 }, async t => {
+	const f = serviceFixture(t, ["builder"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(statePath, f.service, { coordinationPath });
+	const baseDraft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Monitor unsettled ended run test",
+		agents: [{ node_id: "build", persona: "builder", sub_task: "Work" }],
+	};
+	const finishBuild = (
+		run: Awaited<ReturnType<typeof ops<{ action: "launch"; factory_id: string; authority: ReturnType<typeof createManagerAuthority> }>>>,
+		status: "success" | "failure",
+		reference: string,
+	) => {
+		const buildEntry = run.manifest.pane_manifest[0]!;
+		const buildConfig = readJson<WorkerConfig>(join(run.manifest.session_dir, `${buildEntry.instance_id}.config.json`));
+		atomicJson(
+			resultPath(run.manifest.session_dir, buildEntry.instance_id),
+			completionRecord(buildConfig, { agent_name: buildEntry.persona_name, node_id: "build", status, summary: `${reference} ${status}`, detail: `${reference} ${status}` }, "not_required", new Date().toISOString()),
+		);
+	};
+
+	const pub = ops({ action: "publish", name: "mon-unsettled", draft: baseDraft, sessionModel });
+	const auth = createManagerAuthority({ pi_session_id: "sess-mon-unsettled" });
+	ops({ action: "resume", factory_id: pub.factory_id, authority: auth });
+	ops({ action: "submit", factory_id: pub.factory_id, authority: auth, reference: "mon-ref-old", brief: "Older success" });
+	finishBuild(await ops({ action: "launch", factory_id: pub.factory_id, authority: auth }), "success", "mon-ref-old");
+	assert.equal((await ops({ action: "settle_run", factory_id: pub.factory_id, authority: auth })).settled, true);
+	ops({ action: "submit", factory_id: pub.factory_id, authority: auth, reference: "mon-ref-new", brief: "Newer unsettled failure" });
+	finishBuild(await ops({ action: "launch", factory_id: pub.factory_id, authority: auth }), "failure", "mon-ref-new");
+	revokeManagerAuthority(auth);
+
+	const env = makeEnv(f.root);
+	env.HOME = f.home;
+	env.PI_BOOTSTRAP_STATE_DIR = join(f.home, ".pi", "agent", "bootstrap-sessions");
+	env.PI_FACTORY_STATE_DIR = f.root;
+	env.PI_FACTORY_COORDINATION_DIR = f.root;
+	env.PI_FACTORY_DAEMON_SOCKET = join(f.root, "absent.sock");
+
+	const monitorFrame = (args: string[], width = 80, rows = 24) => {
+		const res = runInPty(["monitor", ...args, "--interval", "0.1"], env, 0.1, width, rows);
+		assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+		assertPtyRestored(res.stdout);
+		const frame = firstScreenFrame(res.stdout);
+		assertLinesFit(frame, width);
+		return frame;
+	};
+
+	assert.match(monitorFrame([], 140, 24), /mon-unsettled.*ended \(failed\)/);
+	assert.match(monitorFrame([], 40, 30), /mon-unsettled · ended\/failed/);
+	const detail = monitorFrame(["mon-unsettled"]);
+	assert.match(detail, /Last run: FAILED \(mon-ref-new, \d{2}:\d{2}\)/);
+	assert.doesNotMatch(detail, /Last run: SUCCEEDED|mon-ref-old.*Last run/);
+});
+
 test("pi-factory monitor refuses non-terminal output and points to status without changing storage", () => {
 	const root = mkdtempSync(join(tmpdir(), "pi-factory-monitor-no-tty-"));
 	try {

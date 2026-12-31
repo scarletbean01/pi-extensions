@@ -32,6 +32,8 @@ import {
 	formatLastRunLine,
 	formatLastRunShortWord,
 	formatNodeLine,
+	isLastRunSummary,
+	lastRunMatchesSummaryRun,
 	liveGraphToViewModel,
 	formatStatusDetail,
 	formatStatusList,
@@ -607,7 +609,7 @@ function formatMonitorListGroup(row: StatusFactoryRow, width: number, refused: b
 	const refusalMarker = "[takeover refused]";
 	const full = [`${name} · ${formatFactoryStateLabel(row)}`, version, refused ? `${management} ${refusalMarker}` : management, ...fields].join(" · ");
 	if (clipGraphText(full, width) === full) return [full];
-	const showState = refused || (row.summary.evidence === "available" && Boolean(row.summary.progress || (row.last_run?.restart_pending && row.summary.settlement !== "unsettled")));
+	const showState = refused || (row.summary.evidence === "available" && Boolean(row.summary.progress || (isLastRunSummary(row.last_run) && row.last_run.restart_pending && lastRunMatchesSummaryRun(row))));
 	return [factoryIdentity(name, refused ? refusalMarker : state, width), ...packMonitorFields([
 		...(showState ? [`State: ${formatFactoryStateLabel(row)}`] : []),
 		version, management, ...fields,

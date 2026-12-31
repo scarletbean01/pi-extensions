@@ -8,6 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createManagerAuthority, factoryOperations, revokeManagerAuthority, type ClearanceDecision } from "../factory/operations.ts";
 import { encodeSettlement } from "../factory/settlement.ts";
+import { formatFactoryEndedWord, formatFactoryStateLabel, formatLastRunLine, readFactoryStatusList, type StatusFactoryRow } from "../factory/status.ts";
 import { buildAttemptRow, buildInputRow, type StoredAttempt } from "./factory-records.ts";
 import { createRequest, directionProcess, inTransaction, openRequestDatabase } from "./factory-requests.ts";
 import type { GenerateRequest } from "./lifecycle.ts";
@@ -494,15 +495,18 @@ test("pi-factory status surfaces damaged and uncertain records as such, and exit
 	// Querying the orphan deletion id directly shows it as damaged instead of falsely reporting not found.
 	const orphanDetail = runCli(["status", orphanId, "--json"], env);
 	assert.equal(orphanDetail.status, 0, `stderr: ${orphanDetail.stderr}`);
-	const orphanParsed = JSON.parse(orphanDetail.stdout) as { factory: { management: string | null }; uncertain: boolean; damaged?: boolean; evidence?: string };
+	const orphanParsed = JSON.parse(orphanDetail.stdout) as { factory: { management: string | null }; uncertain: boolean; damaged?: boolean; evidence?: string; last_run: { state: string; reason?: string } | null };
 	assert.equal(orphanParsed.factory.management, null);
 	assert.equal(orphanParsed.uncertain, true);
 	assert.equal(orphanParsed.damaged, true);
 	assert.equal(orphanParsed.evidence, "unavailable");
+	assert.equal(orphanParsed.last_run?.state, "unknown");
+	assert.ok(orphanParsed.last_run?.reason);
 
 	const orphanText = runCli(["status", orphanId], env);
 	assert.equal(orphanText.status, 0, `stderr: ${orphanText.stderr}`);
 	assert.match(orphanText.stdout, /Management:\s+unknown/i);
+	assert.match(orphanText.stdout, /^Last run: unknown$/m);
 
 	assertStateDirUnchanged(f.root, before, "damaged factory state root");
 
@@ -1161,4 +1165,171 @@ test("pi-factory status shows last run outcomes, running overlap, pending restar
 	const clearedListLine = listRes.stdout.split("\n").find(l => l.startsWith("lr-cleared "))!;
 	assert.ok(clearedListLine.includes("ended (cleared)"), clearedListLine);
 	assert.doesNotMatch(clearedListLine, /succeeded|failed|partial|skipped|cancelled|blocked|incomplete|settled/i);
+});
+
+test("pi-factory status handles ended unsettled runs, run-identity matching, deleted runs, and unknown evidence", { timeout: 90000 }, async t => {
+	const f = serviceFixture(t, ["builder"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(statePath, f.service, { coordinationPath });
+	const baseDraft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Last run review regressions",
+		agents: [{ node_id: "build", persona: "builder", sub_task: "Work" }],
+	};
+
+	const finishBuild = (
+		run: Awaited<ReturnType<typeof ops<{ action: "launch"; factory_id: string; authority: ReturnType<typeof createManagerAuthority> }>>>,
+		status: "success" | "failure",
+		reference: string,
+		completedAt?: string,
+	) => {
+		const buildEntry = run.manifest.pane_manifest[0]!;
+		const buildConfig = readJson<WorkerConfig>(join(run.manifest.session_dir, `${buildEntry.instance_id}.config.json`));
+		atomicJson(
+			resultPath(run.manifest.session_dir, buildEntry.instance_id),
+			completionRecord(
+				buildConfig,
+				{ agent_name: buildEntry.persona_name, node_id: "build", status, summary: `${reference} ${status}`, detail: `${reference} ${status}` },
+				"not_required",
+				completedAt,
+			),
+		);
+	};
+
+	// S3: deleted factory after a failed settled run retains its last run instead of saying none.
+	const delPub = ops({ action: "publish", name: "lr-deleted", draft: baseDraft, sessionModel });
+	const delAuth = createManagerAuthority({ pi_session_id: "sess-lr-deleted" });
+	ops({ action: "resume", factory_id: delPub.factory_id, authority: delAuth });
+	ops({ action: "submit", factory_id: delPub.factory_id, authority: delAuth, reference: "ref-del", brief: "Will fail then delete" });
+	const delRun = await ops({ action: "launch", factory_id: delPub.factory_id, authority: delAuth });
+	finishBuild(delRun, "failure", "ref-del");
+	assert.equal((await ops({ action: "settle_run", factory_id: delPub.factory_id, authority: delAuth })).settled, true);
+	await ops({ action: "delete", factory_id: delPub.factory_id, authority: delAuth, confirm: async () => true });
+	revokeManagerAuthority(delAuth);
+
+	// S1: older succeeded settled run followed by newer failed unsettled run (launched last to hold checkout).
+	const unsettledPub = ops({ action: "publish", name: "lr-unsettled", draft: baseDraft, sessionModel });
+	const unsettledAuth = createManagerAuthority({ pi_session_id: "sess-lr-unsettled" });
+	ops({ action: "resume", factory_id: unsettledPub.factory_id, authority: unsettledAuth });
+	ops({ action: "submit", factory_id: unsettledPub.factory_id, authority: unsettledAuth, reference: "ref-old", brief: "Older success" });
+	const oldRun = await ops({ action: "launch", factory_id: unsettledPub.factory_id, authority: unsettledAuth });
+	finishBuild(oldRun, "success", "ref-old");
+	assert.equal((await ops({ action: "settle_run", factory_id: unsettledPub.factory_id, authority: unsettledAuth })).settled, true);
+	ops({ action: "submit", factory_id: unsettledPub.factory_id, authority: unsettledAuth, reference: "ref-new", brief: "Newer unsettled failure" });
+	const newRun = await ops({ action: "launch", factory_id: unsettledPub.factory_id, authority: unsettledAuth });
+	const newCompletedAt = new Date(Date.now() - 60_000).toISOString();
+	finishBuild(newRun, "failure", "ref-new", newCompletedAt);
+	revokeManagerAuthority(unsettledAuth);
+
+	const env = makeEnv(f.root, {
+		HOME: f.home,
+		PI_BOOTSTRAP_STATE_DIR: join(f.home, ".pi", "agent", "bootstrap-sessions"),
+		PI_FACTORY_STATE_DIR: f.root,
+		PI_FACTORY_COORDINATION_DIR: f.root,
+	});
+
+	// S1 checks: list, detail, and JSON all report the newer unsettled failure.
+	const listRes = runCli(["status"], env);
+	assert.equal(listRes.status, 0, `stderr: ${listRes.stderr}`);
+	const unsettledLine = listRes.stdout.split("\n").find(l => l.startsWith("lr-unsettled "))!;
+	assert.ok(unsettledLine.includes("ended (failed)"), unsettledLine);
+
+	const listJsonRes = runCli(["status", "--json"], env);
+	assert.equal(listJsonRes.status, 0, `stderr: ${listJsonRes.stderr}`);
+	const listJson = JSON.parse(listJsonRes.stdout) as {
+		factories: Array<{
+			name: string;
+			run_attempt_id: string | null;
+			summary: { state: string; outcome?: string; settlement?: string };
+			last_run: { attempt_id: string; state: string; outcome: string | null; reference: string; ended_at: string | null } | null;
+		}>;
+	};
+	const unsettledRow = listJson.factories.find(row => row.name === "lr-unsettled")!;
+	assert.equal(unsettledRow.summary.outcome, "failed");
+	assert.equal(unsettledRow.summary.settlement, "unsettled");
+	assert.equal(unsettledRow.run_attempt_id, newRun.attempt_id);
+	assert.equal(unsettledRow.last_run?.state, "unsettled");
+	assert.equal(unsettledRow.last_run?.attempt_id, newRun.attempt_id);
+	assert.equal(unsettledRow.last_run?.outcome, "failed");
+	assert.equal(unsettledRow.last_run?.reference, "ref-new");
+	assert.equal(unsettledRow.last_run?.ended_at, newCompletedAt);
+
+	const detailTextRes = runCli(["status", "lr-unsettled"], env);
+	assert.equal(detailTextRes.status, 0, `stderr: ${detailTextRes.stderr}`);
+	assert.ok(detailTextRes.stdout.includes(`Last run: FAILED (ref-new, ${expectedLocalTimeLabel(newCompletedAt)})`), detailTextRes.stdout);
+	assert.doesNotMatch(detailTextRes.stdout, /Last run: SUCCEEDED|ref-old.*Last run/);
+
+	const detailJsonRes = runCli(["status", "lr-unsettled", "--json"], env);
+	assert.equal(detailJsonRes.status, 0, `stderr: ${detailJsonRes.stderr}`);
+	const detailJson = JSON.parse(detailJsonRes.stdout) as { last_run: typeof unsettledRow.last_run };
+	assert.deepEqual(detailJson.last_run, unsettledRow.last_run);
+
+	// S3 deleted factory check: retains failed settled run rather than printing none.
+	const delTextRes = runCli(["status", "lr-deleted"], env);
+	assert.equal(delTextRes.status, 0, `stderr: ${delTextRes.stderr}`);
+	assert.doesNotMatch(delTextRes.stdout, /^Last run: none$/m);
+	const delJsonRes = runCli(["status", "lr-deleted", "--json"], env);
+	assert.equal(delJsonRes.status, 0, `stderr: ${delJsonRes.stderr}`);
+	const delJson = JSON.parse(delJsonRes.stdout) as { last_run: { state: string; outcome: string | null; reference: string; ended_at: string | null } | null };
+	assert.equal(delJson.last_run?.state, "settled");
+	assert.equal(delJson.last_run?.outcome, "failed");
+	assert.equal(delJson.last_run?.reference, "ref-del");
+	assert.ok(delTextRes.stdout.includes(`Last run: FAILED (ref-del, ${expectedLocalTimeLabel(delJson.last_run!.ended_at!)})`), delTextRes.stdout);
+
+	// S3 list inspection failure check: unknown, not null/none.
+	const failingList = readFactoryStatusList({
+		blockedPaths: [],
+		op: (request: { action: string }) => {
+			if (request.action === "list") {
+				return [{ factory_id: "fac-boom", name: "boom", current_version: "v1", management: "managed", deleted: false }];
+			}
+			throw new Error("unexpected op");
+		},
+		inspectLive: () => {
+			throw new Error("corrupt attempt store");
+		},
+	} as unknown as Parameters<typeof readFactoryStatusList>[0]);
+	assert.deepEqual(failingList.factories[0]?.last_run, { state: "unknown", reason: "This factory's summary could not be read: corrupt attempt store" });
+	assert.equal(formatLastRunLine(failingList.factories[0]!.last_run), "Last run: unknown");
+
+	// S2 run-identity matching checks (cleared run with unsettled settlement + mismatched attempt IDs).
+	const baseRow: StatusFactoryRow = {
+		factory_id: "fac-id",
+		name: "id-check",
+		current_version: "v1",
+		management: "managed",
+		stopped: false,
+		uncertain: false,
+		uncertainty: [],
+		control_error: null,
+		current_error: null,
+		summary: { evidence: "available", state: "ended", outcome: "needs_attention", settlement: "unsettled", queue_depth: 0, attention_count: 1 },
+		run_attempt_id: "att-1",
+		last_run: {
+			attempt_id: "att-1",
+			run_id: "run-1",
+			input_id: "in-1",
+			reference: "ref-1",
+			state: "cleared",
+			outcome: null,
+			ended_at: newCompletedAt,
+			restart_pending: false,
+		},
+	};
+	assert.equal(formatFactoryEndedWord(baseRow), "cleared");
+	assert.equal(formatFactoryStateLabel(baseRow), "ended (cleared)");
+
+	const mismatchedCleared: StatusFactoryRow = { ...baseRow, run_attempt_id: "att-2" };
+	assert.equal(formatFactoryEndedWord(mismatchedCleared), "needs_attention");
+	assert.equal(formatFactoryStateLabel(mismatchedCleared), "ended (needs_attention)");
+
+	const mismatchedRestart: StatusFactoryRow = {
+		...baseRow,
+		summary: { evidence: "available", state: "ended", outcome: "failed", settlement: "settled", queue_depth: 0, attention_count: 0 },
+		run_attempt_id: "att-2",
+		last_run: { ...baseRow.last_run!, state: "settled", outcome: "failed", restart_pending: true },
+	};
+	assert.equal(formatFactoryStateLabel(mismatchedRestart), "ended (failed)");
 });
