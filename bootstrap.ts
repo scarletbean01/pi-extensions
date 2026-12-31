@@ -38,7 +38,8 @@ import {
 	type FactoryCommandMessage,
 } from "./factory/daemon.ts";
 import { sanitizeOperatorText } from "./factory/viewer/sanitize.ts";
-import { buildQueueView, formatQueueTable } from "./factory/queue.ts";
+import { buildQueueView, deriveRunOutcome, formatQueueTable } from "./factory/queue.ts";
+import { stripTerminalControl } from "./factory/status.ts";
 import { createFactoryQueueScheduler } from "./factory/scheduler.ts";
 import { readFactoryFile } from "./factory/draft.ts";
 import { applyFactory } from "./factory/publication.ts";
@@ -734,12 +735,37 @@ export default function (pi: ExtensionAPI) {
 		authority: ManagerAuthority;
 		scheduler: ReturnType<typeof createFactoryQueueScheduler>;
 		alerts: Set<string>;
+		loggedEndedRuns: Set<string>;
+		loggedEndedRunsInitialized: boolean;
+		loggedNeedsYouRuns: Set<string>;
 		name?: string;
 		checkoutPath?: string;
 		retirementDiagnosticKey?: string;
 		status?: string;
 		error?: { message: string; phase: DaemonAdvanceErrorPhase; recordedAttempt: boolean };
 	};
+	const endedRunLogOutcome = (attempt: Inspection["attempts"][number]): { label: string; level: "info" | "warning" } => {
+		if (attempt.state === "cleared") return { label: "cleared", level: "warning" };
+		switch (deriveRunOutcome(attempt)) {
+			case "succeeded":
+				return { label: "succeeded", level: "info" };
+			case "skipped":
+				return { label: "skipped", level: "info" };
+			case "cancelled":
+				return { label: "cancelled", level: "info" };
+			case "needs_attention":
+				return { label: "needs you", level: "warning" };
+			case "failed":
+				return { label: "failed", level: "warning" };
+			case "partial":
+				return { label: "partial", level: "warning" };
+			case "blocked":
+				return { label: "blocked", level: "warning" };
+			default:
+				return { label: "uncertain", level: "warning" };
+		}
+	};
+	const REDUNDANT_ENDED_RUN_ALERT_RE = /^run outcome is (?:failed|needs_attention|partial|blocked)$/;
 	const formatRetirementDiagnostics = (diagnostics: ReadonlyArray<{ task_id: string; reason: string }>) =>
 		diagnostics.map(d => `${d.task_id}: ${d.reason}`).join("; ");
 	const reportRetirementDiagnostics = (watch: FactoryWatch, factoryId: string, diagnostics: ReadonlyArray<{ task_id: string; reason: string }> | undefined) => {
@@ -777,6 +803,54 @@ export default function (pi: ExtensionAPI) {
 		const headState = head.eligible ? "ready" : head.without_control_fence && blocker.input_id && !blocker.eligible
 			? `${head.blocking_kind}/${blocker.blocking_kind}` : head.blocking_kind;
 		const alerts = new Set<string>();
+		const suppressedAlerts = new Set<string>();
+		const attemptById = new Map(view.attempts.map(item => [item.attempt_id, item]));
+		const queueByInputId = new Map(view.queue.map(entry => [entry.input_id, entry]));
+		const formatRunLogPrefix = (attempt: Inspection["attempts"][number]): string => {
+			const factoryName = stripTerminalControl(view.factory.name) || view.factory.factory_id;
+			const reference = queueByInputId.get(attempt.input_id)?.reference;
+			const cleanRef = reference ? stripTerminalControl(reference) : "";
+			const inputLabel = cleanRef && cleanRef !== attempt.input_id
+				? `${cleanRef} (${attempt.input_id})`
+				: attempt.input_id;
+			return `Factory ${factoryName} (${factoryId}): run ${attempt.task_id} for input ${inputLabel}`;
+		};
+		const endedAttempts = view.attempts.filter(
+			item => item.release_authorized && (item.state === "settled" || item.state === "cleared"),
+		);
+		const activeExhaustedNeedsYou = Boolean(
+			active
+			&& deriveRunOutcome(active) === "needs_attention"
+			&& !(view.requests ?? []).some(item => item.attempt_id === active.attempt_id && item.can_respond)
+			&& (view.requests ?? []).some(item => item.attempt_id === active.attempt_id && Boolean(item.exhaustion) && !item.can_redeliver && item.reconciliation !== "uncertain"),
+		);
+		if (!watch.loggedEndedRunsInitialized) {
+			watch.loggedEndedRunsInitialized = true;
+			for (const attempt of endedAttempts) {
+				watch.loggedEndedRuns.add(attempt.attempt_id);
+				if (attempt.state === "settled" && deriveRunOutcome(attempt) === "needs_attention") {
+					watch.loggedNeedsYouRuns.add(attempt.attempt_id);
+				}
+			}
+			if (active && activeExhaustedNeedsYou) {
+				watch.loggedNeedsYouRuns.add(active.attempt_id);
+			}
+		} else if (daemonMode) {
+			for (const attempt of endedAttempts) {
+				if (watch.loggedEndedRuns.has(attempt.attempt_id)) continue;
+				watch.loggedEndedRuns.add(attempt.attempt_id);
+				const { label, level } = endedRunLogOutcome(attempt);
+				if (label === "needs you") {
+					if (watch.loggedNeedsYouRuns.has(attempt.attempt_id)) continue;
+					watch.loggedNeedsYouRuns.add(attempt.attempt_id);
+				}
+				watch.ctx.ui.notify(`${formatRunLogPrefix(attempt)} ended: ${label}`, level);
+			}
+			if (active && activeExhaustedNeedsYou && !watch.loggedNeedsYouRuns.has(active.attempt_id)) {
+				watch.loggedNeedsYouRuns.add(active.attempt_id);
+				watch.ctx.ui.notify(`${formatRunLogPrefix(active)} needs you`, "warning");
+			}
+		}
 		for (const item of view.requests ?? []) {
 			if (item.can_respond) alerts.add(`${item.exhaustion ? "Revision escalation" : `${item.node_id} is waiting for your direction`}: ${item.question} (answer with /factory respond ${factoryId} ${item.request_id})`);
 			else if (item.can_redeliver) alerts.add(`Response recorded for ${item.request_id}, awaiting consumption. To resend only the wake-up: /factory wake ${factoryId} ${item.request_id}`);
@@ -793,19 +867,41 @@ export default function (pi: ExtensionAPI) {
 				const reason = item.reason.replace(/^Restart skipped:\s*/i, "");
 				alerts.add(`Restart skipped${item.task_id ? ` (${item.task_id})` : ""}: ${reason}`);
 			} else if (item.kind !== "intervention") {
-				const label = item.kind === "failed_run"
-					? "Failed run"
-					: item.kind === "report_notice"
-						? "Report notice"
-						: "Uncertain evidence";
-				alerts.add(`${label}${item.task_id ? ` ${item.task_id}` : ""}: ${item.reason}`);
+				const attempt = item.attempt_id !== undefined ? attemptById.get(item.attempt_id) : undefined;
+				const isNeedsYouAttention = daemonMode && item.kind === "failed_run" && (
+					item.reason === "run outcome is needs_attention"
+					|| (attempt !== undefined && deriveRunOutcome(attempt) === "needs_attention")
+				);
+				const label = isNeedsYouAttention
+					? "Needs you"
+					: item.kind === "failed_run"
+						? "Failed run"
+						: item.kind === "report_notice"
+							? "Report notice"
+							: "Uncertain evidence";
+				const alertText = `${label}${item.task_id ? ` ${item.task_id}` : ""}: ${item.reason}`;
+				alerts.add(alertText);
+				const willSettleThisPass = attempt?.state === "released"
+					&& attempt.release_authorized
+					&& attempt.settlement?.execution_settlement.state === "settled"
+					&& !attempt.uncertainty?.length
+					&& !view.uncertainty.length;
+				if (
+					daemonMode
+					&& item.kind === "failed_run"
+					&& item.attempt_id !== undefined
+					&& (watch.loggedEndedRuns.has(item.attempt_id) || willSettleThisPass)
+					&& REDUNDANT_ENDED_RUN_ALERT_RE.test(item.reason)
+				) {
+					suppressedAlerts.add(alertText);
+				}
 			}
 		}
 		if (blocker.input_id && !blocker.eligible && (blocker.blocking_kind !== "factory_held" || view.attempts.some(item => item.retry_eligibility?.eligible))) {
 			alerts.add(`FIFO head ${blocker.reference} (${blocker.input_id}, bound ${blocker.bound_version}) is blocked: ${blocker.reason}`);
 		}
 		for (const alert of alerts) {
-			if (!watch.alerts.has(alert)) watch.ctx.ui.notify(`Factory ${factoryId}: ${alert}`, "warning");
+			if (!watch.alerts.has(alert) && !suppressedAlerts.has(alert)) watch.ctx.ui.notify(`Factory ${factoryId}: ${alert}`, "warning");
 		}
 		watch.alerts = alerts;
 		const activeRollbacks = active?.node_counts?.reduce((sum, item) => sum + item.rollbacks, 0);
@@ -880,7 +976,15 @@ export default function (pi: ExtensionAPI) {
 					}
 				},
 			});
-			const watch: FactoryWatch = { ctx: effectiveCtx, authority, scheduler, alerts: new Set() };
+			const watch: FactoryWatch = {
+				ctx: effectiveCtx,
+				authority,
+				scheduler,
+				alerts: new Set(),
+				loggedEndedRuns: new Set(),
+				loggedEndedRunsInitialized: false,
+				loggedNeedsYouRuns: new Set(),
+			};
 			watchedFactories.set(factoryId, watch);
 		}
 		pollFactories();

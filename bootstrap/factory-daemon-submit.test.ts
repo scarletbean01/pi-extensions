@@ -21,7 +21,12 @@ import { createManagerAuthority, factoryOperations, listDaemonMembersForTakeover
 import { openPassiveReadTransaction } from "../factory/storage.ts";
 import { createFactoryQueueScheduler } from "../factory/scheduler.ts";
 import { FACTORY_TERMINALS_CLOSED_FILE } from "./checkout-observation.ts";
-import { buildDaemonMemberRow, buildStateRow, managerRecordDigest } from "./factory-records.ts";
+import { encodeSettlement } from "../factory/settlement.ts";
+import { buildAttemptRow, buildDaemonMemberRow, buildInputRow, buildStateRow, managerRecordDigest, type StoredAttempt, type StoredInput } from "./factory-records.ts";
+import { claimOutcome } from "./cancellation.ts";
+import { claimHandoff, offerHandoff } from "./handoff.ts";
+import { finalizeReview, reserveRevision, reviewLoopFor, revisionExhaustionReason } from "./review-loop.ts";
+import { atomicJson, completionRecord, readJson, resultPath, type WorkerConfig } from "./session-store.ts";
 import { requestVersion } from "./factory-requests.ts";
 import { BootstrapService, type GenerateRequest } from "./lifecycle.ts";
 import { commitEscalationLocked, updateEscalation } from "./review-loop.ts";
@@ -823,8 +828,8 @@ test("service-mode daemon launches and settles through fake hc despite inherited
 	assert.equal(pingBeforeFail.ok, true);
 	assert.equal(runCli(["submit", "fail-alert-fac", "fail-1"], setup.env, { input: "Trigger failure alert\n" }).status, 0);
 	await waitFor(
-		() => new RegExp(`\\[factory-daemon\\] \\[warning\\] Factory ${failFac.factory_id}:`).test(daemon.stderr()),
-		`expected watcher warning alert in daemon log\ndaemon stderr:\n${daemon.stderr()}`,
+		() => new RegExp(`\\[factory-daemon\\] \\[warning\\] Factory fail-alert-fac \\(${failFac.factory_id}\\): .*ended:\\s*failed\\b`).test(daemon.stderr()),
+		`expected watcher ended-failed line in daemon log\ndaemon stderr:\n${daemon.stderr()}`,
 		25_000,
 	);
 	assert.doesNotMatch(JSON.stringify(pingBeforeFail.messages), /Failed run/);
@@ -1857,4 +1862,396 @@ test("ping responds immediately without waiting for startup takeover", { timeout
 	const settledProbe = await probeDaemon(socketPath, 1_500);
 	assert.equal(settledProbe.running, true);
 	assert.equal(settledProbe.starting, undefined, "starting flag must clear once startup takeover finishes");
+});
+
+test("daemon logs how each succeeded and failed run ended once across watcher passes and restart", { timeout: 120_000 }, async t => {
+	const setup = setupFactoryEnv(t);
+	if (!gate(t, await probeCommand("pi", ["--version"], setup.env))) return;
+	const { f, env, ops, daemonCwd } = setup;
+
+	const okFac = ops({
+		action: "publish",
+		name: "log-ok-factory",
+		draft: commandDraft(f.cwd, "process.stdout.write('ok\\n');"),
+		sessionModel,
+	});
+	const failFac = ops({
+		action: "publish",
+		name: "log-fail-factory",
+		draft: commandDraft(f.cwd, "process.stderr.write('boom\\n'); process.exit(1);"),
+		sessionModel,
+	});
+
+	const daemon1 = await startDaemon(t, env, daemonCwd);
+	assert.equal(runCli(["add", okFac.factory_id, "--yes"], env).status, 0);
+	assert.equal(runCli(["add", failFac.factory_id, "--yes"], env).status, 0);
+
+	const okSub = runCli(["submit", okFac.factory_id, "ref-ok", "--json"], env, { input: "Run ok" });
+	assert.equal(okSub.status, 0, okSub.stderr);
+	const okReceipt = JSON.parse(okSub.stdout) as { input_id: string };
+
+	let okTaskId = "";
+	await waitFor(() => {
+		const view = ops({ action: "inspect", factory_id: okFac.factory_id });
+		const att = view.attempts.find(a => a.input_id === okReceipt.input_id && a.state === "settled");
+		if (att) {
+			okTaskId = att.task_id;
+			return true;
+		}
+		return false;
+	}, `ok run did not settle\nstderr: ${daemon1.stderr()}`, 45_000);
+
+	const failSub = runCli(["submit", failFac.factory_id, "ref-fail", "--json"], env, { input: "Run fail" });
+	assert.equal(failSub.status, 0, failSub.stderr);
+	const failReceipt = JSON.parse(failSub.stdout) as { input_id: string };
+
+	let failTaskId = "";
+	await waitFor(() => {
+		const view = ops({ action: "inspect", factory_id: failFac.factory_id });
+		const att = view.attempts.find(a => a.input_id === failReceipt.input_id && a.state === "settled");
+		if (att) {
+			failTaskId = att.task_id;
+			return true;
+		}
+		return false;
+	}, `fail run did not settle\nstderr: ${daemon1.stderr()}`, 45_000);
+
+	// Wait for at least one extra 3s watcher pass after both runs settle.
+	await new Promise(r => setTimeout(r, 3_800));
+
+	const logLines = (text: string) => text.split(/\r?\n/).filter(Boolean);
+	const lines1 = logLines(daemon1.stderr());
+
+	// Criterion 1 & 5: succeeded run produces one info line (never warning or error).
+	const okRunLines1 = lines1.filter(line => line.includes(okTaskId) && /ended:\s*succeeded\b/.test(line));
+	assert.equal(okRunLines1.length, 1, `expected 1 succeeded ended line for ${okTaskId}:\n${daemon1.stderr()}`);
+	const okLine = okRunLines1[0]!;
+	assert.match(okLine, /^\[factory-daemon\] \[info\] /);
+	assert.doesNotMatch(okLine, /\[(warning|error)\]/i);
+	assert.ok(okLine.includes("log-ok-factory"));
+	assert.ok(okLine.includes(okFac.factory_id));
+	assert.ok(okLine.includes("ref-ok"));
+	assert.ok(okLine.includes(okReceipt.input_id));
+	const okWarnOrErr1 = lines1.filter(line => line.includes(okTaskId) && /\[(warning|error)\]/i.test(line));
+	assert.deepEqual(okWarnOrErr1, [], `succeeded run must not log warning or error:\n${daemon1.stderr()}`);
+
+	// Criterion 2 & 4: failed run produces one line saying it failed (no duplicate Failed run alert).
+	const failRunLines1 = lines1.filter(line => line.includes(failTaskId) && /ended:\s*failed\b/.test(line));
+	assert.equal(failRunLines1.length, 1, `expected 1 failed ended line for ${failTaskId}:\n${daemon1.stderr()}`);
+	const failLine = failRunLines1[0]!;
+	assert.match(failLine, /^\[factory-daemon\] \[warning\] /);
+	assert.ok(failLine.includes("log-fail-factory"));
+	assert.ok(failLine.includes(failFac.factory_id));
+	assert.ok(failLine.includes("ref-fail"));
+	assert.ok(failLine.includes(failReceipt.input_id));
+	const dupFailedAlerts1 = lines1.filter(line => line.includes(failTaskId) && /Failed run\b/.test(line));
+	assert.deepEqual(dupFailedAlerts1, [], `failed run must not also log duplicate Failed run alert:\n${daemon1.stderr()}`);
+
+	// Restart daemon and wait for watcher passes; already-ended runs must not be logged again.
+	await daemon1.stop();
+	const daemon2 = await startDaemon(t, env, daemonCwd);
+	await waitFor(
+		() => daemon2.stderr().includes(`Took over factory log-ok-factory`) && daemon2.stderr().includes(`Took over factory log-fail-factory`),
+		`daemon2 did not take over both factories\nstderr: ${daemon2.stderr()}`,
+		20_000,
+	);
+	await new Promise(r => setTimeout(r, 3_800));
+
+	const lines2 = logLines(daemon2.stderr());
+	assert.deepEqual(
+		lines2.filter(line => line.includes(okTaskId) && /ended:/.test(line)),
+		[],
+		`daemon2 must not re-log succeeded run after restart:\n${daemon2.stderr()}`,
+	);
+	assert.deepEqual(
+		lines2.filter(line => line.includes(failTaskId) && (/ended:/.test(line) || /Failed run\b/.test(line))),
+		[],
+		`daemon2 must not re-log failed run after restart:\n${daemon2.stderr()}`,
+	);
+});
+
+test("daemon logs a run that needs a person as needing them (never failed) once across passes and restart", { timeout: 60_000 }, async t => {
+	const setup = setupFactoryEnv(t);
+	const { f, ops, statePath, stateDir, coordDir, daemonCwd } = setup;
+	const { default: bootstrapExt } = await import("../bootstrap.ts");
+
+	const socketPath = join(stateDir, "needs-you-log.sock");
+	const prevEnv = {
+		PI_FACTORY_DAEMON: process.env.PI_FACTORY_DAEMON,
+		PI_FACTORY_DAEMON_PID: process.env.PI_FACTORY_DAEMON_PID,
+		PI_FACTORY_DAEMON_SOCKET: process.env.PI_FACTORY_DAEMON_SOCKET,
+		PI_FACTORY_STATE_DIR: process.env.PI_FACTORY_STATE_DIR,
+		PI_BOOTSTRAP_STATE_DIR: process.env.PI_BOOTSTRAP_STATE_DIR,
+		PI_FACTORY_COORDINATION_DIR: process.env.PI_FACTORY_COORDINATION_DIR,
+		FACTORY_STATE_PATH: process.env.FACTORY_STATE_PATH,
+	};
+	process.env.PI_FACTORY_DAEMON = "1";
+	delete process.env.PI_FACTORY_DAEMON_PID;
+	process.env.PI_FACTORY_DAEMON_SOCKET = socketPath;
+	process.env.PI_FACTORY_STATE_DIR = stateDir;
+	process.env.PI_BOOTSTRAP_STATE_DIR = stateDir;
+	process.env.PI_FACTORY_COORDINATION_DIR = coordDir;
+	delete process.env.FACTORY_STATE_PATH;
+	t.after(() => {
+		for (const [key, value] of Object.entries(prevEnv)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	});
+
+	const origWrite = process.stderr.write.bind(process.stderr);
+	let captured = "";
+	process.stderr.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+		captured += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+		return origWrite(chunk as string, ...(rest as []));
+	}) as typeof process.stderr.write;
+	t.after(() => { process.stderr.write = origWrite; });
+
+	// Publish factory with a review loop that exhausts to needs_attention, and a second factory with a settled needs_attention run.
+	const settledFac = ops({
+		action: "publish",
+		name: "needs-you-settled",
+		draft: commandDraft(f.cwd, "console.log('ok');"),
+		sessionModel,
+	});
+	const auth = createManagerAuthority({ pi_session_id: "sess-needs-you-seed" });
+	ops({ action: "resume", factory_id: settledFac.factory_id, authority: auth });
+	const sub = ops({ action: "submit", factory_id: settledFac.factory_id, authority: auth, reference: "ref-needs", brief: "Trigger needs you" });
+	const run = await ops({ action: "launch", factory_id: settledFac.factory_id, authority: auth });
+	revokeManagerAuthority(auth);
+
+	// Register settledFac as a daemon member so daemon1 takes it over while the run is still released.
+	{
+		const db = new DatabaseSync(statePath);
+		try {
+			const row = buildDaemonMemberRow({ factory_id: settledFac.factory_id, added_at: new Date().toISOString() });
+			db.prepare("INSERT INTO factory_daemon_members (factory_id, added_at, record_digest) VALUES (?, ?, ?)").run(
+				row.factory_id,
+				row.added_at,
+				row.record_digest,
+			);
+		} finally {
+			db.close();
+		}
+	}
+
+	const startInProcessDaemon = async (sessionId: string) => {
+		const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void> | void>();
+		bootstrapExt({
+			registerCommand() {},
+			registerTool() {},
+			on(name: string, fn: (event: unknown, ctx: unknown) => Promise<void> | void) { handlers.set(name, fn); },
+			exec() { return Promise.resolve({ code: 0, stdout: "", stderr: "", killed: false }); },
+		} as never);
+		const baseCtx = {
+			cwd: daemonCwd,
+			hasUI: false,
+			isProjectTrusted: () => true,
+			sessionManager: { getSessionId: () => sessionId, getSessionFile: () => undefined },
+			ui: { notify() {}, setStatus() {}, async confirm() { return false; }, async input() { return undefined; }, async select() { return undefined; }, async editor() { return undefined; } },
+		};
+		await handlers.get("session_start")!({}, baseCtx);
+		return async () => { await handlers.get("session_shutdown")?.({}, baseCtx); };
+	};
+
+	const stop1 = await startInProcessDaemon("needs-you-daemon-1");
+	t.after(async () => { await stop1(); });
+
+	// Mark the run settled with outcome needs_attention while daemon1 is actively watching.
+	const now = new Date().toISOString();
+	const settlement = encodeSettlement(
+		{
+			cancellation: { intent: "none" },
+			resource_closure: { state: "closed", recorded_closed: ["check"], not_recorded_closed: [] },
+			execution_settlement: { state: "settled", reason: "settled in test" },
+			outcome: "needs_attention",
+			resume_risk: [],
+			attention: ["run outcome is needs_attention"],
+		},
+		now,
+		{ factory_held_at: now, checkout_held_at: now },
+	);
+	{
+		const db = new DatabaseSync(statePath);
+		try {
+			const existingAtt = db.prepare(
+				"SELECT * FROM factory_attempts WHERE attempt_id = ?",
+			).get(run.attempt_id) as unknown as StoredAttempt;
+			const settledAtt = buildAttemptRow({
+				...existingAtt,
+				state: "settled",
+				release_authorized: 1,
+				error: settlement,
+				updated_at: now,
+			});
+			db.prepare("UPDATE factory_attempts SET state = 'settled', error = ?, updated_at = ?, record_digest = ? WHERE attempt_id = ?").run(
+				settledAtt.error,
+				settledAtt.updated_at,
+				settledAtt.record_digest,
+				settledAtt.attempt_id,
+			);
+			const existingIn = db.prepare(
+				"SELECT * FROM factory_inputs WHERE input_id = ?",
+			).get(sub.input_id) as unknown as StoredInput;
+			const settledIn = buildInputRow({
+				...existingIn,
+				disposition: "settled",
+			});
+			db.prepare("UPDATE factory_inputs SET disposition = 'settled', record_digest = ? WHERE input_id = ?").run(
+				settledIn.record_digest,
+				settledIn.input_id,
+			);
+			db.prepare("DELETE FROM factory_holds WHERE factory_id = ? AND attempt_id = ?").run(settledFac.factory_id, run.attempt_id);
+		} finally {
+			db.close();
+		}
+		const coordDb = new DatabaseSync(setup.coordinationPath);
+		try {
+			coordDb.prepare("DELETE FROM checkout_holds WHERE attempt_id = ?").run(run.attempt_id);
+			coordDb.prepare("DELETE FROM managed_runs WHERE task_id = ? AND attempt_id = ?").run(run.task_id, run.attempt_id);
+		} finally {
+			coordDb.close();
+		}
+	}
+
+	// Wait for at least two watcher passes (poll interval is 3s).
+	await waitFor(
+		() => captured.includes(run.task_id) && captured.includes("ended: needs you"),
+		`daemon1 did not log needs you for ${run.task_id}\ncaptured: ${captured}`,
+		15_000,
+	);
+	await new Promise(r => setTimeout(r, 3_600));
+
+	const logLines = (text: string) => text.split(/\r?\n/).filter(Boolean);
+	const daemon1AllLines = logLines(captured).filter(line => line.includes(run.task_id));
+	assert.equal(
+		daemon1AllLines.some(line => /Failed run\b|run outcome is failed/i.test(line)),
+		false,
+		`needs_attention run must never be logged as a failed run:\n${daemon1AllLines.join("\n")}`,
+	);
+	const daemon1Lines = daemon1AllLines.filter(line => /ended:/.test(line));
+	assert.equal(daemon1Lines.length, 1, `expected exactly 1 ended line for needs_attention run:\n${captured}`);
+	assert.match(daemon1Lines[0]!, /^\[factory-daemon\] \[warning\] /);
+	assert.ok(daemon1Lines[0]!.includes("needs-you-settled"));
+	assert.ok(daemon1Lines[0]!.includes(settledFac.factory_id));
+	assert.ok(daemon1Lines[0]!.includes("ref-needs"));
+	assert.ok(daemon1Lines[0]!.includes(sub.input_id));
+	assert.match(daemon1Lines[0]!, /ended:\s*needs you\b/);
+	assert.doesNotMatch(daemon1Lines[0]!, /fail/i, `needs_attention run must never be logged as failed:\n${daemon1Lines[0]}`);
+
+	// Restart daemon: must not re-log the already-ended needs_attention run or call it failed.
+	await stop1();
+	const beforeDaemon2 = captured.length;
+	const stop2 = await startInProcessDaemon("needs-you-daemon-2");
+	t.after(async () => { await stop2(); });
+	await new Promise(r => setTimeout(r, 3_600));
+
+	const daemon2Lines = logLines(captured.slice(beforeDaemon2)).filter(line => line.includes(run.task_id) && (/ended:/.test(line) || /Failed run\b|Needs you\b/i.test(line)));
+	assert.deepEqual(daemon2Lines, [], `daemon2 must not re-log needs_attention run after restart:\n${captured.slice(beforeDaemon2)}`);
+
+	// Also verify a live exhausted review loop logs as needing a person (never failed) before and after takeover response.
+	const exhaustFac = ops({
+		action: "publish",
+		name: "needs-you-exhausted",
+		draft: {
+			project_cwd: f.cwd,
+			topology: "graph",
+			task: "Exhausted review loop daemon log check",
+			agents: [
+				{ node_id: "build", persona: "builder", sub_task: "Build" },
+				{
+					node_id: "review",
+					persona: "builder",
+					sub_task: "Review",
+					depends_on: ["build"],
+					decision: { field: "verdict", approve: "approve", reject: "reject", on_reject: "build", max_revisions: 1, on_exhausted: "needs_attention" },
+				},
+			],
+		},
+		sessionModel,
+	});
+	const auth2 = createManagerAuthority({ pi_session_id: "sess-exhaust-log" });
+	ops({ action: "resume", factory_id: exhaustFac.factory_id, authority: auth2 });
+	ops({ action: "submit", factory_id: exhaustFac.factory_id, authority: auth2, reference: "ref-exhaust", brief: "Exhaust" });
+	const exRun = await ops({ action: "launch", factory_id: exhaustFac.factory_id, authority: auth2 });
+	const buildEntry = exRun.manifest.pane_manifest.find(e => e.node_id === "build")!;
+	const revEntry = exRun.manifest.pane_manifest.find(e => e.node_id === "review")!;
+	const buildCfg = readJson<WorkerConfig>(join(exRun.manifest.session_dir, `${buildEntry.instance_id}.config.json`));
+	const revCfg = readJson<WorkerConfig>(join(exRun.manifest.session_dir, `${revEntry.instance_id}.config.json`));
+	const loop = reviewLoopFor(exRun.manifest.review_plan, revEntry.instance_id)!;
+	const writeOk = (entry: typeof buildEntry, cfg: WorkerConfig, n: number, ts: string) => {
+		const attId = `${entry.instance_id}.${n}`;
+		claimOutcome(
+			exRun.manifest.session_dir,
+			{ run_id: exRun.task_id, node_id: entry.node_id, persona_name: entry.persona_name, instance_id: entry.instance_id, attempt_id: attId },
+			"completed",
+			ts,
+			attId,
+		);
+		const rec = completionRecord(
+			{ ...cfg, attempt_id: attId },
+			{ agent_name: entry.persona_name, node_id: entry.node_id, status: "success", summary: `${entry.node_id} ${n}`, detail: `${entry.node_id} ${n}`, ...(entry.node_id === "review" ? { outputs: { verdict: "reject" } } : {}) },
+			"not_required",
+			ts,
+		);
+		const file = resultPath(exRun.manifest.session_dir, attId);
+		atomicJson(file, rec);
+		return { rec, file, attId };
+	};
+	const handoff = (srcCfg: WorkerConfig, srcComp: ReturnType<typeof writeOk>, dstCfg: WorkerConfig, dstAtt: number, ts: string) => {
+		const offer = offerHandoff({ ...srcCfg, attempt_id: srcComp.attId }, srcComp.rec, srcComp.file, ts, undefined, dstCfg.instance_id, srcCfg.instance_id, dstAtt);
+		const claimed = claimHandoff({ ...dstCfg, predecessor: srcCfg.instance_id, attempt_id: `${dstCfg.instance_id}.${dstAtt}` }, { outcome: "proceed", offer, input_digest: offer.input_digest, predecessor: srcComp.rec }, `sess-${srcCfg.instance_id}`, ts);
+		assert.equal(claimed.outcome, "accepted", JSON.stringify(claimed));
+	};
+	const b1 = writeOk(buildEntry, buildCfg, 1, "2026-01-01T00:01:00.000Z");
+	handoff(buildCfg, b1, revCfg, 1, "2026-01-01T00:01:05.000Z");
+	const r1 = writeOk(revEntry, revCfg, 1, "2026-01-01T00:01:30.000Z");
+	assert.equal(await reserveRevision(exRun.manifest.session_dir, exRun.task_id, exRun.manifest.review_plan!, loop, 2), undefined);
+	handoff(revCfg, r1, buildCfg, 2, "2026-01-01T00:01:35.000Z");
+	const b2 = writeOk(buildEntry, buildCfg, 2, "2026-01-01T00:02:00.000Z");
+	handoff(buildCfg, b2, revCfg, 2, "2026-01-01T00:02:05.000Z");
+	writeOk(revEntry, revCfg, 2, "2026-01-01T00:02:30.000Z");
+	finalizeReview(
+		exRun.manifest.session_dir,
+		exRun.task_id,
+		loop,
+		2,
+		revisionExhaustionReason(loop, "loop_limit"),
+		loop.reviewer,
+		{ force: true, exhaustedState: "needs_attention" },
+	);
+	const exhaustReq = ops({ action: "requests", factory_id: exhaustFac.factory_id }).find(r => r.exhaustion)!;
+	ops({
+		action: "respond_request",
+		factory_id: exhaustFac.factory_id,
+		request_id: exhaustReq.request_id,
+		authority: auth2,
+		response: { kind: "choice", choice_id: "takeover" },
+		confirmExhaustion: observed => observed.request_id === exhaustReq.request_id && observed.choice === "takeover",
+	});
+	revokeManagerAuthority(auth2);
+
+	// Wait: daemon2 is already running; add exhaustFac so it watches the live exhausted run without an open request.
+	const beforeAdd = captured.length;
+	await stop2();
+	const stop3 = await startInProcessDaemon("needs-you-daemon-3");
+	t.after(async () => { await stop3(); });
+	// Adding exhaustFac via socket triggers watchRequests while the run is already live and exhausted (seeded); no Failed run line may appear.
+	const addRes = await sendDaemonRequest(socketPath, { action: "add", args: [exhaustFac.factory_id] });
+	assert.equal(addRes.ok, false);
+	assert.ok(addRes.confirmation_required, JSON.stringify(addRes));
+	const addConfirmed = await sendDaemonRequest(socketPath, {
+		action: "add",
+		args: [exhaustFac.factory_id],
+		confirmed: true,
+		confirmation_digest: addRes.confirmation_required.digest,
+	});
+	assert.equal(addConfirmed.ok, true, JSON.stringify(addConfirmed));
+	await new Promise(r => setTimeout(r, 400));
+	const exhaustLines = logLines(captured.slice(beforeAdd)).filter(line => line.includes(exhaustFac.factory_id) || line.includes(exRun.task_id));
+	assert.equal(
+		exhaustLines.some(line => /Failed run\b/i.test(line)),
+		false,
+		`exhausted needs_attention run must never be logged as a failed run:\n${captured.slice(beforeAdd)}`,
+	);
 });
