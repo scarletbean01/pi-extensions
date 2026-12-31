@@ -4,7 +4,7 @@
 
 **Blocked by:** 01, 02, 03, 04, 05, 06, 07, 08, 09, 10, 11
 
-**Status:** ready-for-review
+**Status:** done
 
 - [x] An operator can install the daemon, apply a Factory file and submit work by following the guide.
 - [x] Each subcommand, its confirmations and its exit behaviour are described.
