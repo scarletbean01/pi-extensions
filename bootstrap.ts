@@ -943,7 +943,8 @@ export default function (pi: ExtensionAPI) {
 				assertConfirmed: facts => {
 					const title = facts.currentVersion ? "Update factory from file?" : "Create factory from file?";
 					const target = facts.factoryId ? `${facts.name} (${facts.factoryId})` : facts.name;
-					const message = `Factory: ${target}\nCheckout: ${JSON.stringify(facts.checkout)}\nCurrent version: ${facts.currentVersion ?? "none"}\nNext version: ${facts.nextVersion}`;
+					const message = `Factory: ${target}\nCheckout: ${JSON.stringify(facts.checkout)}\nCurrent version: ${facts.currentVersion ?? "none"}\nNext version: ${facts.nextVersion}`
+						+ (force && facts.currentVersion ? "\nWarning: --force will replace any manual tuning with the resolved file definition." : "");
 					const digest = confirmationDigest({ title, message, kind: JSON.stringify(["apply", facts, force]) });
 					if (req.confirmed !== true || req.confirmation_digest !== digest) {
 						throw new ConfirmationRequiredError({ title, message, digest });

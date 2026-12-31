@@ -339,6 +339,31 @@ test("pi-factory apply resolves Persona files and model aliases and refuses a li
 
 	const writeAlias = (model: string) => writeFileSync(config, JSON.stringify({ modelAliases: { chosen: { model, thinking: "low" } } }));
 	const writePersona = (prompt: string) => writeFileSync(persona, `---\nname: builder\nmodel: chosen\n---\n${prompt}\n`);
+	const commonPrompt = "Shared prompt ".repeat(400);
+	writeAlias("test/model-one");
+	writePersona(`${commonPrompt}Previous\u009b\u202e instructions`);
+	const multiNode = { ...draft, agents: [...draft.agents, ...liveDraft.agents] };
+	success("nested", multiNode, "create", "v1");
+	success("nested", { ...multiNode, task: "Second file version" }, "update", "v2");
+	const nested = ops({ action: "list" }).find(row => row.name === "nested")!;
+	// Restore an apply-origin definition as a manual version after handing it back.
+	const remove = runCli(["remove", "nested", "--yes"], env);
+	assert.equal(remove.status, 0, remove.stderr);
+	ops({ action: "restore", factory_id: nested.factory_id, from_version: "v1" });
+	writeAlias("test/model-two");
+	writePersona(`${commonPrompt}Revised\u009d\u2066 instructions`);
+	const diff = apply("nested", multiNode, true);
+	assert.notEqual(diff.status, 0);
+	assert.match(diff.stderr, /agents\["build"\]\.model: "test\/model-two"/);
+	assert.match(diff.stderr, /agents\["build"\]\.system_prompt: .*Revised instructions/);
+	assert.doesNotMatch(diff.stderr, /agents\["check"\]|[\u0080-\u009f\u202a-\u202e\u2066-\u2069]/);
+	assert.ok(diff.stderr.length < 2000, "long prompt diff should be shortened");
+	const swapped = { ...multiNode, agents: [draft.agents[0], { ...liveDraft.agents[0], node_id: "verify" }] };
+	const nodeDiff = apply("nested", swapped, true);
+	assert.notEqual(nodeDiff.status, 0);
+	assert.match(nodeDiff.stderr, /\+ agents\["check"\]: \(absent\)/);
+	assert.match(nodeDiff.stderr, /- agents\["verify"\]: \(absent\)/);
+	assert.equal(ops({ action: "inspect", factory_id: nested.factory_id }).factory.current_version, "v3");
 	writeAlias("test/model-one");
 	writePersona("Original instructions");
 	success("models", draft, "create", "v1");
@@ -356,6 +381,7 @@ test("pi-factory apply resolves Persona files and model aliases and refuses a li
 	const unconfirmed = apply("manual", tuned, false, true);
 	assert.notEqual(unconfirmed.status, 0);
 	assert.match(unconfirmed.stderr, /--yes/);
+	assert.match(unconfirmed.stderr, /Warning: --force will replace any manual tuning/);
 	assert.equal(ops({ action: "inspect", factory_id: manual.factory_id }).factory.current_version, "v3");
 	const forced = apply("manual", tuned, true, true);
 	assert.equal(forced.status, 0, forced.stderr);

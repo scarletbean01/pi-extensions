@@ -6,6 +6,7 @@ import { errorMessage, isRecord } from "../bootstrap/session-store.ts";
 import type { GenerateRequest } from "../bootstrap/lifecycle.ts";
 import { resolveDelegateAuth } from "../bootstrap/delegate-config.ts";
 import { validateDraftShape } from "./draft.ts";
+import { describeDefinitionChanges } from "./definition-diff.ts";
 import { authorityMatches, priorManagerCanStillRun, requireAuthority, type ManagerAuthority } from "./authority.ts";
 import {
 	assertFactoryMutable,
@@ -233,10 +234,7 @@ function applyToExisting(db: DatabaseSync, factory: StoredFactory, schema: Schem
 		return { action: "no-op", factory: summary(factory, management, catalog.currentVersion), version: catalog.currentVersion };
 	}
 	if (!wasPublishedByApply(db, schema, id, catalog.currentVersion) && !request.force) {
-		const changes = [...new Set([...Object.keys(before), ...Object.keys(after)])].sort()
-			.filter(key => !isDeepStrictEqual(before[key], after[key]))
-			.map(key => `- ${key}: ${JSON.stringify(before[key]) ?? "(absent)"}\n+ ${key}: ${JSON.stringify(after[key]) ?? "(absent)"}`);
-		throw new Error(`Cannot apply factory "${factory.name}": ${catalog.currentVersion} was not published by apply. Use --force to replace manual tuning.\nDefinition differences (current → file):\n${changes.join("\n")}`);
+		throw new Error(`Cannot apply factory "${factory.name}": ${catalog.currentVersion} was not published by apply. Use --force to replace manual tuning.\nDefinition differences (current → file):\n${describeDefinitionChanges(before, after)}`);
 	}
 	assertNoSilentAuthFlip(request.draft, catalog.currentDefinition, factory.name);
 	const nextNum = catalog.currentNum + 1;

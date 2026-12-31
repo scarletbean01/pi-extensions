@@ -64,7 +64,7 @@ function usage(): string {
 	].join("\n");
 }
 
-function safeDecisionText(text: string): string {
+function safeCommandText(text: string): string {
 	return text.split("\n").map(stripTerminalControl).join("\n");
 }
 
@@ -171,7 +171,7 @@ async function runConfirmedDaemonCommand(
 	const socketPath = resolveDaemonSocketPath(process.env);
 	const request = { action, args, answers };
 	const decision = action === "respond" || action === "clear";
-	const display = decision ? safeDecisionText : (text: string) => text;
+	const display = decision || action === "apply" ? safeCommandText : (text: string) => text;
 	let res = await sendDaemonRequest(socketPath, { ...request, confirmed: false });
 	for (let attempt = 0; !res.ok && res.confirmation_required; attempt++) {
 		const rawPrompt = res.confirmation_required;
