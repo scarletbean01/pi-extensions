@@ -4,15 +4,15 @@
 
 **Blocked by:** None (can start immediately).
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `status <factory>` and `monitor <factory>` show the last run's outcome, input reference and end time near the top, for succeeded, failed, partial, skipped, cancelled and blocked runs.
-- [ ] While another input is running, both the running state and the previous run's outcome are visible.
-- [ ] When an automatic **Restart** is pending, the line says so.
-- [ ] A run released by **Operator clearance** reads as cleared, with no outcome.
-- [ ] A factory with no finished run says that there is none.
-- [ ] The list views of `status` and `monitor`, including the narrow monitor layout, use the outcome word and no longer say `settled`.
-- [ ] The queue table keeps its disposition and settlement columns.
-- [ ] `status --json` carries the same last-run facts for both the list and a named factory.
-- [ ] It works with the daemon down, and the exit code of `status` is unchanged.
-- [ ] The operating guide describes the new line.
+- [x] `status <factory>` and `monitor <factory>` show the last run's outcome, input reference and end time near the top, for succeeded, failed, partial, skipped, cancelled and blocked runs.
+- [x] While another input is running, both the running state and the previous run's outcome are visible.
+- [x] When an automatic **Restart** is pending, the line says so.
+- [x] A run released by **Operator clearance** reads as cleared, with no outcome.
+- [x] A factory with no finished run says that there is none.
+- [x] The list views of `status` and `monitor`, including the narrow monitor layout, use the outcome word and no longer say `settled`.
+- [x] The queue table keeps its disposition and settlement columns.
+- [x] `status --json` carries the same last-run facts for both the list and a named factory.
+- [x] It works with the daemon down, and the exit code of `status` is unchanged.
+- [x] The operating guide describes the new line.
