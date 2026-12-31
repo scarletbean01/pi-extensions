@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { readRunCancelRecordSafe } from "../bootstrap/cancellation.ts";
 import { createManagerAuthority, factoryOperations, revokeManagerAuthority, type ClearanceDecision } from "../factory/operations.ts";
 import { encodeSettlement } from "../factory/settlement.ts";
-import { formatFactoryEndedWord, formatFactoryStateLabel, formatLastRunLine, readFactoryStatusList, type StatusFactoryRow } from "../factory/status.ts";
+import { deriveLastRun, formatFactoryEndedWord, formatFactoryStateLabel, formatLastRunLine, readFactoryStatusList, type StatusFactoryRow } from "../factory/status.ts";
 import { buildAttemptRow, buildInputRow, type StoredAttempt } from "./factory-records.ts";
 import { createRequest, directionProcess, inTransaction, openRequestDatabase } from "./factory-requests.ts";
 import type { GenerateRequest } from "./lifecycle.ts";
@@ -1332,4 +1334,112 @@ test("pi-factory status handles ended unsettled runs, run-identity matching, del
 		last_run: { ...baseRow.last_run!, state: "settled", outcome: "failed", restart_pending: true },
 	};
 	assert.equal(formatFactoryStateLabel(mismatchedRestart), "ended (failed)");
+});
+
+test("pi-factory status uses cancel record requested_at for cancelled unsettled node and leaves ended_at null if any terminal node lacks a time", { timeout: 90000 }, async t => {
+	const f = serviceFixture(t, ["builder"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(statePath, f.service, { coordinationPath });
+	const draft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Cancelled node end time regression",
+		agents: [
+			{ node_id: "first", persona: "builder", sub_task: "Exit then cancel" },
+			{ node_id: "second", persona: "builder", sub_task: "Finished earlier" },
+		],
+	};
+	const pub = ops({ action: "publish", name: "lr-cancel-time", draft, sessionModel });
+	const auth = createManagerAuthority({ pi_session_id: "sess-lr-cancel-time" });
+	ops({ action: "resume", factory_id: pub.factory_id, authority: auth });
+	ops({ action: "submit", factory_id: pub.factory_id, authority: auth, reference: "ref-cancel", brief: "Two-node cancel" });
+	const run = await ops({ action: "launch", factory_id: pub.factory_id, authority: auth });
+
+	// Node 1 exits without a result/disposition record so it is cancelled solely by cancel record.
+	const firstEntry = run.manifest.pane_manifest.find(e => e.node_id === "first")!;
+	const child = spawn("sleep", ["100"]);
+	const proc = directionProcess(child.pid!);
+	atomicJson(readyPath(run.manifest.session_dir, firstEntry.instance_id), {
+		version: 2 as const,
+		task_id: run.task_id,
+		token: run.manifest.token,
+		instance_id: firstEntry.instance_id,
+		session_id: `sess-${firstEntry.instance_id}`,
+		direction_incarnation: "inc-cancel-time-1",
+		pid: child.pid,
+		start_time: proc.start,
+		recorded_at: new Date().toISOString(),
+	});
+	child.kill("SIGKILL");
+	await once(child, "exit");
+
+	// Node 2 finished 3 hours earlier.
+	const secondEntry = run.manifest.pane_manifest.find(e => e.node_id === "second")!;
+	const secondConfig = readJson<WorkerConfig>(join(run.manifest.session_dir, `${secondEntry.instance_id}.config.json`));
+	const earlierAt = new Date(Date.now() - 3 * 3600_000).toISOString();
+	atomicJson(
+		resultPath(run.manifest.session_dir, secondEntry.instance_id),
+		completionRecord(secondConfig, { agent_name: secondEntry.persona_name, node_id: "second", status: "success", summary: "Early finish", detail: "Early finish" }, "not_required", earlierAt),
+	);
+
+	await ops({
+		action: "cancel_run",
+		factory_id: pub.factory_id,
+		input_id: run.input_id,
+		attempt_id: run.attempt_id,
+		task_id: run.task_id,
+		authority: auth,
+		reason: "Stop run",
+		confirm: async () => true,
+	});
+	revokeManagerAuthority(auth);
+
+	const runCancel = readRunCancelRecordSafe(run.manifest.session_dir, run.task_id);
+	assert.ok(runCancel.record?.requested_at, `expected stored run cancel record, got: ${runCancel.error ?? "none"}`);
+	const expectedCancelAt = runCancel.record.requested_at;
+	assert.ok(Date.parse(expectedCancelAt) > Date.parse(earlierAt));
+
+	const env = makeEnv(f.root, {
+		HOME: f.home,
+		PI_BOOTSTRAP_STATE_DIR: join(f.home, ".pi", "agent", "bootstrap-sessions"),
+		PI_FACTORY_STATE_DIR: f.root,
+		PI_FACTORY_COORDINATION_DIR: f.root,
+	});
+
+	const detailJsonRes = runCli(["status", "lr-cancel-time", "--json"], env);
+	assert.equal(detailJsonRes.status, 0, `stderr: ${detailJsonRes.stderr}`);
+	const detailJson = JSON.parse(detailJsonRes.stdout) as { last_run: { state: string; outcome: string | null; reference: string; ended_at: string | null } | null };
+	assert.equal(detailJson.last_run?.state, "unsettled");
+	assert.equal(detailJson.last_run?.outcome, "cancelled");
+	assert.equal(detailJson.last_run?.reference, "ref-cancel");
+	assert.equal(detailJson.last_run?.ended_at, expectedCancelAt);
+
+	const detailTextRes = runCli(["status", "lr-cancel-time"], env);
+	assert.equal(detailTextRes.status, 0, `stderr: ${detailTextRes.stderr}`);
+	assert.ok(
+		detailTextRes.stdout.includes(`Last run: CANCELLED (ref-cancel, ${expectedLocalTimeLabel(expectedCancelAt)})`),
+		detailTextRes.stdout,
+	);
+
+	// If any terminal node still lacks a known time, ended_at must be null instead of borrowing another node's time.
+	const syntheticInspection = {
+		attempts: [{ attempt_id: "att-x", input_id: "in-x", task_id: "run-x", release_authorized: true, state: "released", updated_at: earlierAt }],
+		queue: [{ input_id: "in-x", reference: "ref-x", has_pending_restart: false }],
+	} as unknown as Parameters<typeof deriveLastRun>[0];
+	const syntheticLive = {
+		state: "ended",
+		outcome: "failed",
+		run: { attempt_id: "att-x" },
+		graph: {
+			evidence: "available",
+			nodes: [
+				{ id: "done", status: "succeeded", current_attempt: { completed_at: earlierAt } },
+				{ id: "notime", status: "failed", current_attempt: {} },
+			],
+		},
+	} as unknown as Parameters<typeof deriveLastRun>[1];
+	const syntheticLastRun = deriveLastRun(syntheticInspection, syntheticLive, []);
+	assert.ok(syntheticLastRun && syntheticLastRun.state === "unsettled");
+	assert.equal(syntheticLastRun.ended_at, null);
 });

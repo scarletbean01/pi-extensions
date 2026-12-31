@@ -5,6 +5,7 @@ import {
 	type GraphViewModel,
 	type GraphViewNode,
 } from "../bootstrap/graph-view.ts";
+import { readCancelRecordSafe, readRunCancelRecordSafe } from "../bootstrap/cancellation.ts";
 import type { DirectionRequestView } from "../bootstrap/factory-requests.ts";
 import { resolveFactoryStatePath, type DaemonStatusInfo, type DaemonTakeoverFailure } from "./daemon.ts";
 import { type Inspection, type ReleasedFactoryRun } from "./operations.ts";
@@ -275,15 +276,52 @@ function liveRunAttemptIdOf(live: LiveSnapshotResult): string | null {
 	return null;
 }
 
-function latestNodeCompletedAt(live: LiveSnapshotResult): string | null {
-	if (live.graph.evidence !== "available") return null;
+function cancelRequestedAtForNode(
+	release: ReleasedFactoryRun | undefined,
+	node: LiveGraphNode,
+	runCancel: { loaded: boolean; requestedAt: string | null },
+): string | null {
+	if (!release || node.status !== "cancelled") return null;
+	const dir = release.manifest.session_dir;
+	const runId = release.manifest.task_id;
+	const entry = release.manifest.pane_manifest.find(e => e.node_id === node.id);
+	if (entry) {
+		const nodeCancel = readCancelRecordSafe(dir, {
+			run_id: runId,
+			instance_id: entry.instance_id,
+			node_id: entry.node_id,
+			persona_name: entry.persona_name,
+		});
+		if (nodeCancel.record) {
+			const recordAttemptId = nodeCancel.record.identity.attempt_id;
+			if (!recordAttemptId || !node.attempt_id || recordAttemptId === node.attempt_id) {
+				return nodeCancel.record.requested_at;
+			}
+		} else if (nodeCancel.error) {
+			return null;
+		}
+	}
+	if (!runCancel.loaded) {
+		runCancel.loaded = true;
+		const loaded = readRunCancelRecordSafe(dir, runId);
+		runCancel.requestedAt = loaded.record?.requested_at ?? null;
+	}
+	return runCancel.requestedAt;
+}
+
+function latestNodeEndedAt(live: LiveSnapshotResult, release: ReleasedFactoryRun | undefined): string | null {
+	if (live.graph.evidence !== "available" || live.graph.nodes.length === 0) return null;
+	const runCancel: { loaded: boolean; requestedAt: string | null } = { loaded: false, requestedAt: null };
 	let latestMs = -Infinity;
 	let latestIso: string | null = null;
 	for (const node of live.graph.nodes) {
-		const candidate = node.current_attempt.completed_at;
-		if (typeof candidate !== "string" || !candidate) continue;
+		const completedAt = node.current_attempt.completed_at;
+		const candidate = typeof completedAt === "string" && completedAt
+			? completedAt
+			: cancelRequestedAtForNode(release, node, runCancel);
+		if (typeof candidate !== "string" || !candidate) return null;
 		const ms = Date.parse(candidate);
-		if (!Number.isFinite(ms)) continue;
+		if (!Number.isFinite(ms)) return null;
 		if (ms > latestMs) {
 			latestMs = ms;
 			latestIso = candidate;
@@ -324,15 +362,20 @@ function buildLastRunEntry(
 	};
 }
 
-export function deriveLastRun(inspection: Inspection, live?: LiveSnapshotResult | null): LastRunValue {
+export function deriveLastRun(
+	inspection: Inspection,
+	live?: LiveSnapshotResult | null,
+	releases?: readonly ReleasedFactoryRun[],
+): LastRunValue {
 	if (live && live.state === "ended" && live.graph.evidence === "available") {
 		const liveAttemptId = liveRunAttemptIdOf(live);
 		const liveAttempt = liveAttemptId
 			? inspection.attempts.find(a => a.attempt_id === liveAttemptId && a.release_authorized && a.state === "released")
 			: undefined;
 		if (liveAttempt) {
+			const release = releases?.find(r => r.attempt_id === liveAttempt.attempt_id);
 			const outcome = "outcome" in live && typeof live.outcome === "string" ? live.outcome : "uncertain";
-			return buildLastRunEntry(inspection, liveAttempt, "unsettled", outcome, latestNodeCompletedAt(live));
+			return buildLastRunEntry(inspection, liveAttempt, "unsettled", outcome, latestNodeEndedAt(live, release));
 		}
 	}
 	const attempt = inspection.attempts.findLast(
@@ -378,7 +421,7 @@ function collectFactoryEvidence(reader: ViewerReader, factoryId: string): Shared
 		}
 	}
 	const liveRunAttemptId = liveRunAttemptIdOf(live);
-	const lastRun = deriveLastRun(inspection, live);
+	const lastRun = deriveLastRun(inspection, live, releases);
 	const { pendingRequests, requestErrors } = readFactoryRequestsEvidence(reader, factoryId, inspection);
 	const nodeErrors = collectNodeEvidenceErrors(live);
 	const uncertainty = [...new Set([
