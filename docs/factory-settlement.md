@@ -1,7 +1,8 @@
 # Factory cancellation, settlement and redelivery
 
-## Cancel (`/factory cancel <factory-id>`)
-Requires direct human confirmation bound to the exact target (input, attempt, run, bound version) and its consequences. Structured tools cannot supply the confirmation. Manager authority is rechecked after the dialog and again when the intent is committed. The cancel intent (`cancel.json`) is flushed to disk before `cancelled: true` is returned. Cancelling does not close tabs, prove settlement, undo effects or release either capacity hold. Direct `bootstrap_cancel`, force-close and cleanup stay rejected for factory-managed runs.
+## Cancel a run
+
+Use `/factory cancel <factory-id>` in the managing Pi session or `pi-factory cancel <factory>` when the daemon manages the factory. Pi shows a confirmation dialog; the CLI prompts when stdin and stderr are terminals. For a script use `pi-factory cancel <factory> --yes`. If confirmation is required and either stream is not a terminal, omitting `--yes` exits with code `2` rather than prompting or cancelling. Both interfaces bind confirmation to the exact target (input, attempt, run, bound version) and its consequences. There is no model-facing cancellation tool for factory runs. Manager authority is rechecked after the dialog and again when the intent is committed. The cancel intent (`cancel.json`) is flushed to disk before `cancelled: true` is returned. Cancelling does not close tabs, prove settlement, undo effects or release either capacity hold. Direct `bootstrap_cancel`, force-close and cleanup stay rejected for factory-managed runs.
 
 For a factory-managed run the dispatcher never writes a `cancelled` disposition on a node's behalf: only the worker's own record proves a node stopped. A node that reads as cancelled only because a cancel record exists is reported as unknown.
 
