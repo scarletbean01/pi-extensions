@@ -1268,11 +1268,16 @@ export default function (pi: ExtensionAPI) {
 			// Never block ping on startup takeover; probeDaemon uses a 1.5s timeout.
 			const takeoverFailures = getDaemonTakeoverFailures();
 			const advanceErrors = getDaemonAdvanceErrors();
+			const rawSupervisorPid = Number(process.env.PI_FACTORY_DAEMON_SUPERVISOR_PID);
+			const supervisorPid = Number.isInteger(rawSupervisorPid) && rawSupervisorPid > 0
+				? rawSupervisorPid
+				: undefined;
 			return {
 				id: req.id,
 				ok: true,
 				data: {
-					pid: process.pid,
+					pid: supervisorPid ?? process.pid,
+					...(supervisorPid !== undefined ? { manager_pid: process.pid } : {}),
 					cwd: activeProjectCwd ?? null,
 					daemon: true,
 					...(daemonStartupPromise ? { starting: true } : {}),

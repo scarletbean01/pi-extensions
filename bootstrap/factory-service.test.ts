@@ -271,3 +271,59 @@ test("service-mode serve forces hc for wrapped Pi, while foreground serve keeps 
 		assert.deepEqual(await exit, [0, null]);
 	}
 });
+
+test("serve help describes --service and shows the service commands", t => {
+	const f = fixture(t);
+	for (const flag of ["--help", "-h"]) {
+		const res = f.run("serve", flag);
+		assert.equal(res.status, 0, res.stderr);
+		assert.match(res.stdout, /--service/);
+		assert.match(res.stdout, /hc/);
+		assert.match(res.stdout, /pi-factory install/);
+		assert.match(res.stdout, /systemctl --user daemon-reload && systemctl --user enable --now pi-factory\.service/);
+	}
+	const topHelp = f.run("--help");
+	assert.equal(topHelp.status, 0, topHelp.stderr);
+	assert.match(topHelp.stdout, /pi-factory serve \[--service\]/);
+	const bad = f.run("serve", "--unknown");
+	assert.equal(bad.status, 2);
+	assert.match(bad.stderr, /--service/);
+	assert.match(bad.stderr, /pi-factory install/);
+});
+
+test("SIGHUP stops serve and removes stale lock and socket even if supervised Pi dies abruptly", async t => {
+	const f = fixture(t);
+	const socketPath = join(dirname(f.state), "daemon.sock");
+	const lockPath = `${f.state}.daemon.lock`;
+	mkdirSync(dirname(f.state), { recursive: true });
+	// Fake pi binds the socket and SIGKILLs itself on SIGTERM so it cannot unlink the socket on exit.
+	const fakePiScript = join(f.home, "fake-pi.mjs");
+	writeFileSync(fakePiScript, `
+		import { createServer } from "node:net";
+		const server = createServer();
+		server.listen(process.env.PI_FACTORY_DAEMON_SOCKET);
+		process.on("SIGTERM", () => process.kill(process.pid, "SIGKILL"));
+		setInterval(() => {}, 60_000);
+	`);
+	writeFileSync(join(f.bin, "pi"), `#!/bin/sh\nexec "${process.execPath}" "${fakePiScript}"\n`, { mode: 0o755 });
+	const child = spawn(executable, ["serve"], { cwd: f.home, env: f.env, stdio: ["ignore", "pipe", "pipe"] });
+	const exit = once(child, "exit");
+	let stderr = "";
+	child.stderr.on("data", chunk => { stderr += String(chunk); });
+	t.after(async () => {
+		if (child.exitCode === null && child.signalCode === null) {
+			child.kill("SIGKILL");
+			await exit;
+		}
+	});
+	for (let attempt = 0; child.exitCode === null && attempt < 250; attempt++) {
+		if (existsSync(socketPath) && existsSync(lockPath)) break;
+		await new Promise(resolve => setTimeout(resolve, 20));
+	}
+	assert.equal(existsSync(socketPath), true, `fake pi did not bind socket\nstderr: ${stderr}`);
+	assert.equal(existsSync(lockPath), true, `serve did not create lock\nstderr: ${stderr}`);
+	child.kill("SIGHUP");
+	assert.deepEqual(await exit, [0, null]);
+	assert.equal(existsSync(lockPath), false, "lock should be removed on SIGHUP");
+	assert.equal(existsSync(socketPath), false, "stale socket should be removed on SIGHUP");
+});

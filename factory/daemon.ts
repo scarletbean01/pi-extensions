@@ -18,6 +18,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { processIncarnation } from "./authority.ts";
+import { SERVICE_ENABLE_COMMAND, SERVICE_INSTALL_COMMAND } from "./service.ts";
 
 export const DAEMON_EXIT_CODES = {
 	ok: 0,
@@ -93,6 +94,7 @@ export interface DaemonStatusInfo {
 	running: boolean;
 	socket_path: string;
 	pid?: number;
+	manager_pid?: number;
 	error?: string;
 	starting?: boolean;
 	takeover_failures?: DaemonTakeoverFailure[];
@@ -390,6 +392,9 @@ export async function probeDaemon(socketPath: string, timeoutMs = DEFAULT_PROBE_
 		const pid = res.data && typeof res.data === "object" && typeof (res.data as { pid?: unknown }).pid === "number"
 			? (res.data as { pid: number }).pid
 			: undefined;
+		const manager_pid = res.data && typeof res.data === "object" && typeof (res.data as { manager_pid?: unknown }).manager_pid === "number"
+			? (res.data as { manager_pid: number }).manager_pid
+			: undefined;
 		const starting = res.data && typeof res.data === "object" && (res.data as { starting?: unknown }).starting === true
 			? true
 			: undefined;
@@ -403,6 +408,7 @@ export async function probeDaemon(socketPath: string, timeoutMs = DEFAULT_PROBE_
 			running: true,
 			socket_path: socketPath,
 			...(pid !== undefined ? { pid } : {}),
+			...(manager_pid !== undefined ? { manager_pid } : {}),
 			...(starting ? { starting: true } : {}),
 			...(takeoverFailures ? { takeover_failures: takeoverFailures } : {}),
 			...(advanceErrors ? { advance_errors: advanceErrors } : {}),
@@ -737,6 +743,15 @@ function acquireDaemonLock(lockPath: string, statePath: string, socketPath: stri
 	throw new Error(`Cannot acquire factory daemon lock at ${lockPath}`);
 }
 
+function formatDaemonReadyMessage(pid: number, socketPath: string): string {
+	return [
+		`Factory daemon ready (pid ${pid}, socket ${socketPath}).`,
+		"To run in the background, use the systemd user service:",
+		`  ${SERVICE_INSTALL_COMMAND}`,
+		`  ${SERVICE_ENABLE_COMMAND}`,
+	].join("\n");
+}
+
 export async function runDaemonServe(options: {
 	env: NodeJS.ProcessEnv;
 	cwd: string;
@@ -768,6 +783,7 @@ export async function runDaemonServe(options: {
 		...env,
 		PI_FACTORY_DAEMON: "1",
 		PI_FACTORY_DAEMON_SOCKET: socketPath,
+		PI_FACTORY_DAEMON_SUPERVISOR_PID: String(process.pid),
 		...(env.FACTORY_STATE_PATH !== undefined ? { FACTORY_STATE_PATH: statePath } : {}),
 	};
 	delete childEnv.PI_FACTORY_DAEMON_PID;
@@ -776,6 +792,9 @@ export async function runDaemonServe(options: {
 	let currentChild: ChildProcess | undefined;
 	let killTimer: ReturnType<typeof setTimeout> | undefined;
 	let cancelRestartWait: (() => void) | undefined;
+	let readyReported = false;
+	let readyProbeAbort: AbortController | undefined;
+	let readyPollTimer: ReturnType<typeof setTimeout> | undefined;
 
 	const clearKillTimer = () => {
 		if (killTimer) {
@@ -784,9 +803,51 @@ export async function runDaemonServe(options: {
 		}
 	};
 
+	const clearReadyWait = () => {
+		if (readyPollTimer) {
+			clearTimeout(readyPollTimer);
+			readyPollTimer = undefined;
+		}
+		readyProbeAbort?.abort();
+		readyProbeAbort = undefined;
+	};
+
+	const watchUntilReady = (child: ChildProcess) => {
+		if (readyReported || shuttingDown) return;
+		clearReadyWait();
+		const poll = async () => {
+			if (readyReported || shuttingDown || currentChild !== child) return;
+			const controller = new AbortController();
+			readyProbeAbort = controller;
+			const status = await probeDaemon(socketPath, undefined, controller.signal);
+			if (readyProbeAbort === controller) readyProbeAbort = undefined;
+			if (readyReported || shuttingDown || currentChild !== child) return;
+			if (status.running && !status.starting) {
+				readyReported = true;
+				process.stdout.write(`${formatDaemonReadyMessage(process.pid, socketPath)}\n`);
+				return;
+			}
+			readyPollTimer = setTimeout(() => { void poll(); }, 50);
+			readyPollTimer.unref?.();
+		};
+		void poll();
+	};
+
+	const cleanupStaleSocket = async () => {
+		try {
+			const st = lstatSync(socketPath);
+			if (st.isSocket() && (await isSocketListening(socketPath)) === "stale") {
+				unlinkSync(socketPath);
+			}
+		} catch {
+			/* already removed */
+		}
+	};
+
 	const stopChild = () => {
 		if (shuttingDown) return;
 		shuttingDown = true;
+		clearReadyWait();
 		cancelRestartWait?.();
 		const active = currentChild;
 		if (active && active.exitCode === null && active.signalCode === null) {
@@ -819,8 +880,10 @@ export async function runDaemonServe(options: {
 
 	const onSigInt = () => stopChild();
 	const onSigTerm = () => stopChild();
+	const onSigHup = () => stopChild();
 	process.on("SIGINT", onSigInt);
 	process.on("SIGTERM", onSigTerm);
+	process.on("SIGHUP", onSigHup);
 
 	try {
 		let nextRestartDelayMs = INITIAL_RESTART_DELAY_MS;
@@ -842,6 +905,7 @@ export async function runDaemonServe(options: {
 				stdio: ["pipe", "pipe", "pipe"],
 			});
 			currentChild = child;
+			watchUntilReady(child);
 
 			// Drain Pi RPC stdout so the child never blocks on a full pipe; command results travel over the control socket.
 			child.stdout?.on("data", () => { /* intentionally drained */ });
@@ -867,8 +931,12 @@ export async function runDaemonServe(options: {
 			});
 
 			clearKillTimer();
+			clearReadyWait();
 			if (currentChild === child) currentChild = undefined;
-			if (shuttingDown) return DAEMON_EXIT_CODES.ok;
+			if (shuttingDown) {
+				await cleanupStaleSocket();
+				return DAEMON_EXIT_CODES.ok;
+			}
 
 			if (outcome.kind === "error") {
 				const code = errorCode(outcome.error);
@@ -890,12 +958,15 @@ export async function runDaemonServe(options: {
 			}
 			await waitForRestart(delayMs);
 		}
+		if (shuttingDown) await cleanupStaleSocket();
 		return DAEMON_EXIT_CODES.ok;
 	} finally {
 		clearKillTimer();
+		clearReadyWait();
 		cancelRestartWait?.();
 		process.off("SIGINT", onSigInt);
 		process.off("SIGTERM", onSigTerm);
+		process.off("SIGHUP", onSigHup);
 		releaseLock?.();
 	}
 }

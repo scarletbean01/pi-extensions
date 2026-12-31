@@ -262,7 +262,8 @@ function resolveRespondAction(params: {
 			blockerReason: `daemon is still starting; wait and check status, or use ${piCmd} in Pi`,
 		};
 	}
-	if (daemon.pid === undefined || managerPid === null || managerPid !== daemon.pid) {
+	const daemonManagerPid = daemon.manager_pid ?? daemon.pid;
+	if (daemonManagerPid === undefined || managerPid === null || managerPid !== daemonManagerPid) {
 		return {
 			whereToLook: `${piCmd} in Pi`,
 			blockerReason: `managed by a Pi session; use ${piCmd} in Pi (or close that session and restart the daemon)`,
@@ -1083,7 +1084,8 @@ function applyDaemonRetryGate(
 		if (daemon.starting) {
 			return "daemon is still starting; wait and check status before retrying";
 		}
-		if (daemon.pid === undefined || managerPid === null || managerPid !== daemon.pid) {
+		const daemonManagerPid = daemon.manager_pid ?? daemon.pid;
+		if (daemonManagerPid === undefined || managerPid === null || managerPid !== daemonManagerPid) {
 			return stopped
 				? `managed by a Pi session and stopped; use /factory resume ${factoryId}, then /factory retry ${piRetryTarget(item)} in Pi`
 				: `managed by a Pi session; use /factory retry ${piRetryTarget(item)} in Pi (or close that session and restart the daemon)`;
@@ -1472,7 +1474,7 @@ export function formatDaemonStatusLine(daemon: DaemonStatusInfo): string {
 	return daemon.error ? `Daemon: down (${stripTerminalControl(daemon.error)})` : "Daemon: down";
 }
 
-export function formatStatusList(result: StatusListResult, options: { all?: boolean } = {}): string {
+export function formatStatusList(result: StatusListResult, options: { all?: boolean; daemonStartAdvice?: string } = {}): string {
 	const showDeleted = options.all === true;
 	const visibleDeleted = showDeleted ? result.deleted : [];
 	const takeoverFailureIds = takeoverRefusedFactoryIds(result.daemon);
@@ -1480,6 +1482,7 @@ export function formatStatusList(result: StatusListResult, options: { all?: bool
 	const header = result.daemon
 		? [
 			formatDaemonStatusLine(result.daemon),
+			...(!result.daemon.running && options.daemonStartAdvice ? [options.daemonStartAdvice] : []),
 			...formatTakeoverFailureLines(result.daemon),
 			...formatAdvanceErrorLines(result.daemon),
 		]
@@ -1623,7 +1626,7 @@ export function formatAttentionLines(detail: StatusDetailResult): string[] {
 	return lines;
 }
 
-export function formatStatusDetail(detail: StatusDetailResult, width = 100): string {
+export function formatStatusDetail(detail: StatusDetailResult, width = 100, options: { daemonStartAdvice?: string } = {}): string {
 	const f = detail.factory;
 	const mgmt = f.control_error
 		? "control uncertain"
@@ -1639,6 +1642,7 @@ export function formatStatusDetail(detail: StatusDetailResult, width = 100): str
 	const needsYouNodeIds = new Set(detail.needs_you_items.flatMap(item => item.node_id ? [item.node_id] : []));
 	const lines: string[] = [
 		...(detail.daemon ? [formatDaemonStatusLine(detail.daemon)] : []),
+		...(detail.daemon && !detail.daemon.running && options.daemonStartAdvice ? [options.daemonStartAdvice] : []),
 		...formatTakeoverFailureLines(detail.daemon, f.factory_id),
 		...formatAdvanceErrorLines(detail.daemon, f.factory_id),
 		`Factory: ${stripTerminalControl(f.name)} (${f.factory_id})`,

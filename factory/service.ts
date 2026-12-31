@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
-import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, resolve } from "node:path";
 import { findExecutableOnPath } from "../bootstrap/host.ts";
 
 const UNIT_NAME = "pi-factory.service";
+export const SERVICE_INSTALL_COMMAND = "pi-factory install";
+export const SERVICE_ENABLE_COMMAND = `systemctl --user daemon-reload && systemctl --user enable --now ${UNIT_NAME}`;
 const ENV_TEMPLATE = "# Optional systemd EnvironmentFile. Use NAME=value (no export).\n# Add shell-only credentials or daemon settings here; keep this file private.\n";
 
 function pathsFor(env: NodeJS.ProcessEnv) {
@@ -169,6 +171,20 @@ function install(paths: InstallPaths, executable: string, env: NodeJS.ProcessEnv
 	}
 }
 
+export function isServiceUnitInstalled(env: NodeJS.ProcessEnv): boolean {
+	try {
+		return existsSync(pathsFor(env).unit);
+	} catch {
+		return false;
+	}
+}
+
+export function formatDaemonStartAdvice(env: NodeJS.ProcessEnv): string {
+	return isServiceUnitInstalled(env)
+		? `To start it: ${SERVICE_ENABLE_COMMAND}`
+		: `To install the service: ${SERVICE_INSTALL_COMMAND}`;
+}
+
 export function describeServiceChange(action: "install" | "uninstall", env: NodeJS.ProcessEnv): string {
 	const { link, unit, environment } = pathsFor(env);
 	return action === "install"
@@ -190,7 +206,7 @@ export function changeService(action: "install" | "uninstall", executable: strin
 		`User unit: ${paths.unit}`,
 		`Optional environment file: ${paths.environment}`,
 		"The service uses hc; make sure an hc core is reachable from the user service.",
-		"To start it: systemctl --user daemon-reload && systemctl --user enable --now pi-factory.service",
+		`To start it: ${SERVICE_ENABLE_COMMAND}`,
 		"To run after logout and start at boot, enable lingering: loginctl enable-linger \"$(id -un)\" (may require administrator permission).",
 		"Shell-only keys and settings are not inherited. Use Pi's stored credentials or add NAME=value lines to the environment file and keep it private (mode 0600).",
 	].join("\n");

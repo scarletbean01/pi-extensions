@@ -183,11 +183,12 @@ test("pi-factory status prints one line per factory with management/stopped stat
 	const listRes = runCli(["status"], env);
 	assert.equal(listRes.status, 0, `stderr: ${listRes.stderr}`);
 	const lines = listRes.stdout.trim().split("\n");
-	assert.equal(lines.length, 4, `expected daemon header + 3 lines, got:\n${listRes.stdout}`);
+	assert.equal(lines.length, 5, `expected daemon header + start advice + 3 lines, got:\n${listRes.stdout}`);
 	assert.match(lines[0]!, /^Daemon:\s*down$/i);
-	assert.match(lines[1]!, new RegExp(`alpha-managed.*${idleManaged.factory_id}.*v1.*managed.*idle`));
-	assert.match(lines[2]!, new RegExp(`beta-stopped.*${stoppedManaged.factory_id}.*v1.*managed.*stopped`));
-	assert.match(lines[3]!, new RegExp(`gamma-loose.*${unmanaged.factory_id}.*v1.*unmanaged.*idle`));
+	assert.match(lines[1]!, /pi-factory install/);
+	assert.match(lines[2]!, new RegExp(`alpha-managed.*${idleManaged.factory_id}.*v1.*managed.*idle`));
+	assert.match(lines[3]!, new RegExp(`beta-stopped.*${stoppedManaged.factory_id}.*v1.*managed.*stopped`));
+	assert.match(lines[4]!, new RegExp(`gamma-loose.*${unmanaged.factory_id}.*v1.*unmanaged.*idle`));
 
 	const jsonRes = runCli(["status", "--json"], env);
 	assert.equal(jsonRes.status, 0, `stderr: ${jsonRes.stderr}`);
@@ -2266,4 +2267,131 @@ test("awaiting_consumption request is not needs you and does not hide another no
 	assert.match(bothText, /review needs you:.*exhausted its revision limit.*\(no pending request\)\. Look in \/factory requests/i);
 	assert.match(bothText, /docs: answer recorded, not yet consumed\. Look in \/factory requests.*\/factory wake/);
 	assert.doesNotMatch(bothText, /\bpi-factory respond\b/i);
+});
+
+test("status shows install or enable command when daemon is down while keeping --json valid", { timeout: 30_000 }, t => {
+	const f = serviceFixture(t, ["builder"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(statePath, f.service, { coordinationPath });
+	const draft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Daemon down advice",
+		agents: [{ node_id: "build", persona: "builder", sub_task: "Do work" }],
+	};
+	const published = ops({ action: "publish", name: "advice-factory", draft, sessionModel });
+	const configDir = join(f.root, "xdg-config");
+	const unitDir = join(configDir, "systemd", "user");
+	const unitPath = join(unitDir, "pi-factory.service");
+	const env = makeEnv(f.root, {
+		HOME: f.home,
+		XDG_CONFIG_HOME: configDir,
+		PI_FACTORY_STATE_DIR: f.root,
+		PI_BOOTSTRAP_STATE_DIR: f.root,
+		PI_FACTORY_COORDINATION_DIR: f.root,
+	});
+
+	// Without unit installed: status list and detail show the install command.
+	const listNoUnit = runCli(["status"], env);
+	assert.equal(listNoUnit.status, 0, listNoUnit.stderr);
+	assert.match(listNoUnit.stdout, /^Daemon:\s*down\n.*pi-factory install/m);
+	assert.doesNotMatch(listNoUnit.stdout, /systemctl --user enable --now pi-factory\.service/);
+
+	const detailNoUnit = runCli(["status", published.factory_id], env);
+	assert.equal(detailNoUnit.status, 0, detailNoUnit.stderr);
+	assert.match(detailNoUnit.stdout, /^Daemon:\s*down\n.*pi-factory install/m);
+	assert.doesNotMatch(detailNoUnit.stdout, /systemctl --user enable --now pi-factory\.service/);
+
+	const jsonNoUnit = runCli(["status", "--json"], env);
+	assert.equal(jsonNoUnit.status, 0, jsonNoUnit.stderr);
+	const parsedNoUnit = JSON.parse(jsonNoUnit.stdout) as { daemon?: { running: boolean }; factories: unknown[] };
+	assert.equal(parsedNoUnit.daemon?.running, false);
+	assert.equal(parsedNoUnit.factories.length, 1);
+
+	// With unit installed: status list and detail show the enable-and-start command.
+	mkdirSync(unitDir, { recursive: true });
+	writeFileSync(unitPath, "[Unit]\nDescription=Pi Factory daemon\n", "utf8");
+
+	const listWithUnit = runCli(["status"], env);
+	assert.equal(listWithUnit.status, 0, listWithUnit.stderr);
+	assert.match(listWithUnit.stdout, /^Daemon:\s*down\n.*systemctl --user daemon-reload && systemctl --user enable --now pi-factory\.service/m);
+	assert.doesNotMatch(listWithUnit.stdout, /pi-factory install/);
+
+	const detailWithUnit = runCli(["status", published.factory_id], env);
+	assert.equal(detailWithUnit.status, 0, detailWithUnit.stderr);
+	assert.match(detailWithUnit.stdout, /^Daemon:\s*down\n.*systemctl --user daemon-reload && systemctl --user enable --now pi-factory\.service/m);
+	assert.doesNotMatch(detailWithUnit.stdout, /pi-factory install/);
+
+	const jsonWithUnit = runCli(["status", "--json"], env);
+	assert.equal(jsonWithUnit.status, 0, jsonWithUnit.stderr);
+	const parsedWithUnit = JSON.parse(jsonWithUnit.stdout) as { daemon?: { running: boolean }; factories: unknown[] };
+	assert.equal(parsedWithUnit.daemon?.running, false);
+	assert.equal(parsedWithUnit.factories.length, 1);
+});
+
+test("status matches factory manager authority against daemon.manager_pid when serve pid differs", { timeout: 60_000 }, async t => {
+	const f = serviceFixture(t, ["builder"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(statePath, f.service, {
+		coordinationPath,
+		atLaunchCommit: phase => {
+			if (phase === "release_before_commit") {
+				throw new Error("hc-mgr-pid-boom");
+			}
+		},
+	});
+	const draft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Manager PID match",
+		agents: [{ node_id: "build", persona: "builder", sub_task: "Work" }],
+	};
+	const published = ops({ action: "publish", name: "mgr-pid-factory", draft, sessionModel });
+	const auth = createManagerAuthority({ pi_session_id: "sess-mgr-pid", pid: process.pid });
+	ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+	const submitted = ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "ref-mgr-pid", brief: "test brief" });
+
+	await assert.rejects(() => ops({ action: "launch", factory_id: published.factory_id, authority: auth }), /hc-mgr-pid-boom/);
+	const failedAtt = ops({ action: "inspect", factory_id: published.factory_id }).attempts.find(a => a.input_id === submitted.input_id)!;
+	const dir = join(f.cwd, ".pi", "agent-sessions", failedAtt.task_id);
+	for (const name of readdirSync(dir).filter(n => n.endsWith(".ready.json"))) {
+		const p = join(dir, name);
+		writeFileSync(p, JSON.stringify({ ...readJson<Record<string, unknown>>(p), pid: 999999802 }));
+	}
+	const settled = await ops({ action: "settle_run", factory_id: published.factory_id, authority: auth });
+	assert.equal(settled.proven_not_released, true);
+
+	{
+		const dmDb = new DatabaseSync(statePath);
+		const dmRow = buildDaemonMemberRow({ factory_id: published.factory_id, added_at: new Date().toISOString() });
+		dmDb.prepare("INSERT INTO factory_daemon_members (factory_id, added_at, record_digest) VALUES (?, ?, ?)").run(dmRow.factory_id, dmRow.added_at, dmRow.record_digest);
+		dmDb.close();
+	}
+
+	const reader = createViewerReader({ statePath, coordinationPath, blockedPaths: [f.cwd, f.root, f.home] });
+	// Supervisor PID differs from manager_pid; matching manager_pid must still allow retryCommand.
+	const supervisorPid = process.pid + 10_000;
+	const detail = readFactoryStatusDetail(reader, published.factory_id, {
+		running: true,
+		socket_path: join(f.root, "daemon.sock"),
+		pid: supervisorPid,
+		manager_pid: process.pid,
+	});
+	const item = detail.attention?.items.find(i => i.source === "failed_run" && i.attemptId === failedAtt.attempt_id);
+	assert.ok(item, JSON.stringify(detail.attention));
+	assert.equal(item.retryCommand, `pi-factory retry ${published.factory_id} ${submitted.input_id} ${failedAtt.attempt_id}`);
+
+	// Mismatched manager_pid must still drop retryCommand.
+	const mismatch = readFactoryStatusDetail(reader, published.factory_id, {
+		running: true,
+		socket_path: join(f.root, "daemon.sock"),
+		pid: process.pid,
+		manager_pid: supervisorPid,
+	});
+	const mismatchItem = mismatch.attention?.items.find(i => i.source === "failed_run" && i.attemptId === failedAtt.attempt_id);
+	assert.ok(mismatchItem, JSON.stringify(mismatch.attention));
+	assert.equal(mismatchItem.retryCommand, undefined);
+	revokeManagerAuthority(auth);
 });

@@ -1466,9 +1466,10 @@ test("killing only the wrapped Pi process restarts it and takes factories back w
 	await waitFor(() => existsSync(startedFile), `p-1 did not start\nstderr:\n${daemon.stderr()}`, 25_000);
 	assert.equal(runCli(["submit", "pi-restart-fac", "p-2"], setup.env, { input: "Second\n" }).status, 0);
 
-	const before = JSON.parse(runCli(["status", "--json"], setup.env).stdout) as { daemon?: { running: boolean; pid?: number } };
+	const before = JSON.parse(runCli(["status", "--json"], setup.env).stdout) as { daemon?: { running: boolean; pid?: number; manager_pid?: number } };
 	assert.equal(before.daemon?.running, true);
-	const oldPiPid = before.daemon!.pid!;
+	assert.equal(before.daemon?.pid, daemon.child.pid);
+	const oldPiPid = before.daemon!.manager_pid!;
 	assert.ok(oldPiPid > 0 && oldPiPid !== daemon.child.pid, `expected distinct wrapped Pi PID (got ${oldPiPid}, daemon ${daemon.child.pid})`);
 
 	// Kill ONLY the wrapped Pi process; daemon parent must stay alive and restart it.
@@ -1477,8 +1478,11 @@ test("killing only the wrapped Pi process restarts it and takes factories back w
 	await waitFor(() => {
 		const res = runCli(["status", "--json"], setup.env);
 		if (res.status !== 0) return false;
-		const parsed = JSON.parse(res.stdout) as { daemon?: { running: boolean; pid?: number } };
-		return parsed.daemon?.running === true && typeof parsed.daemon.pid === "number" && parsed.daemon.pid !== oldPiPid;
+		const parsed = JSON.parse(res.stdout) as { daemon?: { running: boolean; pid?: number; manager_pid?: number } };
+		return parsed.daemon?.running === true
+			&& parsed.daemon.pid === daemon.child.pid
+			&& typeof parsed.daemon.manager_pid === "number"
+			&& parsed.daemon.manager_pid !== oldPiPid;
 	}, `daemon did not restart wrapped Pi process\nstderr:\n${daemon.stderr()}`, 30_000);
 
 	assert.equal(daemon.child.exitCode, null, "daemon parent process must stay alive when only wrapped Pi exits");

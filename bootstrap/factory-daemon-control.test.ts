@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import {
 	existsSync,
 	lstatSync,
@@ -2763,4 +2764,79 @@ test("running-run advance error uses neutral wording and phase=advance in status
 	}, `running-run advance error did not clear after checkout restored\ndaemon stderr: ${daemonStderr}`, 30_000);
 
 	await stopDaemon();
+});
+
+test("serve prints ready message with its own pid and service commands, status prints serve pid, killing it stops daemon, and SIGHUP shuts down cleanly", { timeout: 60_000 }, async t => {
+	const root = mkdtempSync(join(tmpdir(), "pi-fd-serve-ux-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const env = makeDaemonEnv(root);
+	if (!gate(t, await probeCommand("pi", ["--version"], env))) return;
+
+	const checkout = join(root, "checkout");
+	mkdirSync(checkout, { recursive: true });
+	const lockPath = `${join(env.PI_FACTORY_STATE_DIR!, "factories.sqlite")}.daemon.lock`;
+
+	const isAlive = (pid: number): boolean => {
+		try {
+			process.kill(pid, 0);
+			return true;
+		} catch {
+			return false;
+		}
+	};
+
+	// First run: verify ready message, status PID === serve PID, and killing printed PID stops daemon cleanly.
+	const daemon1 = await startDaemon(t, env, checkout);
+	const servePid1 = daemon1.child.pid!;
+	await waitFor(
+		() => daemon1.stdout().includes(`pid ${servePid1}`),
+		`serve did not print ready message with its own pid ${servePid1}\nstdout: ${daemon1.stdout()}\nstderr: ${daemon1.stderr()}`,
+	);
+	assert.match(daemon1.stdout(), new RegExp(`Factory daemon ready \\(pid ${servePid1}`));
+	assert.match(daemon1.stdout(), /pi-factory install/);
+	assert.match(daemon1.stdout(), /systemctl --user daemon-reload && systemctl --user enable --now pi-factory\.service/);
+
+	const statusJson1 = JSON.parse(runCli(["status", "--json"], env).stdout) as {
+		daemon?: { running: boolean; pid?: number; manager_pid?: number };
+	};
+	assert.equal(statusJson1.daemon?.running, true);
+	assert.equal(statusJson1.daemon?.pid, servePid1);
+	assert.equal(typeof statusJson1.daemon?.manager_pid, "number");
+	assert.notEqual(statusJson1.daemon?.manager_pid, servePid1);
+	const managerPid1 = statusJson1.daemon!.manager_pid!;
+
+	const statusText1 = runCli(["status"], env).stdout;
+	assert.match(statusText1, new RegExp(`Daemon:\\s*running\\s*\\(pid\\s+${servePid1}\\)`));
+
+	// Killing the PID printed by status stops the daemon cleanly without leaving lock or socket.
+	const exit1 = once(daemon1.child, "exit");
+	process.kill(statusJson1.daemon!.pid!, "SIGTERM");
+	assert.deepEqual(await exit1, [0, null]);
+	assert.equal(existsSync(daemon1.socketPath), false, "socket should be removed on SIGTERM");
+	assert.equal(existsSync(lockPath), false, "lock should be removed on SIGTERM");
+	assert.equal(isAlive(managerPid1), false, "wrapped Pi should exit when serve stops");
+	const afterKill1 = JSON.parse(runCli(["status", "--json"], env).stdout) as { daemon?: { running: boolean } };
+	assert.equal(afterKill1.daemon?.running, false);
+
+	// Second run: SIGHUP stops serve cleanly the same way as SIGINT/SIGTERM.
+	const daemon2 = await startDaemon(t, env, checkout);
+	const servePid2 = daemon2.child.pid!;
+	await waitFor(
+		() => daemon2.stdout().includes(`pid ${servePid2}`),
+		`second serve did not print ready message with pid ${servePid2}\nstdout: ${daemon2.stdout()}\nstderr: ${daemon2.stderr()}`,
+	);
+	const statusJson2 = JSON.parse(runCli(["status", "--json"], env).stdout) as {
+		daemon?: { running: boolean; pid?: number; manager_pid?: number };
+	};
+	assert.equal(statusJson2.daemon?.pid, servePid2);
+	const managerPid2 = statusJson2.daemon!.manager_pid!;
+
+	const exit2 = once(daemon2.child, "exit");
+	process.kill(servePid2, "SIGHUP");
+	assert.deepEqual(await exit2, [0, null]);
+	assert.equal(existsSync(daemon2.socketPath), false, "socket should be removed on SIGHUP");
+	assert.equal(existsSync(lockPath), false, "lock should be removed on SIGHUP");
+	assert.equal(isAlive(managerPid2), false, "wrapped Pi should exit when serve receives SIGHUP");
+	const afterHup = JSON.parse(runCli(["status", "--json"], env).stdout) as { daemon?: { running: boolean } };
+	assert.equal(afterHup.daemon?.running, false);
 });

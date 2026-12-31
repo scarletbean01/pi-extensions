@@ -328,7 +328,7 @@ function writeAgentWorkerLaunchFiles(params: {
 	};
 	const envExports = params.hostBackend === "hc"
 		? "unset HERDR_ENV HERDR_PANE_ID HERDR_TAB_ID HERDR_WORKSPACE_ID HERDR_SOCKET_PATH\n"
-			+ "unset PI_FACTORY_DAEMON PI_FACTORY_DAEMON_SOCKET PI_FACTORY_DAEMON_PID\n"
+			+ "unset PI_FACTORY_DAEMON PI_FACTORY_DAEMON_SOCKET PI_FACTORY_DAEMON_PID PI_FACTORY_DAEMON_SUPERVISOR_PID\n"
 			+ Object.entries(nodeEnvironment).map(([key, value]) => `export ${key}=${shellQuote(value)}\n`).join("")
 		: "";
 	const launcher = join(params.sessionDir, `${params.entry.instance_id}.sh`);
@@ -1030,7 +1030,7 @@ export async function executePreparedLaunch(
 						};
 						const envExports = host?.backend === "hc"
 							? "unset HERDR_ENV HERDR_PANE_ID HERDR_TAB_ID HERDR_WORKSPACE_ID HERDR_SOCKET_PATH\n"
-								+ "unset PI_FACTORY_DAEMON PI_FACTORY_DAEMON_SOCKET PI_FACTORY_DAEMON_PID\n"
+								+ "unset PI_FACTORY_DAEMON PI_FACTORY_DAEMON_SOCKET PI_FACTORY_DAEMON_PID PI_FACTORY_DAEMON_SUPERVISOR_PID\n"
 								+ Object.entries(nodeEnvironment).map(([key, value]) => `export ${key}=${shellQuote(value)}\n`).join("")
 							: "";
 						// Only the short launcher path crosses the user's shell/PTY. All arbitrary task text and command args stay in files.
@@ -1103,6 +1103,7 @@ export async function executePreparedLaunch(
 								delete headlessEnv.PI_FACTORY_DAEMON;
 								delete headlessEnv.PI_FACTORY_DAEMON_SOCKET;
 								delete headlessEnv.PI_FACTORY_DAEMON_PID;
+								delete headlessEnv.PI_FACTORY_DAEMON_SUPERVISOR_PID;
 								const runner = spawn(commandNodeBinary, headlessArgs, { cwd, detached: true, stdio: "ignore", env: headlessEnv });
 								await new Promise<void>((resolve, reject) => { runner.once("spawn", resolve); runner.once("error", reject); });
 								runner.unref();

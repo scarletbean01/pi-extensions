@@ -50,7 +50,13 @@ import {
 	stripTerminalControl,
 	takeoverRefusedFactoryIds,
 } from "./status.ts";
-import { changeService, describeServiceChange } from "./service.ts";
+import {
+	changeService,
+	describeServiceChange,
+	formatDaemonStartAdvice,
+	SERVICE_ENABLE_COMMAND,
+	SERVICE_INSTALL_COMMAND,
+} from "./service.ts";
 import { createViewerReader } from "./viewer/server.ts";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -62,7 +68,7 @@ function usage(): string {
 		"Usage:",
 		"  pi-factory status [<factory>] [--json] [--all]",
 		"  pi-factory monitor [<factory>] [--interval <seconds>] [--all]",
-		"  pi-factory serve",
+		"  pi-factory serve [--service]",
 		"  pi-factory install [--yes]",
 		"  pi-factory uninstall [--yes]",
 		"  pi-factory apply <file> [--force] [--yes]",
@@ -146,6 +152,7 @@ async function runStatus(rest: string[]): Promise<number> {
 
 	const statePath = resolveFactoryStatePath(process.env);
 	const daemon = await probeDaemonForStatus(process.env);
+	const daemonStartAdvice = daemon.running ? undefined : formatDaemonStartAdvice(process.env);
 	const reader = createViewerReader({ statePath, env: process.env });
 	if (target !== undefined) {
 		if (showAll) {
@@ -159,7 +166,7 @@ async function runStatus(rest: string[]): Promise<number> {
 			const width = process.stdout.isTTY && Number.isFinite(process.stdout.columns) && process.stdout.columns >= 40
 				? process.stdout.columns
 				: 100;
-			process.stdout.write(`${formatStatusDetail(detail, width)}\n`);
+			process.stdout.write(`${formatStatusDetail(detail, width, { daemonStartAdvice })}\n`);
 		}
 		return DAEMON_EXIT_CODES.ok;
 	}
@@ -167,7 +174,7 @@ async function runStatus(rest: string[]): Promise<number> {
 	if (asJson) {
 		process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
 	} else {
-		process.stdout.write(`${formatStatusList(result, { all: showAll })}\n`);
+		process.stdout.write(`${formatStatusList(result, { all: showAll, daemonStartAdvice })}\n`);
 	}
 	return DAEMON_EXIT_CODES.ok;
 }
@@ -408,14 +415,30 @@ async function runServiceChange(action: "install" | "uninstall", args: string[])
 	return DAEMON_EXIT_CODES.ok;
 }
 
+function serveUsage(): string {
+	return [
+		"Usage: pi-factory serve [--service]",
+		"",
+		"Run the factory daemon in the foreground until stopped (Ctrl-C, SIGTERM, or SIGHUP).",
+		"",
+		"Options:",
+		"  --service    Force the hc Host backend and ignore inherited Herdr and hc caller",
+		"               terminal variables (used by the systemd user unit).",
+		"",
+		"To keep the daemon running in the background, use the systemd user service:",
+		`  ${SERVICE_INSTALL_COMMAND}`,
+		`  ${SERVICE_ENABLE_COMMAND}`,
+	].join("\n");
+}
+
 async function runServe(rest: string[]): Promise<number> {
 	const service = rest.length === 1 && rest[0] === "--service";
 	if (rest.length && !service) {
 		if (rest[0] === "--help" || rest[0] === "-h") {
-			process.stdout.write(`${usage()}\n`);
+			process.stdout.write(`${serveUsage()}\n`);
 			return DAEMON_EXIT_CODES.ok;
 		}
-		process.stderr.write(`Unexpected argument: ${rest[0]}\n${usage()}\n`);
+		process.stderr.write(`Unexpected argument: ${rest[0]}\n${serveUsage()}\n`);
 		return DAEMON_EXIT_CODES.usage;
 	}
 	if (isBootstrapWorkerSession(process.env)) {
