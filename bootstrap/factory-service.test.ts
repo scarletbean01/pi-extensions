@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { once } from "node:events";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 
 const executable = fileURLToPath(new URL("../pi-factory", import.meta.url));
@@ -151,6 +151,104 @@ test("uninstall refuses to remove an identical-looking replacement", t => {
 	assert.ok(result.stderr.includes(f.unit), result.stderr);
 	assert.equal(readFileSync(f.unit, "utf8"), text);
 	assert.equal(readlinkSync(f.link), executable);
+});
+
+test("install and uninstall recognize owned files after a device-number change", t => {
+	const f = fixture(t);
+	assert.equal(f.run("install", "--yes").status, 0);
+	const preload = join(f.home, "remount.mjs");
+	const probe = join(f.home, "remount-observed");
+	// Emulate a remount without privileges. All stat fields except dev are unchanged.
+	writeFileSync(preload, `
+		import fs from "node:fs";
+		import { syncBuiltinESMExports } from "node:module";
+		const lstatSync = fs.lstatSync;
+		fs.lstatSync = (path, options) => {
+			const entry = lstatSync(path, options);
+			if (entry && options?.bigint && ${JSON.stringify([f.link, f.unit])}.includes(path)) {
+				fs.appendFileSync(${JSON.stringify(probe)}, path + "\\n");
+				entry.dev += 1n;
+			}
+			return entry;
+		};
+		syncBuiltinESMExports();
+	`);
+	f.env.NODE_OPTIONS = `--import=${pathToFileURL(preload).href}`;
+	for (const action of ["install", "uninstall"]) {
+		const result = f.run(action, "--yes");
+		assert.equal(result.status, 0, result.stderr);
+	}
+	assert.ok(readFileSync(probe, "utf8").includes(`${f.unit}\n`));
+	assert.equal(existsSync(f.link), false);
+	assert.equal(existsSync(f.unit), false);
+});
+
+test("ownership survives ctime changes but a byte-identical link replacement is not ours", t => {
+	const f = fixture(t);
+	assert.equal(f.run("install", "--yes").status, 0);
+	chmodSync(f.unit, 0o600);
+	assert.equal(f.run("install", "--yes").status, 0);
+	renameSync(f.link, `${f.link}.original`);
+	symlinkSync(executable, f.link);
+	for (const action of ["install", "uninstall"]) {
+		const result = f.run(action, "--yes");
+		assert.equal(result.status, 1, result.stderr);
+		assert.ok(result.stderr.includes(f.link), result.stderr);
+	}
+	assert.equal(readlinkSync(f.link), executable);
+	assert.equal(existsSync(f.unit), true);
+	rmSync(f.link);
+	symlinkSync("different-checkout", f.link);
+	const retargeted = f.run("install", "--yes");
+	assert.equal(retargeted.status, 1, retargeted.stderr);
+	assert.match(retargeted.stderr, /out of date/);
+	assert.equal(readlinkSync(f.link), "different-checkout");
+	rmSync(f.link);
+	const incomplete = f.run("install", "--yes");
+	assert.equal(incomplete.status, 1, incomplete.stderr);
+	assert.match(incomplete.stderr, /out of date.*missing/);
+	assert.equal(existsSync(f.link), false);
+});
+
+test("repeat install refuses a stale PATH or edited unit without rewriting it", t => {
+	const f = fixture(t);
+	assert.equal(f.run("install", "--yes").status, 0);
+	const original = readFileSync(f.unit, "utf8");
+	f.env.PATH += `:${join(f.home, "other-bin")}`;
+	const stale = f.run("install", "--yes");
+	assert.equal(stale.status, 1, stale.stderr);
+	assert.match(stale.stderr, /out of date.*PATH/);
+	assert.equal(readFileSync(f.unit, "utf8"), original);
+	f.env.PATH = f.bin;
+	const edited = `${original}# operator note\n`;
+	writeFileSync(f.unit, edited);
+	const changed = f.run("install", "--yes");
+	assert.equal(changed.status, 1, changed.stderr);
+	assert.match(changed.stderr, /unit contents have changed/i);
+	assert.equal(readFileSync(f.unit, "utf8"), edited);
+	assert.equal(readlinkSync(f.link), executable);
+});
+
+test("repeat install refuses a broken link to a moved checkout and allows reinstall after uninstall", t => {
+	const f = fixture(t);
+	const checkout = join(f.home, "checkout");
+	const moved = join(f.home, "moved checkout");
+	const repo = dirname(executable);
+	mkdirSync(checkout);
+	copyFileSync(executable, join(checkout, "pi-factory"));
+	cpSync(join(repo, "factory"), join(checkout, "factory"), { recursive: true });
+	symlinkSync(join(repo, "bootstrap"), join(checkout, "bootstrap"));
+	const run = (root: string, action: string) => spawnSync(join(root, "pi-factory"), [action, "--yes"], { cwd: f.home, env: f.env, encoding: "utf8", timeout: 5000 });
+	assert.equal(run(checkout, "install").status, 0);
+	renameSync(checkout, moved);
+	assert.equal(existsSync(f.link), false);
+	const stale = run(moved, "install");
+	assert.equal(stale.status, 1, stale.stderr);
+	assert.match(stale.stderr, /out of date.*checkout/);
+	assert.equal(readlinkSync(f.link), join(checkout, "pi-factory"));
+	assert.equal(run(moved, "uninstall").status, 0);
+	assert.equal(run(moved, "install").status, 0);
+	assert.equal(readlinkSync(f.link), join(moved, "pi-factory"));
 });
 
 test("service-mode serve forces hc for wrapped Pi, while foreground serve keeps Herdr context", async t => {

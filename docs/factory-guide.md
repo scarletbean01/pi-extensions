@@ -22,7 +22,7 @@ The service always uses `hc`. Make sure an hc core is reachable from the user se
 
 The service doesn't source shell startup files. Prefer Pi's stored credentials; set shell-only keys or daemon settings as `NAME=value` lines (no `export`) in `~/.config/pi-factory/daemon.env` (or `$XDG_CONFIG_HOME/pi-factory/daemon.env`). Install creates a mode-`0600` template if none exists and preserves an existing regular file. The service can start without the file. If you customize the factory state location or control socket, use the same settings for `pi-factory` clients. Restart the unit after changing its environment file.
 
-Repeat install leaves the installed files in place. To change the captured `PATH` or move the checkout, disable and stop the unit, uninstall, and install again. Uninstall refuses to remove replacement or modified files; move them aside first if necessary. It keeps factory records and `daemon.env`. Both commands prompt in a terminal and require `--yes` in scripts. To remove the service:
+Repeat install leaves a current installation in place. It fails without overwriting files if the captured `PATH` is stale, the checkout moved, or the link or unit is missing, replaced, or edited. Disable and stop the unit, uninstall, and install again. If a file was replaced or edited, move it aside before uninstalling. It keeps factory records and `daemon.env`. Both commands prompt in a terminal and require `--yes` in scripts. To remove the service:
 
 ```sh
 systemctl --user disable --now pi-factory.service

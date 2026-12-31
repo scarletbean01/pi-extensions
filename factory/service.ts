@@ -1,4 +1,5 @@
-import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, resolve } from "node:path";
 import { findExecutableOnPath } from "../bootstrap/host.ts";
@@ -26,32 +27,55 @@ function inspect(path: string) {
 	return lstatSync(path, { bigint: true, throwIfNoEntry: false });
 }
 
-// Compare directory entries, not link targets or contents; identical-looking replacements are foreign.
-function identity(entry: NonNullable<ReturnType<typeof inspect>>): string {
-	return `${entry.dev}:${entry.ino}:${entry.birthtimeNs}:${entry.ctimeNs}`;
+interface InstallReceipt {
+	version: 2;
+	link: { identity: string; target: string };
+	unit: { identity: string; sha256: string };
 }
 
-function readReceipt(path: string): { link: string; unit: string } | undefined {
+// Device numbers can change on remount, and ctime changes even on chmod. The inode
+// and creation time distinguish replacements on the same filesystem without either.
+function identity(entry: NonNullable<ReturnType<typeof inspect>>): string {
+	return `${entry.ino}:${entry.birthtimeNs}`;
+}
+
+function digest(bytes: string | Buffer): string {
+	return createHash("sha256").update(bytes).digest("hex");
+}
+
+function readReceipt(path: string): InstallReceipt | undefined {
 	const entry = inspect(path);
 	if (!entry) return undefined;
 	try {
 		if (entry.isFile()) {
 			const value = JSON.parse(readFileSync(path, "utf8"));
-			if (value?.version === 1 && [value.link, value.unit].every(id => typeof id === "string" && /^\d+:\d+:-?\d+:-?\d+$/.test(id))) return value;
+			if (value?.version === 2 &&
+				[value.link?.identity, value.unit?.identity].every(id => typeof id === "string" && /^\d+:-?\d+$/.test(id)) &&
+				typeof value.link?.target === "string" && isAbsolute(value.link.target) &&
+				typeof value.unit?.sha256 === "string" && /^[a-f0-9]{64}$/.test(value.unit.sha256)) return value;
 		}
 	} catch (error) {
 		if (!(error instanceof SyntaxError)) throw error;
 	}
-	throw new Error(`Invalid installation receipt at ${path}; refusing to change service files.`);
+	throw new Error(`Invalid or unsupported installation receipt at ${path}; refusing to change service files.`);
 }
 
-function checkOwnership(paths: InstallPaths, receipt: ReturnType<typeof readReceipt>): string[] {
+function checkOwnership(paths: InstallPaths, receipt: InstallReceipt | undefined): string[] {
 	const owned: string[] = [];
 	for (const key of ["link", "unit"] as const) {
 		const path = paths[key];
 		const entry = inspect(path);
 		if (!entry) continue;
-		if (identity(entry) !== receipt?.[key]) throw new Error(`Refusing to change ${path}: it was not created by this installation or has since changed. Move it aside first.`);
+		if (!receipt || identity(entry) !== receipt[key].identity || (key === "link" ? !entry.isSymbolicLink() : !entry.isFile())) {
+			const reason = receipt ? "Installation is out of date; refusing to change" : "Refusing to change";
+			throw new Error(`${reason} ${path}: it is not owned by this installation. Move it aside first.`);
+		}
+		if (key === "link" && readlinkSync(path) !== receipt.link.target) {
+			throw new Error(`Installation is out of date: the link target has changed at ${path}. Move it aside first.`);
+		}
+		if (key === "unit" && digest(readFileSync(path)) !== receipt.unit.sha256) {
+			throw new Error(`Installation is out of date: the unit contents have changed at ${path}. Move the unit aside first.`);
+		}
 		owned.push(path);
 	}
 	return owned;
@@ -86,12 +110,17 @@ function install(paths: InstallPaths, executable: string, env: NodeJS.ProcessEnv
 	// tools found here are also available from the service's different working directory.
 	const pathEntries = (env.PATH ?? "/usr/bin:/bin").split(delimiter).filter(isAbsolute);
 	const binPath = [...new Set([...pathEntries, dirname(process.execPath), "/usr/bin", "/bin"])].join(delimiter);
-	const missing = ["pi", "hc"].filter(tool => !findExecutableOnPath(tool, { PATH: pathEntries.join(delimiter) }));
-	if (missing.length) throw new Error(`Missing required executable(s) on absolute PATH entries: ${missing.join(", ")}. Install them and re-run pi-factory install.`);
-
 	const receipt = readReceipt(paths.receipt);
 	const owned = checkOwnership(paths, receipt);
-	if (receipt && owned.length !== 2) throw new Error("Incomplete installation. Run pi-factory uninstall before reinstalling.");
+	const reinstall = "Stop and disable the service, then uninstall and install again.";
+	if (receipt && owned.length !== 2) throw new Error(`Installation is out of date: the link or unit is missing. ${reinstall}`);
+	if (receipt && receipt.link.target !== executable) throw new Error(`Installation is out of date: the link points to another checkout (${receipt.link.target}). ${reinstall}`);
+	try {
+		accessSync(executable, constants.X_OK);
+		if (!statSync(executable).isFile()) throw new Error("not a regular file");
+	} catch {
+		throw new Error(`Cannot install: the checkout executable at ${executable} is missing or not executable.`);
+	}
 
 	const unit = [
 		"[Unit]", "Description=Pi Factory daemon", "",
@@ -103,6 +132,12 @@ function install(paths: InstallPaths, executable: string, env: NodeJS.ProcessEnv
 		"Restart=on-failure", "RestartSec=2s", "",
 		"[Install]", "WantedBy=default.target", "",
 	].join("\n");
+	const unitHash = digest(unit);
+	if (receipt && receipt.unit.sha256 !== unitHash) {
+		throw new Error(`Installation is out of date: PATH or user unit settings have changed. ${reinstall}`);
+	}
+	const missing = ["pi", "hc"].filter(tool => !findExecutableOnPath(tool, { PATH: pathEntries.join(delimiter) }));
+	if (missing.length) throw new Error(`Missing required executable(s) on absolute PATH entries: ${missing.join(", ")}. Install them and re-run pi-factory install.`);
 
 	const environment = inspect(paths.environment);
 	if (environment && !environment.isFile()) throw new Error(`Expected a regular environment file at ${paths.environment}; refusing to replace it.`);
@@ -115,9 +150,16 @@ function install(paths: InstallPaths, executable: string, env: NodeJS.ProcessEnv
 	const created = new Map<string, string>();
 	try {
 		symlinkSync(executable, paths.link);
-		created.set(paths.link, identity(inspect(paths.link)!));
-		created.set(paths.unit, writeNewFile(paths.unit, unit, 0o644));
-		writeNewFile(paths.receipt, `${JSON.stringify({ version: 1, link: created.get(paths.link), unit: created.get(paths.unit) })}\n`, 0o600);
+		const linkId = identity(inspect(paths.link)!);
+		created.set(paths.link, linkId);
+		const unitId = writeNewFile(paths.unit, unit, 0o644);
+		created.set(paths.unit, unitId);
+		const evidence: InstallReceipt = {
+			version: 2,
+			link: { identity: linkId, target: executable },
+			unit: { identity: unitId, sha256: unitHash },
+		};
+		writeNewFile(paths.receipt, `${JSON.stringify(evidence)}\n`, 0o600);
 	} catch (error) {
 		for (const [path, id] of created) {
 			const entry = inspect(path);
