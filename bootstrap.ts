@@ -923,7 +923,8 @@ export default function (pi: ExtensionAPI) {
 			const req = options.controlRequest;
 			if (!daemonMode || !req) throw new Error("Use pi-factory apply <file> to apply a Factory file through the daemon");
 			if (inAgentSession()) throw new Error("Factory publication cannot run from a Bootstrap worker session");
-			if (rest.length !== 1 || !isAbsolute(rest[0])) throw new Error("Apply requires one absolute Factory file path");
+			const force = rest[1] === "--force";
+			if (rest.length !== (force ? 2 : 1) || !isAbsolute(rest[0])) throw new Error("Apply requires one absolute Factory file path and optional --force");
 			const file = readFactoryFile(rest[0]);
 			const { env, home } = service.getEnvironment();
 			const checkout = file.draft.project_cwd;
@@ -935,6 +936,7 @@ export default function (pi: ExtensionAPI) {
 			const authority = ensureAuthority(ctx);
 			const result = applyFactory({ path: factoryStore, bootstrap: service }, {
 				...file,
+				force,
 				draft: { ...file.draft, project_cwd: canonicalCheckout },
 				authority,
 				assertAuthority: () => assertLiveAuthority(ctx, authority, capturedBinding),
@@ -942,7 +944,7 @@ export default function (pi: ExtensionAPI) {
 					const title = facts.currentVersion ? "Update factory from file?" : "Create factory from file?";
 					const target = facts.factoryId ? `${facts.name} (${facts.factoryId})` : facts.name;
 					const message = `Factory: ${target}\nCheckout: ${JSON.stringify(facts.checkout)}\nCurrent version: ${facts.currentVersion ?? "none"}\nNext version: ${facts.nextVersion}`;
-					const digest = confirmationDigest({ title, message, kind: JSON.stringify(["apply", facts]) });
+					const digest = confirmationDigest({ title, message, kind: JSON.stringify(["apply", facts, force]) });
 					if (req.confirmed !== true || req.confirmation_digest !== digest) {
 						throw new ConfirmationRequiredError({ title, message, digest });
 					}

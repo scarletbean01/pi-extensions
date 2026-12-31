@@ -2190,6 +2190,21 @@ const DELETION_TABLE_COLUMNS = [
 	"record_digest",
 ] as const;
 
+export function wasPublishedByApply(db: DatabaseSync, schema: SchemaVer, factoryId: string, version: string): boolean {
+	if (schema < 20) return false;
+	const row = db.prepare(
+		`SELECT p.version_record_digest, p.record_digest, v.record_digest AS expected_version_digest
+		 FROM factory_apply_publications p JOIN factory_versions v USING (factory_id, version)
+		 WHERE p.factory_id = ? AND p.version = ?`,
+	).get(factoryId, version);
+	if (!row) return false;
+	const fields = [factoryId, version, row.expected_version_digest];
+	if (row.version_record_digest !== row.expected_version_digest || row.record_digest !== digest(JSON.stringify(fields))) {
+		throw new Error(`Corruption detected in apply publication provenance for ${version}`);
+	}
+	return true;
+}
+
 export function insertApplyPublication(db: DatabaseSync, version: StoredFactoryVersion): void {
 	const fields = [version.factory_id, version.version, version.record_digest] as const;
 	db.prepare(

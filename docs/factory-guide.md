@@ -138,7 +138,7 @@ The two code blueprints avoid putting a command decision and an agent decision i
 
 ### Apply a Factory file from the terminal
 
-With `pi-factory serve` running, save a UTF-8 JSON file and run `pi-factory apply <file> [--yes]`. Creating or updating a factory prompts with the factory, checkout, current version and next version; use `--yes` in a script without a terminal. An unchanged file does not prompt. For example, save this as `.pi/factory.json` in a checkout:
+With `pi-factory serve` running, save a UTF-8 JSON file and run `pi-factory apply <file> [--force] [--yes]`. Creating or updating a factory prompts with the factory, checkout, current version and next version; use `--yes` in a script without a terminal. An unchanged file does not prompt. For example, save this as `.pi/factory.json` in a checkout:
 
 ```json
 {
@@ -156,7 +156,7 @@ With `pi-factory serve` running, save a UTF-8 JSON file and run `pi-factory appl
 
 The file is the same `{ "name", "draft" }` JSON used by `/factory publish`. To start from a blueprint, copy the expanded JSON from `/factory publish --template <name>` and cancel the interactive publication, or wrap a plain blueprint draft in that object and add `draft.project_cwd`. Relative checkout paths are relative to the file, not to your shell or the daemon. The checkout must pass the daemon's project trust check. Each Pi agent must resolve an explicit Persona model or model ladder (including its thinking levels); the daemon's own model is never inherited.
 
-`apply` prints JSON with `action` (`create`, `update`, or `no-op`), `factory`, and `version`. A new factory is published as `v1` and added to the daemon. An existing factory keeps its management and stop state; `apply` publishes the next version only when the resolved definition changes, including changes to a referenced Persona or model alias. Queued and running inputs keep their original versions. `apply` does not submit work or delete factories, and refuses invalid files and factories managed by another live Pi session. Until manual-tuning protection is implemented, changes made with `/factory update` can be superseded by `apply`.
+`apply` prints JSON with `action` (`create`, `update`, or `no-op`), `factory`, and `version`. A new factory is published as `v1` and added to the daemon. An existing factory keeps its management and stop state; `apply` publishes the next version only when the resolved definition changes, including changes to a referenced Persona or model alias. Queued and running inputs keep their original versions. `apply` does not submit work or delete factories, and refuses invalid files and factories managed by another live Pi session. If the resolved definition differs and the current version came from `/factory publish`, `/factory update`, or `/factory restore`, `apply` exits non-zero and shows the differences without publishing. Use `--force` to publish the file as the next version; the normal confirmation still applies. An exact definition match is always an unprompted `no-op`, regardless of who published it.
 
 ### Node kinds: `agent` (default), deterministic `command`, and headless `delegate` nodes
 

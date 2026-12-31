@@ -28,6 +28,7 @@ import {
 	summary,
 	validateToken,
 	verifyEstablishedState,
+	wasPublishedByApply,
 	type CommitBoundary,
 	type Definition,
 	type Factory,
@@ -79,6 +80,7 @@ interface ApplyFacts {
 
 export interface ApplyPublication {
 	assertConfirmed: (facts: ApplyFacts) => void;
+	force: boolean;
 	authority: ManagerAuthority;
 	assertAuthority: () => void;
 	name: string;
@@ -225,8 +227,16 @@ function applyToExisting(db: DatabaseSync, factory: StoredFactory, schema: Schem
 	const current = catalog.rawByVersion.get(catalog.currentVersion)!;
 	const management = active ? "managed" : "unmanaged";
 	// Compare JSON values rather than serialization order (for example, reordered output properties).
-	if (current.digest === proposed.nextDigest || isDeepStrictEqual(JSON.parse(current.definition), JSON.parse(definition))) {
+	const before = JSON.parse(current.definition) as Record<string, unknown>;
+	const after = JSON.parse(definition) as Record<string, unknown>;
+	if (current.digest === proposed.nextDigest || isDeepStrictEqual(before, after)) {
 		return { action: "no-op", factory: summary(factory, management, catalog.currentVersion), version: catalog.currentVersion };
+	}
+	if (!wasPublishedByApply(db, schema, id, catalog.currentVersion) && !request.force) {
+		const changes = [...new Set([...Object.keys(before), ...Object.keys(after)])].sort()
+			.filter(key => !isDeepStrictEqual(before[key], after[key]))
+			.map(key => `- ${key}: ${JSON.stringify(before[key]) ?? "(absent)"}\n+ ${key}: ${JSON.stringify(after[key]) ?? "(absent)"}`);
+		throw new Error(`Cannot apply factory "${factory.name}": ${catalog.currentVersion} was not published by apply. Use --force to replace manual tuning.\nDefinition differences (current → file):\n${changes.join("\n")}`);
 	}
 	assertNoSilentAuthFlip(request.draft, catalog.currentDefinition, factory.name);
 	const nextNum = catalog.currentNum + 1;

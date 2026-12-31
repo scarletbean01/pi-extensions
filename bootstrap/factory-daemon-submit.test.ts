@@ -300,9 +300,9 @@ test("pi-factory apply resolves Persona files and model aliases and refuses a li
 	try { db.exec("DROP TABLE factory_apply_publications; PRAGMA user_version = 19;"); }
 	finally { db.close(); }
 	const daemon = await startDaemon(t, env, daemonCwd);
-	const apply = (name: string, definition: GenerateRequest, yes = false) => {
+	const apply = (name: string, definition: GenerateRequest, yes = false, force = false) => {
 		writeFileSync(file, JSON.stringify({ name, draft: definition }));
-		return runCli(["apply", file, ...(yes ? ["--yes"] : [])], env);
+		return runCli(["apply", file, ...(yes ? ["--yes"] : []), ...(force ? ["--force"] : [])], env);
 	};
 	const success = (name: string, definition: GenerateRequest, action: string, version: string) => {
 		const res = apply(name, definition, action !== "no-op");
@@ -313,7 +313,7 @@ test("pi-factory apply resolves Persona files and model aliases and refuses a li
 	};
 
 	for (const definition of [liveDraft, { ...liveDraft, task: "Changed" }]) {
-		const refused = apply("interactive", definition);
+		const refused = apply("interactive", definition, true, true);
 		assert.notEqual(refused.status, 0);
 		assert.match(refused.stderr, /managed by a live Pi session/);
 	}
@@ -322,7 +322,17 @@ test("pi-factory apply resolves Persona files and model aliases and refuses a li
 	assert.notEqual(missing.status, 0);
 	assert.match(missing.stderr, /Node build.*model.*missing/i);
 	assert.equal(ops({ action: "list" }).some(row => row.name === "models"), false);
+	const tuned = { ...liveDraft, task: "Manually updated task" };
+	const assertTuningRefused = (definition: GenerateRequest, version: string, currentTask: string) => {
+		const refused = apply("manual", definition, true);
+		assert.notEqual(refused.status, 0);
+		assert.match(refused.stderr, /was not published by apply.*--force/);
+		assert.ok(refused.stderr.includes(`- task: ${JSON.stringify(currentTask)}`), refused.stderr);
+		assert.ok(refused.stderr.includes(`+ task: ${JSON.stringify(definition.task)}`), refused.stderr);
+		assert.equal(ops({ action: "inspect", factory_id: manual.factory_id }).factory.current_version, version);
+	};
 	success("manual", liveDraft, "no-op", "v1");
+	assertTuningRefused(tuned, "v1", liveDraft.task);
 	const old = new DatabaseSync(statePath, { readOnly: true });
 	try { assert.equal(old.prepare("PRAGMA user_version").get()?.user_version, 19); }
 	finally { old.close(); }
@@ -337,7 +347,21 @@ test("pi-factory apply resolves Persona files and model aliases and refuses a li
 	writeAlias("test/model-two");
 	success("models", draft, "update", "v3");
 	success("models", draft, "no-op", "v3");
-	success("manual", { ...liveDraft, task: "Update an unmanaged manual publication" }, "update", "v2");
+	ops({ action: "update", factory_id: manual.factory_id, draft: tuned });
+	assertTuningRefused(liveDraft, "v2", tuned.task);
+	success("manual", tuned, "no-op", "v2");
+	ops({ action: "restore", factory_id: manual.factory_id, from_version: "v1" });
+	assertTuningRefused(tuned, "v3", liveDraft.task);
+	success("manual", liveDraft, "no-op", "v3");
+	const unconfirmed = apply("manual", tuned, false, true);
+	assert.notEqual(unconfirmed.status, 0);
+	assert.match(unconfirmed.stderr, /--yes/);
+	assert.equal(ops({ action: "inspect", factory_id: manual.factory_id }).factory.current_version, "v3");
+	const forced = apply("manual", tuned, true, true);
+	assert.equal(forced.status, 0, forced.stderr);
+	assert.equal(JSON.parse(forced.stdout).action, "update");
+	assert.equal(JSON.parse(forced.stdout).version, "v4");
+	success("manual", tuned, "no-op", "v4");
 	assert.equal(ops({ action: "inspect", factory_id: manual.factory_id }).factory.management, "unmanaged");
 	ops({ action: "resume", factory_id: manual.factory_id, authority });
 	await ops({ action: "delete", factory_id: manual.factory_id, authority, confirm: async () => true });
@@ -356,7 +380,7 @@ test("pi-factory apply resolves Persona files and model aliases and refuses a li
 	try {
 		const recorded = reopened.prepare("SELECT version FROM factory_apply_publications WHERE factory_id = ? ORDER BY version");
 		assert.deepEqual(recorded.all(models.factory_id).map(row => row.version), ["v1", "v2", "v3"]);
-		assert.deepEqual(recorded.all(manual.factory_id).map(row => row.version), ["v2"]);
+		assert.deepEqual(recorded.all(manual.factory_id).map(row => row.version), ["v4"]);
 		assert.deepEqual(recorded.all(live.factory_id), []);
 	} finally { reopened.close(); }
 	await restarted.stop();
