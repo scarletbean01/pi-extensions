@@ -4,10 +4,18 @@
 
 **Blocked by:** None (can start immediately).
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] A run that succeeds produces one line in the daemon's log saying so.
-- [ ] A run that fails produces one line saying so.
-- [ ] A run that needs a person is logged as needing them, and no line calls it a failed run.
-- [ ] The line appears once per run, across repeated watcher passes and a daemon restart.
-- [ ] A successful run is not logged as a warning or an error.
+- [x] A run that succeeds produces one line in the daemon's log saying so.
+- [x] A run that fails produces one line saying so.
+- [x] A run that needs a person is logged as needing them, and no line calls it a failed run.
+- [x] The line appears once per run, across repeated watcher passes and a daemon restart.
+- [x] A successful run is not logged as a warning or an error.
+
+## Evidence
+
+Review 3 CLEAN; final commit `b7c48af1c0356113a085e116a8c361c72aa72bfa`. Default deterministic suite: 3164 passed, 0 failed, 5 skipped; strict typecheck and `git diff --check` passed.
+
+## Follow-ups
+
+Record minor findings in `BUGS.md` later. Real `hc`, systemd, and journalctl were not verified; opt-in live tests were skipped.
