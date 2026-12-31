@@ -4,7 +4,7 @@
 
 **Blocked by:** 02
 
-**Status:** ready-for-review
+**Status:** done
 
 - [x] `install` links the executable into `~/.local/bin` and writes the user unit with absolute paths and an optional environment file.
 - [x] The service launches nodes through `hc`. `serve` started by hand inside a Herdr pane can use Herdr.
