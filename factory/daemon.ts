@@ -169,7 +169,7 @@ export function resolveDaemonSocketPath(
 	return socketPath;
 }
 
-function canonicalStatePath(statePath: string): string {
+export function canonicalStatePath(statePath: string): string {
 	const resolved = resolve(statePath);
 	const parent = dirname(resolved);
 	try {
