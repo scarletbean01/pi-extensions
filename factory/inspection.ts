@@ -1,4 +1,5 @@
 import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { cancelPath, readRunCancelRecordSafe } from "../bootstrap/cancellation.ts";
@@ -74,6 +75,7 @@ import { authorityMatches, requireAuthority } from "./authority.ts";
 import { verifyConstraintProposalEligibility } from "./proposals.ts";
 import { reconciledRequests } from "./requests.ts";
 import { resolveRestartReportLookup } from "./restart-report.ts";
+import { sanitizeOperatorText } from "./viewer/sanitize.ts";
 import {
 	checkSelfSessionPreReleaseNonRelease,
 	CLEARANCE_ACTION,
@@ -1606,12 +1608,6 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 	};
 }
 
-function boundReasonSegment(value: string, maxChars: number): string {
-	const trimmed = value.trim();
-	const chars = Array.from(trimmed);
-	return chars.length > maxChars ? `${chars.slice(0, maxChars - 1).join("")}…` : trimmed;
-}
-
 function readAbortError(abortPath: string): string | undefined {
 	try {
 		if (!pathEntryExists(abortPath)) return undefined;
@@ -2344,6 +2340,9 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 					...(att ? { attempt: att } : {}),
 				};
 			});
+			const scrubBlockedPaths = [canonicalFactoryDb, canonicalCoordDb, launchTarget.project_cwd, homedir(), tmpdir()];
+			const scrubReasonSegment = (value: string, maxChars: number): string =>
+				sanitizeOperatorText(value, maxChars, scrubBlockedPaths);
 			const pendingRestartAttention: AttentionItem[] = [...pendingRestartByInput.values()].map(pending => {
 				const fromTaskId = taskIdByAttempt.get(pending.from_attempt_id);
 				const remaining = remainingRestartsFor(pending);
@@ -2357,9 +2356,9 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 				if (replacesPending) {
 					const blocker = retryBlocker(pending.from_attempt_id, pending.input_id);
 					const cause = launchCauseByAttempt.get(pending.from_attempt_id) ?? pending.reason;
-					const shortCause = cause ? boundReasonSegment(cause, 140) : undefined;
+					const shortCause = cause ? scrubReasonSegment(cause, 140) : undefined;
 					const causePart = shortCause ? ` (${shortCause})` : "";
-					const shortReportReason = restartReportError ? boundReasonSegment(restartReportError, 100) : undefined;
+					const shortReportReason = restartReportError ? scrubReasonSegment(restartReportError, 100) : undefined;
 					const reportPart = shortReportReason ? ` (${shortReportReason})` : "";
 					const nextStep = blocker ?? "manual retry will replace it with an unavailable-report notice";
 					return {
@@ -2473,10 +2472,12 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 						reason: retryMissingReport.auto_skipped
 							? (() => {
 								const cause = launchCauseByAttempt.get(retryMissingReport.attempt_id);
+								const shortCause = cause ? scrubReasonSegment(cause, 140) : undefined;
+								const causePart = shortCause ? ` (${shortCause})` : "";
+								const shortReportReason = scrubReasonSegment(retryMissingReport.reason, 100);
 								const blocker = retryBlocker(retryMissingReport.attempt_id, retryMissingReport.input_id);
-								const nextStep = blocker ? `; ${blocker}` : "; use /factory retry (will launch with an unavailable-report notice)";
-								const causeSuffix = cause ? ` — ${cause}` : "";
-								return `Restart skipped: previous run report unavailable; automatic restart not queued${nextStep}: ${retryMissingReport.reason}${causeSuffix}`;
+								const nextStep = blocker ?? "use /factory retry (will launch with an unavailable-report notice)";
+								return `Restart skipped: previous run report unavailable${causePart} (${shortReportReason}); ${nextStep}`;
 							})()
 							: `Previous run report unavailable; manual /factory retry will launch with an unavailable-report notice: ${retryMissingReport.reason}`,
 					}] : []),

@@ -21,8 +21,10 @@ import { readJson, type BootstrapManifest, type WorkerConfig } from "./session-s
 import { createManagerAuthority, factoryOperations, revokeManagerAuthority, type ClearanceDecision } from "../factory/operations.ts";
 import { createFactoryQueueScheduler } from "../factory/scheduler.ts";
 import { buildQueueView, formatQueueTable } from "../factory/queue.ts";
+import { readFactoryStatusDetail } from "../factory/status.ts";
 import { publicInspect } from "../factory/viewer/inspect.ts";
 import { queueSnapshot, receiptSnapshot } from "../factory/viewer/queue.ts";
+import { createViewerReader } from "../factory/viewer/server.ts";
 import { notification, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
 
 function loadSafeApi() {
@@ -3757,6 +3759,101 @@ test("cannot-launch pending_restart keeps launch cause in Pi-managed, daemon-man
 	assert.match(safeActiveItem.reason ?? "", /LONG-CAUSE-MARKER/);
 	assert.ok(Array.from(safeActiveItem.reason ?? "").length <= 512);
 	assert.ok(safeActiveItem.retryCommand?.startsWith(`pi-factory retry ${fac.factory_id} ${inp.input_id} `));
+});
+
+test("cannot-launch pending_restart scrubs secrets crossing the 140-char segment cut and skipped restart keeps cause under takeover/PID mismatch", async t => {
+	// 1. Secret token crossing the 140-char segment boundary is scrubbed BEFORE shortening.
+	const f = restartFixture(t);
+	const fac = f.publish("fr04-secret-cut", { ...f.draft, restart: { max_restarts: 2 } });
+	let auth = createManagerAuthority({ pi_session_id: "sc-0", pi_session_file: join(f.root, "sc-0.jsonl"), pid: 999999912 });
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	const inp = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "in-sc", brief: "Work", authority: auth });
+
+	const r1 = await f.open()({ action: "launch", factory_id: fac.factory_id, authority: auth });
+	await f.runWorkers(r1.task_id, { builder: { status: "failure", summary: "R1_FAIL" } });
+	await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+
+	const ghp = "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+	const skProj = "sk-proj-A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+	const crossCutCause = `${"w".repeat(110)} ${ghp} ${skProj}`;
+	const bad = f.open({ atLaunchCommit: p => { if (p === "release_before_commit") throw new Error(crossCutCause); } });
+	await assert.rejects(() => bad({ action: "launch", factory_id: fac.factory_id, input_id: inp.input_id, authority: auth }));
+	const inc = (new DatabaseSync(f.dbPath, { readOnly: true }).prepare("SELECT incarnation_id FROM factory_managers WHERE factory_id = ?").get(fac.factory_id) as { incarnation_id: string }).incarnation_id;
+	f.markLatestAttemptExited(fac.factory_id);
+	revokeManagerAuthority(auth);
+	auth = f.makeAuthority("sc-1");
+	f.open()({ action: "takeover", factory_id: fac.factory_id, authority: auth, confirmed_manager_incarnation_id: inc });
+
+	const db = new DatabaseSync(f.dbPath);
+	db.prepare("UPDATE factory_restart_reports SET report_text = 'tampered'").run();
+	const dmRow = buildDaemonMemberRow({ factory_id: fac.factory_id, added_at: new Date().toISOString() });
+	db.prepare("INSERT INTO factory_daemon_members (factory_id, added_at, record_digest) VALUES (?, ?, ?)").run(dmRow.factory_id, dmRow.added_at, dmRow.record_digest);
+	db.close();
+
+	const view = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	const attn = view.attention.find(a => a.kind === "pending_restart" && a.input_id === inp.input_id)!;
+	assert.equal(attn.reason.includes("ghp_"), false, `partial ghp token leaked in inspect: ${attn.reason}`);
+	assert.equal(attn.reason.includes("sk-proj-"), false, `partial sk-proj token leaked in inspect: ${attn.reason}`);
+	assert.match(attn.reason, /\[redacted-secret\]/);
+
+	const reader = createViewerReader({ statePath: f.dbPath, coordinationPath: f.coordinationPath, blockedPaths: [f.cwd, f.root] });
+	const detail = readFactoryStatusDetail(reader, fac.factory_id, {
+		running: true,
+		socket_path: join(f.root, "daemon.sock"),
+		pid: process.pid,
+	});
+	const detailItem = detail.attention?.items.find(i => i.source === "pending_restart" && i.inputId === inp.input_id)!;
+	assert.equal((detailItem.reason ?? "").includes("ghp_"), false, `partial ghp token leaked in status/JSON: ${detailItem.reason}`);
+	assert.equal((detailItem.reason ?? "").includes("sk-proj-"), false, `partial sk-proj token leaked in status/JSON: ${detailItem.reason}`);
+	assert.match(detailItem.reason ?? "", /\[redacted-secret\]/);
+
+	// 2. Skipped restart (previous run report unavailable) keeps launch cause under PID mismatch and refused takeover.
+	const f2 = restartFixture(t);
+	const fac2 = f2.publish("fr04-skip-cause", { ...f2.draft, restart: { max_restarts: 2 } });
+	let auth2 = createManagerAuthority({ pi_session_id: "skc-0", pi_session_file: join(f2.root, "skc-0.jsonl"), pid: 999999913 });
+	f2.open()({ action: "resume", factory_id: fac2.factory_id, authority: auth2 });
+	const inp2 = f2.open()({ action: "submit", factory_id: fac2.factory_id, reference: "in-skc", brief: "Work", authority: auth2 });
+
+	const s1 = await f2.open()({ action: "launch", factory_id: fac2.factory_id, authority: auth2 });
+	await f2.runWorkers(s1.task_id, { builder: { status: "failure", summary: "S1_FAIL" } });
+	await f2.open()({ action: "settle_run", factory_id: fac2.factory_id, authority: auth2 });
+
+	const bad2 = f2.open({ atLaunchCommit: p => { if (p === "release_before_commit") throw new Error("CAUSE-MARK short"); } });
+	await assert.rejects(() => bad2({ action: "launch", factory_id: fac2.factory_id, input_id: inp2.input_id, authority: auth2 }), /CAUSE-MARK short/);
+	const db2 = new DatabaseSync(f2.dbPath);
+	const inc2 = (db2.prepare("SELECT incarnation_id FROM factory_managers WHERE factory_id = ?").get(fac2.factory_id) as { incarnation_id: string }).incarnation_id;
+	db2.prepare("UPDATE factory_restart_reports SET report_text = 'tampered'").run();
+	const dmRow2 = buildDaemonMemberRow({ factory_id: fac2.factory_id, added_at: new Date().toISOString() });
+	db2.prepare("INSERT INTO factory_daemon_members (factory_id, added_at, record_digest) VALUES (?, ?, ?)").run(dmRow2.factory_id, dmRow2.added_at, dmRow2.record_digest);
+	db2.close();
+	f2.markLatestAttemptExited(fac2.factory_id);
+	revokeManagerAuthority(auth2);
+	auth2 = f2.makeAuthority("skc-1");
+	f2.open()({ action: "takeover", factory_id: fac2.factory_id, authority: auth2, confirmed_manager_incarnation_id: inc2 });
+
+	const reader2 = createViewerReader({ statePath: f2.dbPath, coordinationPath: f2.coordinationPath, blockedPaths: [f2.cwd, f2.root] });
+	const mismatchDetail = readFactoryStatusDetail(reader2, fac2.factory_id, {
+		running: true,
+		socket_path: join(f2.root, "daemon.sock"),
+		pid: process.pid + 1,
+	});
+	const mismatchItem = mismatchDetail.attention?.items.find(i => i.source === "restart_skipped" && i.inputId === inp2.input_id)!;
+	assert.ok(mismatchItem, JSON.stringify(mismatchDetail.attention));
+	assert.equal(mismatchItem.retryCommand, undefined);
+	assert.match(mismatchItem.reason ?? "", /CAUSE-MARK short/);
+	assert.match(mismatchItem.reason ?? "", /managed by a Pi session/i);
+
+	const takeoverDetail = readFactoryStatusDetail(reader2, fac2.factory_id, {
+		running: true,
+		socket_path: join(f2.root, "daemon.sock"),
+		pid: process.pid,
+		takeover_failures: [{ factory_id: fac2.factory_id, reason: "managed by a live Pi session" }],
+	});
+	const takeoverItem = takeoverDetail.attention?.items.find(i => i.source === "restart_skipped" && i.inputId === inp2.input_id)!;
+	assert.ok(takeoverItem, JSON.stringify(takeoverDetail.attention));
+	assert.equal(takeoverItem.retryCommand, undefined);
+	assert.match(takeoverItem.reason ?? "", /CAUSE-MARK short/);
+	assert.match(takeoverItem.reason ?? "", /daemon takeover refused/i);
 });
 
 test("fr-07 fix N5: /factory retry confirm dialog warns when replacing an unreadable pending restart", async t => {

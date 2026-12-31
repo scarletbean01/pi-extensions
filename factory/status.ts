@@ -13,7 +13,7 @@ import { validateToken } from "./storage.ts";
 import { buildQueueView, deriveRunOutcome, formatQueueTable, type QueueView } from "./queue.ts";
 import { liveSnapshot } from "./viewer/live.ts";
 import { queueSnapshot } from "./viewer/queue.ts";
-import { projectViewerDeletion, type ViewerDeletionSummary } from "./viewer/sanitize.ts";
+import { projectViewerDeletion, sanitizeOperatorText, type ViewerDeletionSummary } from "./viewer/sanitize.ts";
 import { createViewerReader } from "./viewer/server.ts";
 import { factoryAttention, factorySummary, unavailableSummary, type FactorySummary, type SharedAttentionItem, type SharedAttentionSummary } from "./viewer/summary.ts";
 
@@ -624,23 +624,35 @@ function applyDaemonRetryGate(
 		stopped: boolean | null;
 		managerPid: number | null;
 		daemon?: DaemonStatusInfo;
+		blockedPaths: readonly string[];
 	},
 ): AttentionSummary | null {
-	const { factoryId, stopped, managerPid, daemon } = params;
+	const { factoryId, stopped, managerPid, daemon, blockedPaths } = params;
 	if (!attention || !daemon || attention.deleted || !attention.readable) return attention;
-	const takeoverFailureIds = takeoverRefusedFactoryIds(daemon);
+	const takeoverFailure = (daemon.takeover_failures ?? []).find(failure => failure.factory_id === factoryId);
+	const stoppedAdvicePhrase = `factory is stopped; run pi-factory resume ${factoryId} before retrying`;
+	const hasRetryNextStep = (item: SharedAttentionItem): boolean => {
+		if (item.retryCommand) return true;
+		const reason = item.reason ?? "";
+		return reason.includes(stoppedAdvicePhrase);
+	};
 	const piRetryTarget = (item: SharedAttentionItem): string =>
 		item.inputId && item.attemptId ? `${factoryId} ${item.inputId} ${item.attemptId}` : factoryId;
 	const computeBlocker = (item: SharedAttentionItem): string | undefined => {
-		if (!item.retryCommand) return undefined;
-		if (takeoverFailureIds.has(factoryId)) {
-			return stopped
-				? `managed by a Pi session and stopped (daemon takeover refused); use /factory resume ${factoryId}, then /factory retry ${piRetryTarget(item)} in Pi`
-				: `managed by a Pi session (daemon takeover refused); use /factory retry ${piRetryTarget(item)} in Pi (or close that session and restart the daemon)`;
+		if (!hasRetryNextStep(item)) return undefined;
+		if (takeoverFailure) {
+			const isPiManager = /live pi session|managed by.*pi|another session|competing.*pi/i.test(takeoverFailure.reason);
+			if (isPiManager) {
+				return stopped
+					? `managed by a Pi session and stopped (daemon takeover refused); use /factory resume ${factoryId}, then /factory retry ${piRetryTarget(item)} in Pi`
+					: `managed by a Pi session (daemon takeover refused); use /factory retry ${piRetryTarget(item)} in Pi (or close that session and restart the daemon)`;
+			}
+			const refusal = sanitizeOperatorText(takeoverFailure.reason, 120, blockedPaths);
+			return `daemon takeover refused (${refusal}); see Takeover refused above before retrying`;
 		}
 		if (!daemon.running) {
 			return stopped
-				? `daemon is not running and factory is stopped; start it with pi-factory serve and run pi-factory resume ${factoryId}, or use /factory resume and /factory retry in Pi`
+				? `daemon is not running and factory is stopped; start it with pi-factory serve and run pi-factory resume ${factoryId} (or use /factory resume and /factory retry in Pi)`
 				: "daemon is not running; start it with pi-factory serve before retrying (or use /factory retry in Pi if managed by a Pi session)";
 		}
 		if (daemon.starting) {
@@ -660,9 +672,16 @@ function applyDaemonRetryGate(
 		changed = true;
 		const { retryCommand: _omitted, ...rest } = item;
 		const oldReason = item.reason ?? "";
-		const replaced = oldReason.includes("; manual retry will replace it with an unavailable-report notice")
-			? oldReason.replace("; manual retry will replace it with an unavailable-report notice", `; ${blocker}`)
-			: (oldReason ? `${blocker} — ${oldReason}` : blocker);
+		let replaced: string;
+		if (oldReason.includes(stoppedAdvicePhrase)) {
+			replaced = oldReason.replace(stoppedAdvicePhrase, blocker);
+		} else if (oldReason.includes("; manual retry will replace it with an unavailable-report notice")) {
+			replaced = oldReason.replace("; manual retry will replace it with an unavailable-report notice", `; ${blocker}`);
+		} else if (oldReason.includes("; use /factory retry (will launch with an unavailable-report notice)")) {
+			replaced = oldReason.replace("; use /factory retry (will launch with an unavailable-report notice)", `; ${blocker}`);
+		} else {
+			replaced = oldReason ? `${blocker} — ${oldReason}` : blocker;
+		}
 		return {
 			...rest,
 			reason: boundOperatorReason(replaced),
@@ -743,6 +762,7 @@ export function readFactoryStatusDetail(reader: ViewerReader, rawTarget: string,
 			stopped: ev.inspection.stopped ?? null,
 			managerPid: ev.inspection.manager_pid ?? null,
 			daemon,
+			blockedPaths,
 		}),
 		queue: ev.queue,
 		live: ev.live,

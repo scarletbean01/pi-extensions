@@ -1698,7 +1698,60 @@ test("retry command is omitted with required next step when factory is stopped, 
 	assert.equal(stoppedText.includes("pi-factory retry"), false, stoppedText);
 	assert.ok(stoppedText.includes(`pi-factory resume ${published.factory_id}`), stoppedText);
 
-	// 3. Released / unmanaged: omits retryCommand, tells operator to run pi-factory add.
+	// 3b. Stopped daemon member with live matching daemon still says pi-factory resume, no retryCommand.
+	const reader = createViewerReader({ statePath, coordinationPath, blockedPaths: [f.cwd, f.root, f.home] });
+	const liveStopped = readFactoryStatusDetail(reader, published.factory_id, {
+		running: true,
+		socket_path: join(f.root, "daemon.sock"),
+		pid: process.pid,
+	});
+	const liveStoppedItem = liveStopped.attention?.items.find(i => i.source === "failed_run" && i.attemptId === failedAtt.attempt_id)!;
+	assert.equal(liveStoppedItem.retryCommand, undefined);
+	assert.ok((liveStoppedItem.reason ?? "").includes(`pi-factory resume ${published.factory_id}`), liveStoppedItem.reason);
+
+	// 3c. Stopped daemon member with Pi takeover refusal: drops pi-factory resume, names /factory resume + /factory retry in Pi.
+	const stoppedPiTakeover = readFactoryStatusDetail(reader, published.factory_id, {
+		running: true,
+		socket_path: join(f.root, "daemon.sock"),
+		pid: process.pid,
+		takeover_failures: [{ factory_id: published.factory_id, reason: "managed by a live Pi session" }],
+	});
+	const stoppedPiTakeoverItem = stoppedPiTakeover.attention?.items.find(i => i.source === "failed_run" && i.attemptId === failedAtt.attempt_id)!;
+	assert.equal(stoppedPiTakeoverItem.retryCommand, undefined);
+	assert.equal((stoppedPiTakeoverItem.reason ?? "").includes("pi-factory resume"), false, stoppedPiTakeoverItem.reason);
+	assert.match(stoppedPiTakeoverItem.reason ?? "", /managed by a Pi session and stopped/i);
+	assert.ok((stoppedPiTakeoverItem.reason ?? "").includes(`/factory resume ${published.factory_id}`), stoppedPiTakeoverItem.reason);
+	assert.ok((stoppedPiTakeoverItem.reason ?? "").includes(`/factory retry ${published.factory_id} ${submitted.input_id} ${failedAtt.attempt_id}`), stoppedPiTakeoverItem.reason);
+
+	// 3d. Stopped daemon member with non-Pi takeover refusal (e.g. untrusted project): uses refusal reason, does not claim Pi session.
+	const stoppedTrustTakeover = readFactoryStatusDetail(reader, published.factory_id, {
+		running: true,
+		socket_path: join(f.root, "daemon.sock"),
+		pid: process.pid,
+		takeover_failures: [{ factory_id: published.factory_id, reason: "project checkout is not trusted" }],
+	});
+	const stoppedTrustItem = stoppedTrustTakeover.attention?.items.find(i => i.source === "failed_run" && i.attemptId === failedAtt.attempt_id)!;
+	assert.equal(stoppedTrustItem.retryCommand, undefined);
+	assert.equal((stoppedTrustItem.reason ?? "").includes("pi-factory resume"), false, stoppedTrustItem.reason);
+	assert.equal(/managed by a Pi session/i.test(stoppedTrustItem.reason ?? ""), false, stoppedTrustItem.reason);
+	assert.equal((stoppedTrustItem.reason ?? "").includes("/factory retry"), false, stoppedTrustItem.reason);
+	assert.match(stoppedTrustItem.reason ?? "", /daemon takeover refused/i);
+	assert.match(stoppedTrustItem.reason ?? "", /project checkout is not trusted/i);
+
+	// 3e. Stopped daemon member with competing manager PID mismatch: drops pi-factory resume, names /factory resume + /factory retry in Pi.
+	const stoppedMismatch = readFactoryStatusDetail(reader, published.factory_id, {
+		running: true,
+		socket_path: join(f.root, "daemon.sock"),
+		pid: process.pid + 1,
+	});
+	const stoppedMismatchItem = stoppedMismatch.attention?.items.find(i => i.source === "failed_run" && i.attemptId === failedAtt.attempt_id)!;
+	assert.equal(stoppedMismatchItem.retryCommand, undefined);
+	assert.equal((stoppedMismatchItem.reason ?? "").includes("pi-factory resume"), false, stoppedMismatchItem.reason);
+	assert.match(stoppedMismatchItem.reason ?? "", /managed by a Pi session and stopped/i);
+	assert.ok((stoppedMismatchItem.reason ?? "").includes(`/factory resume ${published.factory_id}`), stoppedMismatchItem.reason);
+	assert.ok((stoppedMismatchItem.reason ?? "").includes(`/factory retry ${published.factory_id} ${submitted.input_id} ${failedAtt.attempt_id}`), stoppedMismatchItem.reason);
+
+	// 4. Released / unmanaged: omits retryCommand, tells operator to run pi-factory add.
 	ops({ action: "release", factory_id: published.factory_id, authority: auth, remove_daemon_member: true });
 	const unmanagedJson = JSON.parse(runCli(["status", "retry-gate-factory", "--json"], env).stdout) as {
 		attention: { items: Array<{ source: string; reason?: string; retryCommand?: string; attemptId?: string }> };
