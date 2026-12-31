@@ -224,6 +224,12 @@ test("Slice 1: Requests view projects direction and exhaustion requests with sep
 			assert.equal(exhRec.can_respond, undefined);
 			assert.equal(exhRec.can_redeliver, undefined);
 
+			const live = await getJson(`${viewer.url}/api/factories/${fac.factory_id}/live`);
+			assert.equal(live.status, 200);
+			const reviewNode = live.body.graph.nodes.find((node: { id: string }) => node.id === "review");
+			assert.equal(reviewNode?.status_text, "Uncertain", "the web viewer keeps its existing node wording");
+			assert.equal(reviewNode?.current_attempt.status_text, "Uncertain");
+
 			// Unmanaged factory => typed absence "not applicable".
 			const unmRes = await getJson(`${viewer.url}/api/factories/${unmFac.factory_id}/requests`);
 			assert.equal(unmRes.status, 200);
