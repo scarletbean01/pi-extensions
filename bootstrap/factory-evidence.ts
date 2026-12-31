@@ -465,6 +465,23 @@ function validPrecedingSiblings(
 	return true;
 }
 
+/**
+ * True when a proven non-release tail attempt was discarded — either by calling off
+ * a pending `launch_not_released` restart or by directly discarding the failed launch.
+ */
+export function isDiscardedNonReleaseTail(
+	tail: Pick<TerminallySupersededSiblingView, "attempt_id" | "state"> | undefined,
+	inputDisposition: string,
+	discardedNonReleaseAttemptIds?: ReadonlySet<string>,
+): boolean {
+	return Boolean(
+		tail && (
+			discardedNonReleaseAttemptIds?.has(tail.attempt_id)
+			|| (inputDisposition === "discarded" && tail.state === "proven_not_released")
+		),
+	);
+}
+
 function validRestartedTail(
 	siblings: readonly TerminallySupersededSiblingView[],
 	terminalIdx: number,
@@ -493,7 +510,7 @@ function validRestartedTail(
 	return tail.factory_id === expectedFactoryId
 		&& tail.bound_version === boundVersion
 		&& tailDispositionMatches(tail.state, inputRow.disposition, {
-			tailDiscarded: Boolean(discardedNonReleaseAttemptIds?.has(tail.attempt_id)),
+			tailDiscarded: isDiscardedNonReleaseTail(tail, inputRow.disposition, discardedNonReleaseAttemptIds),
 			terminalState: siblings[terminalIdx]!.state,
 		});
 }
@@ -573,7 +590,7 @@ export function evaluateTerminallySupersededStructure(params: {
 	) {
 		return { matched: true, ok: false, reason: `Superseded attempt ${attempt.attempt_id} conflicts with sibling attempt or input disposition "${inputRow.disposition}"` };
 	}
-	const tailIsDiscarded = Boolean(discardedNonReleaseAttemptIds?.has(siblings[siblings.length - 1]!.attempt_id));
+	const tailIsDiscarded = isDiscardedNonReleaseTail(siblings[siblings.length - 1], inputRow.disposition, discardedNonReleaseAttemptIds);
 	if (hasActiveHold && (terminalIdx === siblings.length - 1 || tailIsDiscarded)) {
 		return { matched: true, ok: false, reason: `Superseded attempt ${attempt.attempt_id} still has an active capacity hold` };
 	}
@@ -637,12 +654,9 @@ export function evaluateDiscardedNonReleaseStructure(params: {
 	if (attempt.state !== "proven_not_released" || (inputRow.disposition !== "discarded" && inputRow.disposition !== "settled")) {
 		return { matched: false };
 	}
-	if (!discardedNonReleaseAttemptIds || discardedNonReleaseAttemptIds.size === 0) {
-		return { matched: false };
-	}
 	const attemptIdx = siblings.findIndex(item => item.attempt_id === attempt.attempt_id);
 	const tail = siblings[siblings.length - 1];
-	if (attemptIdx < 0 || !tail || !discardedNonReleaseAttemptIds.has(tail.attempt_id)) {
+	if (attemptIdx < 0 || !tail || !isDiscardedNonReleaseTail(tail, inputRow.disposition, discardedNonReleaseAttemptIds)) {
 		return { matched: false };
 	}
 	if (
@@ -777,7 +791,7 @@ export function verifyDiscardedNonReleaseAttempt(params: {
 	if (!discardedIdsRes.ok) {
 		return { matched: true, ok: false, reason: discardedIdsRes.reason };
 	}
-	if (discardedIdsRes.ids.size === 0) {
+	if (discardedIdsRes.ids.size === 0 && inputRow.disposition !== "discarded") {
 		return { matched: false };
 	}
 	let siblingsRaw: StoredAttemptWithRowId[];
@@ -910,7 +924,7 @@ export function verifyTerminallySupersededNonReleaseAttempt(params: {
 	if (!discardedIdsRes.ok) {
 		return { matched: true, ok: false, reason: discardedIdsRes.reason };
 	}
-	const hasDiscardedTail = siblings.length > 0 && discardedIdsRes.ids.has(siblings[siblings.length - 1]!.attempt_id);
+	const hasDiscardedTail = isDiscardedNonReleaseTail(siblings[siblings.length - 1], inputRow.disposition, discardedIdsRes.ids);
 	const hasSettledRestartLink = siblings.some(s => s.state === "settled" && restartLinksResult.links.has(s.attempt_id));
 	const hasActiveHold = Boolean(
 		db.prepare("SELECT 1 AS x FROM main.factory_holds WHERE attempt_id = ?").get(attempt.attempt_id)

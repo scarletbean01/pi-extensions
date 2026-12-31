@@ -1673,6 +1673,10 @@ export default function (pi: ExtensionAPI) {
 							const r = target.pending_restart;
 							return ctx.ui.confirm("Call off pending factory restart?", `Factory ${factoryName} (${target.factory_id}), input ${target.input_id}, reference ${target.reference}, pending restart ${r.restart_seq}/${r.max_restarts} (${r.remaining_restarts} remaining, trigger: ${r.trigger}, reason: ${r.reason}), bound ${target.bound_version}. ${target.consequences}`);
 						}
+						if (target.discard_kind === "failed_launch" && target.failed_attempt) {
+							const a = target.failed_attempt;
+							return ctx.ui.confirm("Discard failed factory launch?", `Factory ${factoryName} (${target.factory_id}), input ${target.input_id}, reference ${target.reference}, failed launch ${a.task_id} (attempt ${a.attempt_id}${a.cause ? `, cause: ${a.cause}` : ""}), bound ${target.bound_version}. ${target.consequences}`);
+						}
 						return ctx.ui.confirm("Discard unstarted factory input?", `Factory ${factoryName} (${target.factory_id}), input ${target.input_id}, reference ${target.reference}, ${target.queue_position_kind === "waiting" ? "queue position" : "acceptance ordinal (waiting position unavailable)"} ${target.queue_position}, bound ${target.bound_version}. ${target.consequences}`);
 					} });
 					ctx.ui.notify(result ? JSON.stringify(result, null, 2) : "Discard cancelled; nothing changed", "info");

@@ -49,6 +49,7 @@ function setupUiHarness(t: test.TestContext) {
 	const hooks = new Map<string, Function>();
 	const tabs: Array<{ tab_id: string; pane_id: string; terminal_id: string; label: string; cwd: string }> = [];
 	let seq = 0;
+	let tabCreateError: string | undefined;
 	registerBootstrap({
 		sendMessage: () => {},
 		registerTool: () => {},
@@ -62,6 +63,11 @@ function setupUiHarness(t: test.TestContext) {
 				return ok({ pane: { workspace_id: "ws-rst-ui" } });
 			}
 			if (args[0] === "tab" && args[1] === "create") {
+				if (tabCreateError) {
+					const err = tabCreateError;
+					tabCreateError = undefined;
+					return { code: 1, stdout: "", stderr: err };
+				}
 				seq++;
 				const tab = {
 					tab_id: `t${seq}`,
@@ -150,7 +156,7 @@ function setupUiHarness(t: test.TestContext) {
 		throw new Error(`Timed out waiting for ${label}`);
 	};
 
-	return { root, cwd, commands, makeCtx, failRun, waitFor };
+	return { root, cwd, commands, makeCtx, failRun, waitFor, setNextTabCreateError: (err: string | undefined) => { tabCreateError = err; } };
 }
 
 test("fr-05 fix S4 & N3: bootstrap watcher emits single pending/exhausted alerts and discard confirms with restart title", async t => {
@@ -307,4 +313,77 @@ test("fr-05 fix S4 & N3: bootstrap watcher emits single pending/exhausted alerts
 	assert.match(skipAlerts[0]![0], new RegExp(`Restart skipped \\(${sTask}\\): `));
 	assert.doesNotMatch(skipAlerts[0]![0], /Restart skipped \([^)]+\): Restart skipped:/i);
 	assert.equal(skipWatchCtx.notifications.some(([m]) => /Report notice/i.test(m)), false);
+});
+
+test("/factory discard confirms failed launch with which launch failed and that the input will not run", async t => {
+	const h = setupUiHarness(t);
+	const factoryCmd = h.commands.get("factory");
+	assert.ok(factoryCmd);
+
+	const pub = h.makeCtx({
+		editor: async () => JSON.stringify({
+			name: "ui-discard-failed-launch",
+			draft: {
+				topology: "graph",
+				task: "UI discard failed launch",
+				project_cwd: h.cwd,
+				agents: [{ node_id: "impl", persona: "implementer", sub_task: "Do work" }],
+			},
+		}),
+		confirm: async () => true,
+	});
+	await factoryCmd.handler("publish", pub.ctx);
+	const fac = JSON.parse(pub.notifications.at(-1)![0]) as { factory_id: string };
+
+	await factoryCmd.handler(`resume ${fac.factory_id}`, h.makeCtx({ sessionId: "dfl-ui-1" }).ctx);
+	const sub1 = h.makeCtx({ sessionId: "dfl-ui-1", editor: async () => "Failing launch brief" });
+	await factoryCmd.handler(`submit ${fac.factory_id} dfl-ui-ref`, sub1.ctx);
+	const inp1 = JSON.parse(sub1.notifications.at(-1)![0]) as { input_id: string };
+
+	h.setNextTabCreateError("ui preflight boom");
+	const launch1 = h.makeCtx({ sessionId: "dfl-ui-1" });
+	await factoryCmd.handler(`launch ${fac.factory_id}`, launch1.ctx);
+	assert.equal(launch1.notifications.at(-1)?.[1], "error", JSON.stringify(launch1.notifications));
+
+	const recCtx = h.makeCtx({ sessionId: "dfl-ui-1" });
+	await factoryCmd.handler(`receipt ${fac.factory_id} dfl-ui-ref`, recCtx.ctx);
+	const rec = JSON.parse(recCtx.notifications.at(-1)![0]) as { attempt: { task_id: string; attempt_id: string } };
+	const failedTaskId = rec.attempt.task_id;
+	const failedAttemptId = rec.attempt.attempt_id;
+	const sessionDir = join(h.cwd, ".pi", "agent-sessions", failedTaskId);
+	for (const name of readdirSync(sessionDir)) {
+		if (name.endsWith(".ready.json")) {
+			const r = readJson<{ token: string; node_id: string; pid?: number }>(join(sessionDir, name));
+			atomicJson(join(sessionDir, `${name.slice(0, -".ready.json".length)}.disposition.json`), { task_id: failedTaskId, token: r.token, node_id: r.node_id, disposition: "exited", at: new Date().toISOString() });
+		}
+	}
+	const settle1 = h.makeCtx({ sessionId: "dfl-ui-1" });
+	await factoryCmd.handler(`settle ${fac.factory_id}`, settle1.ctx);
+
+	let seenTitle = "";
+	let seenMessage = "";
+	const decline = h.makeCtx({
+		sessionId: "dfl-ui-1",
+		confirm: async (title, message) => {
+			seenTitle = title;
+			seenMessage = message;
+			return false;
+		},
+	});
+	await factoryCmd.handler(`discard ${fac.factory_id} ${inp1.input_id}`, decline.ctx);
+	assert.equal(seenTitle, "Discard failed factory launch?");
+	assert.match(seenMessage, new RegExp(failedTaskId));
+	assert.match(seenMessage, new RegExp(failedAttemptId));
+	assert.match(seenMessage, /ui preflight boom/);
+	assert.match(seenMessage, /will not run/i);
+
+	const recAfterDecline = h.makeCtx({ sessionId: "dfl-ui-1" });
+	await factoryCmd.handler(`receipt ${fac.factory_id} dfl-ui-ref`, recAfterDecline.ctx);
+	assert.equal(JSON.parse(recAfterDecline.notifications.at(-1)![0]).disposition, "launching");
+
+	const accept = h.makeCtx({ sessionId: "dfl-ui-1", confirm: async () => true });
+	await factoryCmd.handler(`discard ${fac.factory_id} ${inp1.input_id}`, accept.ctx);
+	const recAfterAccept = h.makeCtx({ sessionId: "dfl-ui-1" });
+	await factoryCmd.handler(`receipt ${fac.factory_id} dfl-ui-ref`, recAfterAccept.ctx);
+	assert.equal(JSON.parse(recAfterAccept.notifications.at(-1)![0]).disposition, "discarded");
 });

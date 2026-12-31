@@ -5119,3 +5119,290 @@ test("discard of pending launch_not_released restart reports remaining_restarts 
 		[3, "discarded", 0],
 	]);
 });
+
+test("discard failed launch: confirmed discard releases holds, reads as Discarded input, and lets next queued input launch", async t => {
+	const f = restartFixture(t);
+	const fac = f.publish("discard-failed-launch", { ...f.draft, restart: false });
+	let auth = createManagerAuthority({ pi_session_id: "dfl-1", pi_session_file: join(f.root, "dfl-1.jsonl"), pid: 999999981 });
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority: auth });
+	const first = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "fl-1", brief: "Fails before release", authority: auth });
+	const second = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "fl-2", brief: "Next input", authority: auth });
+
+	// Fail before release -> failed_before_release (not yet proven)
+	const bad = f.open({ atLaunchCommit: p => { if (p === "release_before_commit") throw new Error("preflight boom"); } });
+	await assert.rejects(() => bad({ action: "launch", factory_id: fac.factory_id, authority: auth }), /preflight boom/);
+
+	// Without non-release proof, discard is refused before confirmation
+	let promptedUnproven = false;
+	await assert.rejects(
+		() => f.open()({
+			action: "discard",
+			factory_id: fac.factory_id,
+			input_id: first.input_id,
+			authority: auth,
+			confirm: async () => { promptedUnproven = true; return true; },
+		}),
+		/Discard refused: input is launching; launch may have started/,
+	);
+	assert.equal(promptedUnproven, false);
+
+	// Prove non-release via takeover (restarts are off, so no pending restart exists)
+	const inc = (new DatabaseSync(f.dbPath, { readOnly: true }).prepare("SELECT incarnation_id FROM factory_managers WHERE factory_id = ?").get(fac.factory_id) as { incarnation_id: string }).incarnation_id;
+	f.markLatestAttemptExited(fac.factory_id);
+	revokeManagerAuthority(auth);
+	auth = f.makeAuthority("dfl-2");
+	f.open()({ action: "takeover", factory_id: fac.factory_id, authority: auth, confirmed_manager_incarnation_id: inc });
+
+	const pendingView = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	const failedAtt = pendingView.attempts[0]!;
+	assert.equal(failedAtt.state, "proven_not_released");
+	assert.equal(pendingView.queue[0]?.has_pending_restart, undefined);
+	assert.equal(pendingView.capacity.factory_slot, "held");
+	assert.equal(pendingView.capacity.checkout_slot, "held");
+
+	// Declining confirmation changes nothing and says which launch failed and that the input will not run
+	let seenTarget: any;
+	const declined = await f.open()({
+		action: "discard",
+		factory_id: fac.factory_id,
+		input_id: first.input_id,
+		authority: auth,
+		confirm: async target => { seenTarget = target; return false; },
+	});
+	assert.equal(declined, undefined);
+	assert.equal(seenTarget.discard_kind, "failed_launch");
+	assert.equal(seenTarget.failed_attempt?.attempt_id, failedAtt.attempt_id);
+	assert.equal(seenTarget.failed_attempt?.task_id, failedAtt.task_id);
+	assert.equal(seenTarget.failed_attempt?.request_id, failedAtt.request_id);
+	assert.equal(seenTarget.failed_attempt?.state, "proven_not_released");
+	assert.match(seenTarget.failed_attempt?.cause ?? "", /preflight boom/);
+	assert.match(seenTarget.consequences, new RegExp(failedAtt.task_id));
+	assert.match(seenTarget.consequences, new RegExp(failedAtt.attempt_id));
+	assert.match(seenTarget.consequences, /will not run/i);
+	assert.match(seenTarget.consequences, /capacity holds are released/i);
+
+	const afterDecline = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	assert.equal(afterDecline.queue[0]?.disposition, "launching");
+	assert.equal(afterDecline.capacity.factory_slot, "held");
+	assert.equal(afterDecline.capacity.checkout_slot, "held");
+
+	// Confirming discards it, releases both holds, leaves zero uncertainty, and moves queue on
+	const discarded = await f.open()({
+		action: "discard",
+		factory_id: fac.factory_id,
+		input_id: first.input_id,
+		authority: auth,
+		confirm: async () => true,
+	});
+	assert.equal(discarded?.disposition, "discarded");
+	assert.equal(discarded?.restart_called_off, undefined);
+
+	const afterDiscard = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	assert.deepEqual(afterDiscard.uncertainty, [], afterDiscard.uncertainty.join("; "));
+	assert.equal(afterDiscard.queue[0]?.disposition, "discarded");
+	assert.equal(afterDiscard.queue[0]?.restart_called_off, undefined);
+	assert.equal(afterDiscard.capacity.factory_slot, "free");
+	assert.equal(afterDiscard.capacity.checkout_slot, "free");
+	assert.equal(afterDiscard.head_status.input_id, second.input_id);
+	assert.equal(afterDiscard.head_status.eligible, true);
+	assert.equal(queueSnapshot(afterDiscard, fac.factory_id, "all").entries[0]?.disposition, "discarded");
+	assert.equal(queueSnapshot(afterDiscard, fac.factory_id, "all").entries[0]?.is_final, true);
+	assert.match(formatQueueTable(buildQueueView(afterDiscard)), /\bdiscarded\b/);
+	assert.doesNotMatch(formatQueueTable(buildQueueView(afterDiscard)), /restart called off/i);
+
+	const receipt = f.open()({ action: "receipt", factory_id: fac.factory_id, reference: "fl-1" });
+	assert.equal(receipt.disposition, "discarded");
+	assert.equal(receipt.restart_called_off, undefined);
+	const rSnap = receiptSnapshot(receipt, fac.factory_id, afterDiscard.attempts[0], [f.root, f.cwd]);
+	assert.equal(rSnap.disposition, "discarded");
+	assert.equal(rSnap.restart_called_off, undefined);
+	assert.equal(rSnap.attempt && "state" in rSnap.attempt ? rSnap.attempt.state : undefined, "proven_not_released");
+
+	// Identical resubmit returns the retained discarded receipt and never revives the input
+	const resub = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "fl-1", brief: "Fails before release", authority: auth });
+	assert.equal(resub.disposition, "discarded");
+
+	// Worker release check treats the discarded failed launch as valid historical_non_release
+	const attDir = join(f.cwd, ".pi", "agent-sessions", failedAtt.task_id);
+	const attManifest = readJson<BootstrapManifest>(join(attDir, "manifest.json"));
+	const relCheck = inspectFactoryReleaseState({
+		taskId: failedAtt.task_id,
+		token: attManifest.token,
+		sessionDir: attDir,
+		primaryMeta: attManifest.factory_managed,
+	});
+	assert.equal(relCheck.kind, "historical_non_release", relCheck.reason);
+
+	// Double-discard is refused
+	await assert.rejects(
+		() => f.open()({ action: "discard", factory_id: fac.factory_id, input_id: first.input_id, authority: auth, confirm: async () => true }),
+		/Discard refused: input is discarded/,
+	);
+
+	// Next queued input launches, settles, and deletion succeeds
+	const launched: string[] = [];
+	const sched = createFactoryQueueScheduler({
+		factory: f.open(),
+		factoryId: fac.factory_id,
+		authority: auth,
+		onLaunch: l => { launched.push(l.reference); },
+	});
+	await sched.advance();
+	assert.deepEqual(launched, ["fl-2"]);
+	const run2TaskId = f.open()({ action: "receipt", factory_id: fac.factory_id, reference: "fl-2" }).attempt!.task_id;
+	await f.runWorkers(run2TaskId, { builder: { status: "success", summary: "Second ok" } });
+	await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority: auth });
+	const del = await f.open()({ action: "delete", factory_id: fac.factory_id, authority: auth, confirm: async () => true });
+	assert.equal(del.deleted, true);
+
+	// Leftover active hold on a directly discarded failed launch must still fail closed as uncertain
+	const { buildFactoryHoldRow } = await import("./factory-records.ts");
+	const dbHold = new DatabaseSync(f.dbPath);
+	const fh = buildFactoryHoldRow({
+		factory_id: fac.factory_id,
+		attempt_id: failedAtt.attempt_id,
+		input_id: failedAtt.input_id,
+		request_id: failedAtt.request_id,
+		task_id: failedAtt.task_id,
+		state: "failed_before_release",
+		held_at: new Date().toISOString(),
+		updated_at: new Date().toISOString(),
+	});
+	dbHold.prepare(
+		"INSERT INTO factory_holds (factory_id, attempt_id, input_id, request_id, task_id, state, held_at, updated_at, record_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+	).run(fh.factory_id, fh.attempt_id, fh.input_id, fh.request_id, fh.task_id, fh.state, fh.held_at, fh.updated_at, fh.record_digest);
+	dbHold.close();
+	assert.ok(f.open()({ action: "inspect", factory_id: fac.factory_id }).uncertainty.length > 0, "leftover hold on discarded failed launch must be uncertain");
+});
+
+test("discard failed launch: refuses damaged evidence before confirmation and rechecks proof and target at commit", async t => {
+	// 1. Damaged evidence (contradictory release.json) before confirmation refuses without prompting
+	const f1 = restartFixture(t);
+	const fac1 = f1.publish("dfl-bad-proof", { ...f1.draft, restart: false });
+	let auth1 = createManagerAuthority({ pi_session_id: "dfl-bp-1", pi_session_file: join(f1.root, "dfl-bp-1.jsonl"), pid: 999999982 });
+	f1.open()({ action: "resume", factory_id: fac1.factory_id, authority: auth1 });
+	const in1 = f1.open()({ action: "submit", factory_id: fac1.factory_id, reference: "bp-1", brief: "Work", authority: auth1 });
+	const bad1 = f1.open({ atLaunchCommit: p => { if (p === "release_before_commit") throw new Error("bp fail"); } });
+	await assert.rejects(() => bad1({ action: "launch", factory_id: fac1.factory_id, authority: auth1 }), /bp fail/);
+	const inc1 = (new DatabaseSync(f1.dbPath, { readOnly: true }).prepare("SELECT incarnation_id FROM factory_managers WHERE factory_id = ?").get(fac1.factory_id) as { incarnation_id: string }).incarnation_id;
+	f1.markLatestAttemptExited(fac1.factory_id);
+	revokeManagerAuthority(auth1);
+	auth1 = f1.makeAuthority("dfl-bp-2");
+	f1.open()({ action: "takeover", factory_id: fac1.factory_id, authority: auth1, confirmed_manager_incarnation_id: inc1 });
+	const att1 = f1.open()({ action: "inspect", factory_id: fac1.factory_id }).attempts[0]!;
+	const releasePath1 = join(f1.cwd, ".pi", "agent-sessions", att1.task_id, "release.json");
+	writeFileSync(releasePath1, JSON.stringify({ task_id: att1.task_id }));
+	let promptedDamaged = false;
+	await assert.rejects(
+		() => f1.open()({
+			action: "discard",
+			factory_id: fac1.factory_id,
+			input_id: in1.input_id,
+			authority: auth1,
+			confirm: async () => { promptedDamaged = true; return true; },
+		}),
+		/release/i,
+	);
+	assert.equal(promptedDamaged, false);
+	assert.equal(f1.open()({ action: "receipt", factory_id: fac1.factory_id, reference: "bp-1" }).disposition, "launching");
+
+	// 2. Evidence changed during confirmation refuses commit and leaves holds intact
+	const f2 = restartFixture(t);
+	const fac2 = f2.publish("dfl-commit-tamper", { ...f2.draft, restart: false });
+	let auth2 = createManagerAuthority({ pi_session_id: "dfl-ct-1", pi_session_file: join(f2.root, "dfl-ct-1.jsonl"), pid: 999999983 });
+	f2.open()({ action: "resume", factory_id: fac2.factory_id, authority: auth2 });
+	const in2 = f2.open()({ action: "submit", factory_id: fac2.factory_id, reference: "ct-1", brief: "Work", authority: auth2 });
+	const bad2 = f2.open({ atLaunchCommit: p => { if (p === "release_before_commit") throw new Error("ct fail"); } });
+	await assert.rejects(() => bad2({ action: "launch", factory_id: fac2.factory_id, authority: auth2 }), /ct fail/);
+	const inc2 = (new DatabaseSync(f2.dbPath, { readOnly: true }).prepare("SELECT incarnation_id FROM factory_managers WHERE factory_id = ?").get(fac2.factory_id) as { incarnation_id: string }).incarnation_id;
+	f2.markLatestAttemptExited(fac2.factory_id);
+	revokeManagerAuthority(auth2);
+	auth2 = f2.makeAuthority("dfl-ct-2");
+	f2.open()({ action: "takeover", factory_id: fac2.factory_id, authority: auth2, confirmed_manager_incarnation_id: inc2 });
+	const att2 = f2.open()({ action: "inspect", factory_id: fac2.factory_id }).attempts[0]!;
+	await assert.rejects(
+		() => f2.open()({
+			action: "discard",
+			factory_id: fac2.factory_id,
+			input_id: in2.input_id,
+			authority: auth2,
+			confirm: async () => {
+				writeFileSync(join(f2.cwd, ".pi", "agent-sessions", att2.task_id, "manifest.json"), "{corrupt");
+				return true;
+			},
+		}),
+		/manifest|evidence|non-release/i,
+	);
+	assert.equal(f2.open()({ action: "receipt", factory_id: fac2.factory_id, reference: "ct-1" }).disposition, "launching");
+
+	// 3. Input retried during confirmation refuses commit and leaves the new run intact
+	const f3 = restartFixture(t);
+	const fac3 = f3.publish("dfl-commit-race", { ...f3.draft, restart: false });
+	let auth3 = createManagerAuthority({ pi_session_id: "dfl-cr-1", pi_session_file: join(f3.root, "dfl-cr-1.jsonl"), pid: 999999984 });
+	f3.open()({ action: "resume", factory_id: fac3.factory_id, authority: auth3 });
+	const in3 = f3.open()({ action: "submit", factory_id: fac3.factory_id, reference: "cr-1", brief: "Work", authority: auth3 });
+	const bad3 = f3.open({ atLaunchCommit: p => { if (p === "release_before_commit") throw new Error("cr fail"); } });
+	await assert.rejects(() => bad3({ action: "launch", factory_id: fac3.factory_id, authority: auth3 }), /cr fail/);
+	const inc3 = (new DatabaseSync(f3.dbPath, { readOnly: true }).prepare("SELECT incarnation_id FROM factory_managers WHERE factory_id = ?").get(fac3.factory_id) as { incarnation_id: string }).incarnation_id;
+	f3.markLatestAttemptExited(fac3.factory_id);
+	revokeManagerAuthority(auth3);
+	auth3 = f3.makeAuthority("dfl-cr-2");
+	f3.open()({ action: "takeover", factory_id: fac3.factory_id, authority: auth3, confirmed_manager_incarnation_id: inc3 });
+	const att3 = f3.open()({ action: "inspect", factory_id: fac3.factory_id }).attempts[0]!;
+	let retryTaskId: string | undefined;
+	await assert.rejects(
+		() => f3.open()({
+			action: "discard",
+			factory_id: fac3.factory_id,
+			input_id: in3.input_id,
+			authority: auth3,
+			confirm: async () => {
+				const retried = await f3.open()({
+					action: "retry_launch",
+					factory_id: fac3.factory_id,
+					input_id: in3.input_id,
+					previous_attempt_id: att3.attempt_id,
+					authority: auth3,
+					confirmed: true,
+				});
+				retryTaskId = retried.task_id;
+				return true;
+			},
+		}),
+		/Discard (refused|target changed)/,
+	);
+	assert.ok(retryTaskId, "racing retry succeeded");
+	assert.equal(f3.open()({ action: "receipt", factory_id: fac3.factory_id, reference: "cr-1" }).disposition, "running");
+
+	// 4. Exhausted restart chain [settled S1, proven_not_released P2] with no pending restart discards cleanly
+	const f4 = restartFixture(t);
+	const fac4 = f4.publish("dfl-exhausted-chain", { ...f4.draft, restart: { max_restarts: 1 } });
+	let auth4 = createManagerAuthority({ pi_session_id: "dfl-ec-1", pi_session_file: join(f4.root, "dfl-ec-1.jsonl"), pid: 999999985 });
+	f4.open()({ action: "resume", factory_id: fac4.factory_id, authority: auth4 });
+	const in4 = f4.open()({ action: "submit", factory_id: fac4.factory_id, reference: "ec-1", brief: "Work", authority: auth4 });
+	const in4Next = f4.open()({ action: "submit", factory_id: fac4.factory_id, reference: "ec-2", brief: "Next", authority: auth4 });
+	const s1 = await f4.open()({ action: "launch", factory_id: fac4.factory_id, authority: auth4 });
+	await f4.runWorkers(s1.task_id, { builder: { status: "failure", summary: "S1_FAIL" } });
+	await f4.open()({ action: "settle_run", factory_id: fac4.factory_id, authority: auth4 });
+	const bad4 = f4.open({ atLaunchCommit: p => { if (p === "release_before_commit") throw new Error("ec r2 fail"); } });
+	await assert.rejects(() => bad4({ action: "launch", factory_id: fac4.factory_id, authority: auth4 }), /ec r2 fail/);
+	const inc4 = (new DatabaseSync(f4.dbPath, { readOnly: true }).prepare("SELECT incarnation_id FROM factory_managers WHERE factory_id = ?").get(fac4.factory_id) as { incarnation_id: string }).incarnation_id;
+	f4.markLatestAttemptExited(fac4.factory_id);
+	revokeManagerAuthority(auth4);
+	auth4 = f4.makeAuthority("dfl-ec-2");
+	f4.open()({ action: "takeover", factory_id: fac4.factory_id, authority: auth4, confirmed_manager_incarnation_id: inc4 });
+	const v4Before = f4.open()({ action: "inspect", factory_id: fac4.factory_id });
+	assert.equal(v4Before.queue[0]?.has_pending_restart, undefined, "restart budget is exhausted");
+	assert.equal(v4Before.attempts.at(-1)?.state, "proven_not_released");
+	const d4 = await f4.open()({ action: "discard", factory_id: fac4.factory_id, input_id: in4.input_id, authority: auth4, confirm: async () => true });
+	assert.equal(d4?.disposition, "discarded");
+	const v4After = f4.open()({ action: "inspect", factory_id: fac4.factory_id });
+	assert.deepEqual(v4After.uncertainty, [], v4After.uncertainty.join("; "));
+	assert.equal(v4After.capacity.factory_slot, "free");
+	assert.equal(v4After.capacity.checkout_slot, "free");
+	assert.equal(v4After.head_status.input_id, in4Next.input_id);
+	assert.equal(v4After.head_status.eligible, true);
+	const rec4 = f4.open()({ action: "receipt", factory_id: fac4.factory_id, reference: "ec-1" });
+	assert.equal(rec4.disposition, "discarded");
+	assert.equal(rec4.runs?.length, 2, "earlier settled run and failed launch records both stay intact");
+});

@@ -8,6 +8,7 @@ import { listProposalRows, proposalView } from "../bootstrap/constraint-proposal
 import {
 	evaluateDiscardedNonReleaseStructure,
 	evaluateTerminallySupersededStructure,
+	isDiscardedNonReleaseTail,
 	PROVEN_NON_RELEASE_ERROR,
 	readAndValidateManagedManifest,
 	resolveCheckoutIdentity,
@@ -671,7 +672,7 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 			}));
 		const inputAttempts = attempts.filter(item => item.factory_id === factory.factory_id && item.input_id === attempt.input_id);
 		const tailAttempt = inputAttempts[inputAttempts.length - 1];
-		const hasDiscardedTail = Boolean(tailAttempt && discardedNonReleaseAttemptIds?.has(tailAttempt.attempt_id));
+		const hasDiscardedTail = isDiscardedNonReleaseTail(tailAttempt, inputRow.disposition, discardedNonReleaseAttemptIds);
 		const inputHasRestartLink = Boolean(
 			restartedLinks
 			&& inputAttempts.some(item => item.state === "settled" && restartedLinks.has(item.attempt_id)),
@@ -720,10 +721,11 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 		return res.matched && res.ok;
 	};
 	const isBaseDiscardedNonRelease = (attempt: AttemptSummary): boolean => {
-		if (!discardedNonReleaseAttemptIds || discardedNonReleaseAttemptIds.size === 0) return false;
-		const expectedKey = attemptCheckoutKeys?.get(attempt.attempt_id);
 		const inputRow = inputById.get(attempt.input_id);
-		if (!expectedKey || !inputRow) return false;
+		if (!inputRow) return false;
+		if ((!discardedNonReleaseAttemptIds || discardedNonReleaseAttemptIds.size === 0) && inputRow.disposition !== "discarded") return false;
+		const expectedKey = attemptCheckoutKeys?.get(attempt.attempt_id);
+		if (!expectedKey) return false;
 		if (!attemptTokenDigests?.has(attempt.attempt_id) || !attemptNonceDigests?.has(attempt.attempt_id)) return false;
 		const attemptTokenDigest = attemptTokenDigests.get(attempt.attempt_id);
 		const attemptNonceDigest = attemptNonceDigests.get(attempt.attempt_id);

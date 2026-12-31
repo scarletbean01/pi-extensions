@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
 	buildInputRow,
@@ -14,6 +16,7 @@ import {
 	type StoredState,
 } from "../bootstrap/factory-records.ts";
 import { inTransaction } from "../bootstrap/factory-requests.ts";
+import { pathEntryExists, readRegularJsonNoSymlink } from "../bootstrap/session-store.ts";
 import { authorityMatches, requireAuthority, type ManagerAuthority } from "./authority.ts";
 import {
 	hasConsistentUnreleasedHoldBinding,
@@ -33,6 +36,7 @@ import {
 	isFactoryStopped,
 	loadFactoryVersionCatalog,
 	isReplacedDiscardedRestart,
+	openPreflightConnection,
 	openWritableDb,
 	openWritableWithCoord,
 	requireVerifiedManager,
@@ -62,6 +66,7 @@ import {
 	type NonReleaseEvidenceReader,
 	type PendingRestartView,
 } from "./storage.ts";
+import { sanitizeOperatorText } from "./viewer/sanitize.ts";
 
 export const MAX_BRIEF_BYTES = 16 * 1024;
 export const MAX_QUEUED_INPUTS = 32;
@@ -83,8 +88,15 @@ export type DiscardTarget = Readonly<{
 	queue_position_kind: "waiting" | "acceptance";
 	bound_version: string;
 	consequences: string;
-	discard_kind?: "queued_input" | "pending_restart";
+	discard_kind?: "queued_input" | "pending_restart" | "failed_launch";
 	pending_restart?: PendingRestartView;
+	failed_attempt?: Readonly<{
+		attempt_id: string;
+		task_id: string;
+		request_id: string;
+		state: "proven_not_released";
+		cause?: string;
+	}>;
 }>;
 
 export type DiscardInput = {
@@ -295,6 +307,70 @@ export function submitInput(ctx: AdmissionContext, request: Submit): InputReceip
 	}
 }
 
+function readFailedLaunchCause(
+	attempt: { task_id: string; canonical_checkout: string },
+	canonicalDb: string,
+	canonicalCoord: string,
+): string | undefined {
+	try {
+		const abortPath = join(attempt.canonical_checkout, ".pi", "agent-sessions", attempt.task_id, "abort.json");
+		if (!pathEntryExists(abortPath)) return undefined;
+		const abort = readRegularJsonNoSymlink<{ error?: unknown }>(abortPath, "abort.json");
+		if (typeof abort.error !== "string" || !abort.error.trim()) return undefined;
+		const cleaned = sanitizeOperatorText(abort.error.trim(), 200, [canonicalDb, canonicalCoord, attempt.canonical_checkout, homedir(), tmpdir()]);
+		return cleaned.length > 0 ? cleaned : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function verifyFailedLaunchDiscardEvidence(params: {
+	db: DatabaseSync;
+	factoryId: string;
+	factoryName: string;
+	inputId: string;
+	row: StoredInput;
+	priorRaw: StoredAttempt;
+	prior: ReturnType<typeof verifyAttemptRow>;
+	canonicalDb: string;
+	canonicalCoord: string;
+	bootstrap: NonReleaseEvidenceReader;
+}): StoredAttempt[] {
+	const { db, factoryId, factoryName, inputId, row, priorRaw, prior, canonicalDb, canonicalCoord, bootstrap } = params;
+	const fHold = selectFactoryHold(db, factoryId);
+	const cHold = selectCheckoutHold(db, prior.canonical_checkout);
+	const mRun = selectManagedRunByTaskId(db, prior.task_id);
+	if (
+		prior.state !== "proven_not_released"
+		|| prior.release_authorized
+		|| !hasConsistentUnreleasedHoldBinding({
+			attempt: priorRaw,
+			input: row,
+			fHold,
+			cHold,
+			mRun,
+			factoryId,
+			factoryName,
+			canonicalDb,
+			expectedHoldState: "failed_before_release",
+		})
+	) {
+		throw new Error("Discard refused: exact durable holds for the proven non-release attempt are missing or contradictory");
+	}
+	const nonReleaseRows = db.prepare(
+		`SELECT attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state,
+			release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest
+		FROM factory_attempts WHERE factory_id = ? AND input_id = ? AND state = 'proven_not_released' ORDER BY created_at ASC, rowid ASC`,
+	).all(factoryId, inputId).map(decodeStoredAttemptRow);
+	for (const attRaw of nonReleaseRows) {
+		verifyHistoricalNonReleaseRun(attRaw, factoryId, factoryName, canonicalDb, canonicalCoord, bootstrap);
+	}
+	if (!nonReleaseRows.some(attRaw => attRaw.attempt_id === prior.attempt_id)) {
+		verifyHistoricalNonReleaseRun(priorRaw, factoryId, factoryName, canonicalDb, canonicalCoord, bootstrap);
+	}
+	return nonReleaseRows;
+}
+
 export async function discardInput(ctx: AdmissionContext, request: DiscardInput): Promise<InputReceipt | undefined> {
 	const { path } = ctx;
 	if (typeof request.confirm !== "function") throw new Error("Discard requires direct human confirmation, not a confirmed flag");
@@ -302,7 +378,12 @@ export async function discardInput(ctx: AdmissionContext, request: DiscardInput)
 	const inputId = validateToken(request.input_id, "input_id");
 	request.assertAuthority?.();
 	const auth = requireAuthority(request.authority);
-	const readTargetRow = (db: DatabaseSync): { row: StoredInput; receipt: InputReceipt; pendingRestart?: StoredRestart } => {
+	const readTargetRow = (db: DatabaseSync): {
+		row: StoredInput;
+		receipt: InputReceipt;
+		pendingRestart?: StoredRestart;
+		failedAttempt?: { raw: StoredAttempt; attempt: ReturnType<typeof verifyAttemptRow> };
+	} => {
 		const raw = db.prepare("SELECT input_id, factory_id, reference, queue_position, bound_version, disposition, brief, brief_bytes, brief_digest, accepted_at, record_digest FROM factory_inputs WHERE input_id = ? AND factory_id = ?").get(inputId, factoryId);
 		if (!raw) throw new Error("Discard input not found");
 		const row = decodeStoredInputRow(raw);
@@ -316,16 +397,36 @@ export async function discardInput(ctx: AdmissionContext, request: DiscardInput)
 		if (receipt.disposition === "launching") {
 			const dbVersion = schemaVersion(db);
 			const pendingRestart = selectPendingRestartForInput(db, factoryId, inputId, dbVersion);
-			if (pendingRestart && pendingRestart.trigger === "launch_not_released") {
+			if (pendingRestart) {
+				if (pendingRestart.trigger === "launch_not_released") {
+					const priorRaw = db.prepare(
+						`SELECT attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state,
+							release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest
+						FROM factory_attempts WHERE attempt_id = ?`,
+					).get(pendingRestart.from_attempt_id) as StoredAttempt | undefined;
+					if (priorRaw) {
+						const prior = verifyAttemptRow(priorRaw);
+						if (prior.state === "proven_not_released" && !prior.release_authorized && prior.factory_id === factoryId && prior.input_id === inputId) {
+							return { row, receipt, pendingRestart };
+						}
+					}
+				}
+			} else if (dbVersion >= 4) {
 				const priorRaw = db.prepare(
 					`SELECT attempt_id, factory_id, input_id, bound_version, request_id, task_id, canonical_checkout, checkout_key, state,
 						release_authorized, release_authorized_at, release_token_digest, release_nonce_digest, error, created_at, updated_at, record_digest
-					FROM factory_attempts WHERE attempt_id = ?`,
-				).get(pendingRestart.from_attempt_id) as StoredAttempt | undefined;
+					FROM factory_attempts WHERE factory_id = ? AND input_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+				).get(factoryId, inputId) as StoredAttempt | undefined;
 				if (priorRaw) {
 					const prior = verifyAttemptRow(priorRaw);
-					if (prior.state === "proven_not_released" && !prior.release_authorized && prior.factory_id === factoryId && prior.input_id === inputId) {
-						return { row, receipt, pendingRestart };
+					if (
+						prior.state === "proven_not_released"
+						&& !prior.release_authorized
+						&& prior.factory_id === factoryId
+						&& prior.input_id === inputId
+						&& prior.bound_version === receipt.bound_version
+					) {
+						return { row, receipt, failedAttempt: { raw: priorRaw, attempt: prior } };
 					}
 				}
 			}
@@ -334,22 +435,28 @@ export async function discardInput(ctx: AdmissionContext, request: DiscardInput)
 	};
 	let targetReceipt: InputReceipt;
 	let initialPendingRestart: StoredRestart | undefined;
+	let initialFailedAttempt: { raw: StoredAttempt; attempt: ReturnType<typeof verifyAttemptRow> } | undefined;
 	let initialHasEarlierSettled = false;
 	let target: DiscardTarget;
 	{
 		const db = openWritableDb(path, false);
 		if (!db) throw new Error(`Factory not found: ${factoryId}`);
 		let inReadTx = false;
+		let factoryName = "";
+		let targetRow!: StoredInput;
 		try {
 			db.exec("BEGIN");
 			inReadTx = true;
-			requireVerifiedManager(db, factoryId, auth, {
+			const { factoryRow } = requireVerifiedManager(db, factoryId, auth, {
 				assertAuthority: request.assertAuthority,
 				errorMessage: "Discard requires the current managing session authority",
 			});
+			factoryName = factoryRow.name;
 			const loaded = readTargetRow(db);
+			targetRow = loaded.row;
 			targetReceipt = loaded.receipt;
 			initialPendingRestart = loaded.pendingRestart;
+			initialFailedAttempt = loaded.failedAttempt;
 			let queuePosition = targetReceipt.queue_position;
 			let positionKind: "waiting" | "acceptance" = "acceptance";
 			let taskIdByAttempt: Map<string, string> | undefined;
@@ -388,6 +495,24 @@ export async function discardInput(ctx: AdmissionContext, request: DiscardInput)
 					pending_restart: pendingView,
 					consequences,
 				});
+			} else if (initialFailedAttempt) {
+				const att = initialFailedAttempt.attempt;
+				target = Object.freeze({
+					factory_id: factoryId,
+					input_id: inputId,
+					reference: targetReceipt.reference,
+					queue_position: queuePosition,
+					queue_position_kind: positionKind,
+					bound_version: targetReceipt.bound_version,
+					discard_kind: "failed_launch" as const,
+					failed_attempt: Object.freeze({
+						attempt_id: att.attempt_id,
+						task_id: att.task_id,
+						request_id: att.request_id,
+						state: "proven_not_released" as const,
+					}),
+					consequences: "",
+				});
 			} else {
 				target = Object.freeze({
 					factory_id: factoryId,
@@ -403,9 +528,105 @@ export async function discardInput(ctx: AdmissionContext, request: DiscardInput)
 			if (inReadTx) try { db.exec("ROLLBACK"); } catch { /* ignore */ }
 			db.close();
 		}
+		if (initialFailedAttempt) {
+			if (!ctx.coordPath || !ctx.bootstrap) {
+				throw new Error("Discarding a failed launch requires coordination storage and non-release evidence verification");
+			}
+			const { db: preflightDb, hasCoord } = openPreflightConnection(path, ctx.coordPath);
+			try {
+				if (!hasCoord) throw new Error("Factory coordination database is missing");
+				verifyCoordSchemaForRelease(preflightDb, ctx.coordPath);
+				const canonicalDb = realpathSync(path);
+				const canonicalCoord = realpathSync(ctx.coordPath);
+				verifyFailedLaunchDiscardEvidence({
+					db: preflightDb,
+					factoryId,
+					factoryName,
+					inputId,
+					row: targetRow,
+					priorRaw: initialFailedAttempt.raw,
+					prior: initialFailedAttempt.attempt,
+					canonicalDb,
+					canonicalCoord,
+					bootstrap: ctx.bootstrap,
+				});
+				const att = initialFailedAttempt.attempt;
+				const cause = readFailedLaunchCause(att, canonicalDb, canonicalCoord);
+				const causeSuffix = cause ? ` (${cause})` : "";
+				target = Object.freeze({
+					...target,
+					failed_attempt: Object.freeze({
+						attempt_id: att.attempt_id,
+						task_id: att.task_id,
+						request_id: att.request_id,
+						state: "proven_not_released" as const,
+						...(cause ? { cause } : {}),
+					}),
+					consequences: `Discard failed launch ${att.task_id} (attempt ${att.attempt_id})${causeSuffix}, proven never to have released. Both capacity holds are released, this input will not run and is retained as discarded, earlier records stay intact, and the queue moves on.`,
+				});
+			} finally {
+				try { preflightDb.exec("ROLLBACK"); } catch { /* ignore */ }
+				preflightDb.close();
+			}
+		}
 	}
 	if (!(await request.confirm(target))) return undefined;
 	request.assertAuthority?.();
+	if (initialFailedAttempt) {
+		if (!ctx.coordPath || !ctx.bootstrap) {
+			throw new Error("Discarding a failed launch requires coordination storage and non-release evidence verification");
+		}
+		const db = openWritableWithCoord(path, ctx.coordPath);
+		try {
+			return inTransaction(db, () => {
+				verifyCoordSchemaForRelease(db, ctx.coordPath!);
+				const { factoryRow } = requireVerifiedManager(db, factoryId, auth, {
+					assertAuthority: request.assertAuthority,
+					errorMessage: "Discard requires the current managing session authority",
+				});
+				const { row, receipt: current, pendingRestart, failedAttempt } = readTargetRow(db);
+				if (
+					current.input_id !== target.input_id
+					|| current.queue_position !== targetReceipt.queue_position
+					|| current.bound_version !== target.bound_version
+					|| current.disposition !== targetReceipt.disposition
+					|| pendingRestart !== undefined
+					|| !failedAttempt
+					|| failedAttempt.attempt.attempt_id !== initialFailedAttempt.attempt.attempt_id
+					|| failedAttempt.attempt.task_id !== initialFailedAttempt.attempt.task_id
+					|| failedAttempt.attempt.request_id !== initialFailedAttempt.attempt.request_id
+					|| failedAttempt.attempt.bound_version !== initialFailedAttempt.attempt.bound_version
+				) {
+					throw new Error("Discard target changed during confirmation; inspect again");
+				}
+				const nonReleaseRows = verifyFailedLaunchDiscardEvidence({
+					db,
+					factoryId,
+					factoryName: factoryRow.name,
+					inputId,
+					row,
+					priorRaw: failedAttempt.raw,
+					prior: failedAttempt.attempt,
+					canonicalDb: realpathSync(path),
+					canonicalCoord: realpathSync(ctx.coordPath!),
+					bootstrap: ctx.bootstrap!,
+				});
+				const nextInput = buildInputRow({ ...row, disposition: "discarded" });
+				const updated = db.prepare("UPDATE factory_inputs SET disposition = ?, record_digest = ? WHERE input_id = ? AND disposition = ?")
+					.run(nextInput.disposition, nextInput.record_digest, inputId, row.disposition);
+				if (Number(updated.changes) !== 1) {
+					throw new Error("Discard target changed during confirmation; inspect again");
+				}
+				db.prepare("DELETE FROM factory_holds WHERE factory_id = ? AND attempt_id = ?").run(factoryId, failedAttempt.attempt.attempt_id);
+				db.prepare("DELETE FROM coord.checkout_holds WHERE canonical_checkout = ? AND attempt_id = ?").run(failedAttempt.attempt.canonical_checkout, failedAttempt.attempt.attempt_id);
+				db.prepare("DELETE FROM coord.managed_runs WHERE task_id = ? AND attempt_id = ?").run(failedAttempt.attempt.task_id, failedAttempt.attempt.attempt_id);
+				for (const attRaw of nonReleaseRows) {
+					db.prepare("DELETE FROM coord.managed_runs WHERE task_id = ? AND attempt_id = ?").run(attRaw.task_id, attRaw.attempt_id);
+				}
+				return { ...current, disposition: "discarded" as const };
+			});
+		} finally { db.close(); }
+	}
 	if (initialPendingRestart?.trigger === "launch_not_released") {
 		if (!ctx.coordPath || !ctx.bootstrap) {
 			throw new Error("Discarding a pending non-release restart requires coordination storage and non-release evidence verification");
