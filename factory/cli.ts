@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { isInputFinal } from "../bootstrap/factory-records.ts";
 import { clipGraphText, renderGraph } from "../bootstrap/graph-view.ts";
 import { dirname, resolve } from "node:path";
@@ -57,6 +58,7 @@ import {
 	SERVICE_ENABLE_COMMAND,
 	SERVICE_INSTALL_COMMAND,
 } from "./service.ts";
+import { getFactoryViewerStatus, startFactoryViewer, stopFactoryViewer } from "./viewer-command.ts";
 import { createViewerReader } from "./viewer/server.ts";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -69,6 +71,7 @@ function usage(): string {
 		"  pi-factory status [<factory>] [--json] [--all]",
 		"  pi-factory monitor [<factory>] [--interval <seconds>] [--all]",
 		"  pi-factory serve [--service]",
+		"  pi-factory viewer [status | stop]",
 		"  pi-factory install [--yes]",
 		"  pi-factory uninstall [--yes]",
 		"  pi-factory apply <file> [--force] [--yes]",
@@ -429,6 +432,70 @@ function serveUsage(): string {
 		`  ${SERVICE_INSTALL_COMMAND}`,
 		`  ${SERVICE_ENABLE_COMMAND}`,
 	].join("\n");
+}
+
+async function runViewer(rest: string[]): Promise<number> {
+	const viewerUsage = "Usage: pi-factory viewer [status | stop]";
+	if (rest.length === 1 && (rest[0] === "--help" || rest[0] === "-h")) {
+		process.stdout.write(`${viewerUsage}\n`);
+		return DAEMON_EXIT_CODES.ok;
+	}
+	const home = homedir();
+	if (rest.length === 0) {
+		const storePath = resolveFactoryStatePath(process.env, home);
+		const started = await startFactoryViewer({
+			extensionDir: REPO_ROOT,
+			env: process.env,
+			home,
+			storePath,
+		});
+		const prefix = started.action === "reused"
+			? "Factory Viewer already running"
+			: started.staleReason
+				? `Cleared stale viewer record (${started.staleReason}). Factory Viewer started`
+				: "Factory Viewer started";
+		process.stdout.write(`${prefix}: ${started.record.url} (pid ${started.record.pid}, store ${started.record.store_path})\n`);
+		return DAEMON_EXIT_CODES.ok;
+	}
+	if (rest.length === 1 && rest[0] === "status") {
+		const storePath = resolveFactoryStatePath(process.env, home);
+		const status = await getFactoryViewerStatus({
+			extensionDir: REPO_ROOT,
+			env: process.env,
+			home,
+			storePath,
+		});
+		if (!status.running) {
+			process.stdout.write(`No Factory Viewer is running${status.staleReason ? ` (stale record: ${status.staleReason})` : ""}.\n`);
+			return DAEMON_EXIT_CODES.ok;
+		}
+		const mismatchNote = status.storeMatches
+			? ""
+			: `, differs from current store ${status.currentTarget.store_path}`;
+		if (status.state === "starting") {
+			process.stdout.write(`Factory Viewer starting: pid ${status.record.pid}, store ${status.record.store_path}${mismatchNote}\n`);
+			return DAEMON_EXIT_CODES.ok;
+		}
+		process.stdout.write(
+			`Factory Viewer running: ${status.record.url} (pid ${status.record.pid}, store ${status.record.store_path}${mismatchNote}${status.healthy ? "" : `, unhealthy: ${status.healthError ?? "check failed"}`})\n`,
+		);
+		return DAEMON_EXIT_CODES.ok;
+	}
+	if (rest.length === 1 && rest[0] === "stop") {
+		const stopped = await stopFactoryViewer({
+			extensionDir: REPO_ROOT,
+			env: process.env,
+			home,
+		});
+		process.stdout.write(
+			stopped.stopped
+				? `Factory Viewer stopped (pid ${stopped.pid}${stopped.url ? `, ${stopped.url}` : ""}${stopped.killedWithSigkill ? ", SIGKILL" : ""})\n`
+				: `${stopped.reason}\n`,
+		);
+		return DAEMON_EXIT_CODES.ok;
+	}
+	process.stderr.write(`Unexpected argument: ${rest.join(" ")}\n${viewerUsage}\n`);
+	return DAEMON_EXIT_CODES.usage;
 }
 
 async function runServe(rest: string[]): Promise<number> {
@@ -1253,6 +1320,7 @@ async function main(argv: string[]): Promise<number> {
 		return runMonitor(resolveFactoryStatePath(process.env), options);
 	}
 	if (subcommand === "status") return runStatus(rest);
+	if (subcommand === "viewer") return runViewer(rest);
 	if (subcommand === "serve") return runServe(rest);
 	if (subcommand === "install" || subcommand === "uninstall") return runServiceChange(subcommand, rest);
 	if (subcommand === "apply") return runApply(rest);

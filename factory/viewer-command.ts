@@ -624,7 +624,7 @@ export async function startFactoryViewer(options: ViewerCommandOptions, deps?: V
 			const diffs = describeTargetDiff(inspected.record, target);
 			if (diffs.length > 0) {
 				throw new Error(
-					`A Factory Viewer is already running for store ${inspected.record.store_path} (${inspected.record.url}; differs on ${diffs.join(", ")}); run /factory viewer stop first`,
+					`A Factory Viewer is already running for store ${inspected.record.store_path} (${inspected.record.url}; differs on ${diffs.join(", ")}); run pi-factory viewer stop or /factory viewer stop first`,
 				);
 			}
 			const health = await probeViewerHealth(inspected.record.url);
@@ -633,7 +633,7 @@ export async function startFactoryViewer(options: ViewerCommandOptions, deps?: V
 			}
 			const recheck = inspectRecordedViewer(recordPath, cliPath, deps);
 			if (recheck.status === "alive") {
-				throw new Error(`Recorded Factory Viewer (pid ${inspected.record.pid}) at ${inspected.record.url} is unresponsive (${health.error}); run /factory viewer stop first`);
+				throw new Error(`Recorded Factory Viewer (pid ${inspected.record.pid}) at ${inspected.record.url} is unresponsive (${health.error}); run pi-factory viewer stop or /factory viewer stop first`);
 			}
 			inspected = recheck;
 		}

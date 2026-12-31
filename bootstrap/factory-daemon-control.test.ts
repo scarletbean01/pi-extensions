@@ -154,6 +154,11 @@ test("daemon mode opens a user-only control socket and status reports daemon run
 	assert.equal(upJson.daemon?.socket_path, daemon.socketPath);
 	assert.equal(upJson.daemon?.running && upJson.daemon.pid! > 0, true);
 
+	const viewerStatus = runCli(["viewer", "status"], env);
+	assert.equal(viewerStatus.status, 0, `stderr: ${viewerStatus.stderr}`);
+	assert.match(viewerStatus.stdout, /No Factory Viewer is running/);
+	assert.equal(existsSync(join(env.PI_CODING_AGENT_DIR!, "factory-viewer.json")), false, "serve must not start a viewer");
+
 	await daemon.stop();
 	const afterStop = JSON.parse(runCli(["status", "--json"], env).stdout) as { daemon?: { running: boolean } };
 	assert.equal(afterStop.daemon?.running, false);

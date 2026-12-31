@@ -992,6 +992,7 @@ test("/factory viewer refuses reuse on store/coordination/sessions mismatch and 
 			assert.match(err.message, /already running for store/i);
 			assert.ok(err.message.includes(recA.store_path), "mismatch error must name running store");
 			assert.ok(err.message.includes(recA.url!), "mismatch error must show running URL");
+			assert.match(err.message, /pi-factory viewer stop/);
 			assert.match(err.message, /\/factory viewer stop/);
 			return true;
 		},
@@ -1285,6 +1286,7 @@ test("/factory viewer refuses to reuse alive but unresponsive viewer within boun
 		() => startFactoryViewer({ extensionDir: unresponsiveExt, env: process.env, home: fx.home }),
 		(err: Error) => {
 			assert.match(err.message, /unresponsive/i);
+			assert.match(err.message, /pi-factory viewer stop/);
 			assert.match(err.message, /\/factory viewer stop/);
 			return true;
 		},
@@ -1540,5 +1542,155 @@ test("/factory viewer startup diagnostics report immediate exit code/stderr with
 		},
 	);
 	assert.equal(existsSync(fx.recordPath), false);
+	assert.deepEqual(listViewerCliPids(fx.root).filter(p => !beforePids.has(p)), []);
+});
+
+test("pi-factory viewer manages detached viewer, shares store and runtime record with /factory viewer, respects FACTORY_VIEWER_PORT, never opens browser, and reports usage", async t => {
+	const fx = setupFixture(t, { separateDirs: true });
+	const beforePids = new Set(listViewerCliPids(fx.root));
+	const piFactoryBin = join(repoRoot, "pi-factory");
+	const browserBinDir = join(fx.root, "browser-bin");
+	const browserMarker = join(fx.root, "browser-opened.txt");
+	mkdirSync(browserBinDir, { recursive: true });
+	for (const cmd of ["xdg-open", "open", "sensible-browser"]) {
+		const shim = join(browserBinDir, cmd);
+		writeFileSync(shim, `#!/bin/sh\necho "${cmd} $*" >> "${browserMarker}"\nexit 0\n`);
+		chmodSync(shim, 0o755);
+	}
+	const cliEnv: NodeJS.ProcessEnv = {
+		PATH: `${browserBinDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+		HOME: fx.home,
+		XDG_DATA_HOME: join(fx.root, "xdg"),
+		PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+		PI_FACTORY_STATE_DIR: process.env.PI_FACTORY_STATE_DIR,
+		PI_BOOTSTRAP_STATE_DIR: process.env.PI_BOOTSTRAP_STATE_DIR,
+		PI_FACTORY_COORDINATION_DIR: process.env.PI_FACTORY_COORDINATION_DIR,
+	};
+	const runCli = (args: string[], env: NodeJS.ProcessEnv = cliEnv) => spawnSync(piFactoryBin, args, {
+		encoding: "utf8",
+		env,
+		timeout: 30_000,
+	});
+	t.after(() => {
+		runCli(["viewer", "stop"]);
+	});
+
+	// Usage & help.
+	const topHelp = runCli(["--help"]);
+	assert.equal(topHelp.status, 0, topHelp.stderr);
+	assert.match(topHelp.stdout, /pi-factory viewer \[status \| stop\]/);
+
+	const viewerHelp = runCli(["viewer", "--help"]);
+	assert.equal(viewerHelp.status, 0, viewerHelp.stderr);
+	assert.match(viewerHelp.stdout, /Usage: pi-factory viewer \[status \| stop\]/);
+
+	for (const badArgs of [["viewer", "bogus"], ["viewer", "status", "extra"], ["viewer", "stop", "extra"]]) {
+		const bad = runCli(badArgs);
+		assert.equal(bad.status, 2, `expected usage exit code for ${badArgs.join(" ")}`);
+		assert.match(bad.stderr, /Usage: pi-factory viewer \[status \| stop\]/);
+	}
+
+	// Status when stopped.
+	const emptyStatus = runCli(["viewer", "status"]);
+	assert.equal(emptyStatus.status, 0, emptyStatus.stderr);
+	assert.match(emptyStatus.stdout, /No Factory Viewer is running/);
+
+	// Seed a factory so we prove the viewer serves the exact store pi-factory status reads.
+	seedManagedStoppedFactory(fx, "cli-viewer-fac");
+	const statusJson = runCli(["status", "--json"]);
+	assert.equal(statusJson.status, 0, statusJson.stderr);
+	const statusFactories = (JSON.parse(statusJson.stdout) as { factories: Array<{ name: string }> }).factories;
+	assert.ok(statusFactories.some(f => f.name === "cli-viewer-fac"));
+
+	// Start detached viewer via pi-factory viewer (no FACTORY_VIEWER_PORT -> ephemeral port).
+	const started = runCli(["viewer"]);
+	assert.equal(started.status, 0, started.stderr);
+	const urlMatch = /(http:\/\/127\.0\.0\.1:(\d+))/.exec(started.stdout);
+	assert.ok(urlMatch, `expected URL in stdout: ${started.stdout}`);
+	const url = urlMatch[1]!;
+	const rec = fx.readRecorded()!;
+	assert.equal(rec.state, "running");
+	assert.equal(rec.url, url);
+	assert.ok(rec.port && rec.port > 0);
+	fx.trackPid(rec.pid, rec.start_time);
+
+	// Viewer keeps serving after pi-factory returns, on the same store as pi-factory status.
+	const apiRes = await fetch(`${url}/api/factories`);
+	assert.equal(apiRes.status, 200);
+	const apiBody = await apiRes.json() as { factories: Array<{ name: string }> };
+	assert.ok(apiBody.factories.some(f => f.name === "cli-viewer-fac"));
+	assert.equal(existsSync(browserMarker), false, "viewer must not open a browser");
+
+	// Second start reuses the running viewer and prints the same URL.
+	const reused = runCli(["viewer"]);
+	assert.equal(reused.status, 0, reused.stderr);
+	assert.match(reused.stdout, /already running/i);
+	assert.ok(reused.stdout.includes(url), `expected reused URL ${url} in: ${reused.stdout}`);
+	assert.equal(fx.readRecorded()!.pid, rec.pid);
+
+	// pi-factory viewer status sees the running viewer and URL.
+	const cliStatus = runCli(["viewer", "status"]);
+	assert.equal(cliStatus.status, 0, cliStatus.stderr);
+	assert.match(cliStatus.stdout, /Factory Viewer running:/);
+	assert.ok(cliStatus.stdout.includes(url));
+
+	// /factory viewer status sees the exact same viewer with no store mismatch.
+	const { ctx, notifications } = fx.makeCtx();
+	await fx.factoryCmd.handler("viewer status", ctx);
+	assert.equal(notifications.at(-1)?.[1], "info");
+	assert.ok(notifications.at(-1)![0].includes(url), `/factory viewer status must show ${url}: ${notifications.at(-1)![0]}`);
+	assert.doesNotMatch(notifications.at(-1)![0], /differs/i);
+
+	// Store mismatch error from CLI names both pi-factory viewer stop and /factory viewer stop.
+	const otherStateDir = join(fx.root, "other-state");
+	mkdirSync(otherStateDir, { recursive: true });
+	const mismatch = runCli(["viewer"], { ...cliEnv, PI_FACTORY_STATE_DIR: otherStateDir });
+	assert.notEqual(mismatch.status, 0);
+	assert.match(mismatch.stderr, /pi-factory viewer stop/);
+	assert.match(mismatch.stderr, /\/factory viewer stop/);
+
+	// Empty FACTORY_STATE_PATH fails closed for start/status (matching pi-factory status), but stop still works.
+	const emptyPathStatus = runCli(["viewer", "status"], { ...cliEnv, FACTORY_STATE_PATH: "" });
+	assert.notEqual(emptyPathStatus.status, 0);
+	assert.match(emptyPathStatus.stderr, /FACTORY_STATE_PATH cannot be empty/);
+
+	// Stop via pi-factory viewer stop.
+	const stopped = runCli(["viewer", "stop"], { ...cliEnv, FACTORY_STATE_PATH: "" });
+	assert.equal(stopped.status, 0, stopped.stderr);
+	assert.match(stopped.stdout, /Factory Viewer stopped/);
+	await assertPidDead(rec.pid);
+	assert.equal(existsSync(fx.recordPath), false);
+
+	// Status reports stopped again.
+	const afterStop = runCli(["viewer", "status"]);
+	assert.equal(afterStop.status, 0, afterStop.stderr);
+	assert.match(afterStop.stdout, /No Factory Viewer is running/);
+
+	// Explicit FACTORY_VIEWER_PORT is honored when set.
+	const probe = createServer();
+	await new Promise<void>(resolveListen => probe.listen(0, "127.0.0.1", () => resolveListen()));
+	const chosenPort = (probe.address() as { port: number }).port;
+	await new Promise<void>(resolveClose => probe.close(() => resolveClose()));
+
+	const fixedStart = runCli(["viewer"], { ...cliEnv, FACTORY_VIEWER_PORT: String(chosenPort) });
+	assert.equal(fixedStart.status, 0, fixedStart.stderr);
+	assert.ok(fixedStart.stdout.includes(`http://127.0.0.1:${chosenPort}`), `expected port ${chosenPort} in: ${fixedStart.stdout}`);
+	const fixedRec = fx.readRecorded()!;
+	fx.trackPid(fixedRec.pid, fixedRec.start_time);
+	assert.equal(fixedRec.port, chosenPort);
+
+	const fixedStop = runCli(["viewer", "stop"]);
+	assert.equal(fixedStop.status, 0, fixedStop.stderr);
+	await assertPidDead(fixedRec.pid);
+
+	// Verify /factory viewer can still stop a viewer started by pi-factory viewer.
+	const cliStarted2 = runCli(["viewer"]);
+	assert.equal(cliStarted2.status, 0, cliStarted2.stderr);
+	const rec2 = fx.readRecorded()!;
+	fx.trackPid(rec2.pid, rec2.start_time);
+	await fx.factoryCmd.handler("viewer stop", ctx);
+	await assertPidDead(rec2.pid);
+
+	assert.equal(existsSync(browserMarker), false, "viewer must never open a browser");
 	assert.deepEqual(listViewerCliPids(fx.root).filter(p => !beforePids.has(p)), []);
 });
