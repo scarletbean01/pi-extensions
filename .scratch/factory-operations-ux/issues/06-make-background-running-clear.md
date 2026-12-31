@@ -4,13 +4,21 @@
 
 **Blocked by:** None (can start immediately).
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Once ready, `serve` prints a message with its own process ID and the service commands.
-- [ ] The `serve` help shows the service commands and describes `--service`.
-- [ ] The process ID that `status` prints is that of `serve`, so killing it stops the daemon.
-- [ ] A hang-up signal stops `serve` the way interrupt and termination do: the supervised Pi process exits, and no lock or socket is left behind.
-- [ ] With the daemon down and no unit installed, `status` shows the install command.
-- [ ] With the daemon down and the unit installed, `status` shows the command that enables and starts it.
-- [ ] `status --json` output stays valid JSON.
-- [ ] The operating guide says that `nohup` does not keep `serve` running and that the service is the supported way.
+- [x] Once ready, `serve` prints a message with its own process ID and the service commands.
+- [x] The `serve` help shows the service commands and describes `--service`.
+- [x] The process ID that `status` prints is that of `serve`, so killing it stops the daemon.
+- [x] A hang-up signal stops `serve` the way interrupt and termination do: the supervised Pi process exits, and no lock or socket is left behind.
+- [x] With the daemon down and no unit installed, `status` shows the install command.
+- [x] With the daemon down and the unit installed, `status` shows the command that enables and starts it.
+- [x] `status --json` output stays valid JSON.
+- [x] The operating guide says that `nohup` does not keep `serve` running and that the service is the supported way.
+
+## Evidence
+
+Review 1 CLEAN; final commit `5769354d7bd3c2940dd94b3d137439552d9aea79`. Deterministic 3169 passed, 0 failed, 5 skipped; strict typecheck and `git diff --check` passed.
+
+## Follow-ups
+
+Record the service-mode ready-message issue in `BUGS.md` later. Real systemd start, terminal emulator/Herdr close, and opt-in live tests were not verified.
