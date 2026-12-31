@@ -39,9 +39,11 @@ import {
 	type StatusListResult,
 	stripTerminalControl,
 } from "./status.ts";
+import { changeService, describeServiceChange } from "./service.ts";
 import { createViewerReader } from "./viewer/server.ts";
 
-const BOOTSTRAP_EXTENSION_PATH = resolve(dirname(fileURLToPath(import.meta.url)), "..", "bootstrap.ts");
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const BOOTSTRAP_EXTENSION_PATH = resolve(REPO_ROOT, "bootstrap.ts");
 const MAX_CONFIRM_REPROMPTS = 5;
 
 function usage(): string {
@@ -50,6 +52,8 @@ function usage(): string {
 		"  pi-factory status [<factory>] [--json] [--all]",
 		"  pi-factory monitor [<factory>] [--interval <seconds>] [--all]",
 		"  pi-factory serve",
+		"  pi-factory install [--yes]",
+		"  pi-factory uninstall [--yes]",
 		"  pi-factory apply <file> [--force] [--yes]",
 		"  pi-factory add <factory> [--yes]",
 		"  pi-factory remove <factory> [--yes]",
@@ -361,24 +365,60 @@ async function runTargetConfirmedCommand(action: "add" | "remove" | "stop" | "ca
 	return runConfirmedDaemonCommand(action, [target], yes);
 }
 
+async function runServiceChange(action: "install" | "uninstall", args: string[]): Promise<number> {
+	const help = `Usage: pi-factory ${action} [--yes]`;
+	let parsed;
+	try {
+		parsed = parseArgs({ args, options: { help: { type: "boolean", short: "h" }, yes: { type: "boolean", short: "y" } }, allowPositionals: false });
+	} catch (error) {
+		process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n${help}\n`);
+		return DAEMON_EXIT_CODES.usage;
+	}
+	if (parsed.values.help) {
+		process.stdout.write(`${help}\n`);
+		return DAEMON_EXIT_CODES.ok;
+	}
+	if (isBootstrapWorkerSession(process.env)) {
+		process.stderr.write(`Refusing to run changing command "${action}" from inside a Bootstrap worker session.\n`);
+		return DAEMON_EXIT_CODES.error;
+	}
+	if (!parsed.values.yes) {
+		const message = safeCommandText(describeServiceChange(action, process.env));
+		if (!process.stdin.isTTY || !process.stderr.isTTY) {
+			process.stderr.write(`${message}\nConfirmation required in non-interactive mode; re-run with --yes to confirm.\n`);
+			return DAEMON_EXIT_CODES.usage;
+		}
+		if (!await promptConfirmation({ title: "Pi Factory service", message })) {
+			process.stderr.write("Cancelled; nothing changed.\n");
+			return DAEMON_EXIT_CODES.error;
+		}
+	}
+	process.stdout.write(`${safeCommandText(changeService(action, resolve(REPO_ROOT, "pi-factory"), process.env))}\n`);
+	return DAEMON_EXIT_CODES.ok;
+}
+
 async function runServe(rest: string[]): Promise<number> {
-	for (const arg of rest) {
-		if (arg === "--help" || arg === "-h") {
+	const service = rest.length === 1 && rest[0] === "--service";
+	if (rest.length && !service) {
+		if (rest[0] === "--help" || rest[0] === "-h") {
 			process.stdout.write(`${usage()}\n`);
 			return DAEMON_EXIT_CODES.ok;
 		}
-		process.stderr.write(`Unexpected argument: ${arg}\n${usage()}\n`);
+		process.stderr.write(`Unexpected argument: ${rest[0]}\n${usage()}\n`);
 		return DAEMON_EXIT_CODES.usage;
 	}
 	if (isBootstrapWorkerSession(process.env)) {
 		process.stderr.write("Refusing to start factory daemon from inside a Bootstrap worker session.\n");
 		return DAEMON_EXIT_CODES.error;
 	}
-	return runDaemonServe({
-		env: process.env,
-		cwd: process.cwd(),
-		bootstrapPath: BOOTSTRAP_EXTENSION_PATH,
-	});
+	const env = { ...process.env };
+	if (service) {
+		// The optional EnvironmentFile and the user manager's environment may contain
+		// interactive Host context. The service must always create its runs through hc.
+		env.PI_BOOTSTRAP_HOST = "hc";
+		for (const key of ["HC_TERMINAL_ID", "HERDR_ENV", "HERDR_PANE_ID", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID", "HERDR_SOCKET_PATH"]) delete env[key];
+	}
+	return runDaemonServe({ env, cwd: process.cwd(), bootstrapPath: BOOTSTRAP_EXTENSION_PATH });
 }
 
 interface MonitorOptions {
@@ -1089,6 +1129,7 @@ async function main(argv: string[]): Promise<number> {
 	}
 	if (subcommand === "status") return runStatus(rest);
 	if (subcommand === "serve") return runServe(rest);
+	if (subcommand === "install" || subcommand === "uninstall") return runServiceChange(subcommand, rest);
 	if (subcommand === "apply") return runApply(rest);
 	if (subcommand === "add") return runAdd(rest);
 	if (subcommand === "remove") return runRemove(rest);

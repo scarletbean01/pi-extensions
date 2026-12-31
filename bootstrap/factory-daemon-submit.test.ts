@@ -114,12 +114,13 @@ async function startDaemon(
 	t: TestContext,
 	env: NodeJS.ProcessEnv,
 	cwd: string,
+	serveArgs: string[] = [],
 ): Promise<{ child: ChildProcess; socketPath: string; stdout: () => string; stderr: () => string; stop: () => Promise<void> }> {
 	const stateDir = env.PI_FACTORY_STATE_DIR!;
 	const socketPath = env.PI_FACTORY_DAEMON_SOCKET ?? join(stateDir, "daemon.sock");
 	let stdout = "";
 	let stderr = "";
-	const child = spawn(PI_FACTORY_BIN, ["serve"], {
+	const child = spawn(PI_FACTORY_BIN, ["serve", ...serveArgs], {
 		env,
 		cwd,
 		stdio: ["ignore", "pipe", "pipe"],
@@ -698,7 +699,7 @@ test("pi-factory submit accepts file or stdin unchanged, handles references idem
 	await daemon.stop();
 });
 
-test("command node factory launches and settles unattended via fake hc, status shows each step, watcher context stays isolated, and daemon logs notices", { timeout: 90_000 }, async t => {
+test("service-mode daemon launches and settles through fake hc despite inherited Herdr context, with isolated watcher context and daemon logs",  { timeout: 90_000 }, async t => {
 	const setup = setupFactoryEnv(t);
 	if (!gate(t, await probeCommand("pi", ["--version"], setup.env))) return;
 
@@ -723,7 +724,9 @@ test("command node factory launches and settles unattended via fake hc, status s
 		draft: commandDraft(setup.f.cwd, commandScript),
 		sessionModel,
 	});
-	const daemon = await startDaemon(t, setup.env, setup.daemonCwd);
+	const daemon = await startDaemon(t, {
+		...setup.env, PI_BOOTSTRAP_HOST: "herdr", HERDR_ENV: "1", HERDR_PANE_ID: "inherited-pane",
+	}, setup.daemonCwd, ["--service"]);
 
 	assert.equal(runCli(["add", "unattended-cmd", "--yes"], setup.env).status, 0);
 

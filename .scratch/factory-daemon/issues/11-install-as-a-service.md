@@ -4,12 +4,12 @@
 
 **Blocked by:** 02
 
-**Status:** ready-for-agent
+**Status:** ready-for-review
 
-- [ ] `install` links the executable into `~/.local/bin` and writes the user unit with absolute paths and an optional environment file.
-- [ ] The service launches nodes through `hc`. `serve` started by hand inside a Herdr pane can use Herdr.
-- [ ] `install` reports a missing `pi` or `hc`, and explains lingering and shell-only keys.
-- [ ] Running `install` again is safe. It does not overwrite a file it did not create.
-- [ ] `uninstall` removes the link and unit and leaves factory records.
-- [ ] Tests use a scratch home directory and do not touch the real user's systemd.
-- [ ] The notes record a manual check with real `hc` and systemd, or say that it has not been done.
+- [x] `install` links the executable into `~/.local/bin` and writes the user unit with absolute paths and an optional environment file.
+- [x] The service launches nodes through `hc`. `serve` started by hand inside a Herdr pane can use Herdr.
+- [x] `install` reports a missing `pi` or `hc`, and explains lingering and shell-only keys.
+- [x] Running `install` again is safe. It does not overwrite a file it did not create.
+- [x] `uninstall` removes the link and unit and leaves factory records.
+- [x] Tests use a scratch home directory and do not touch the real user's systemd.
+- [x] Manual check with real `hc` and the systemd user manager has not been performed. The generated unit passed offline verification, and the daemon launch test used real Pi and fake `hc`.
