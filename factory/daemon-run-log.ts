@@ -230,7 +230,13 @@ export function planDaemonRunLogLines(
 		});
 	}
 
-	if (active && deriveRunOutcome(active) === "needs_attention" && !store.hasNeedsYou(factoryId, active.attempt_id)) {
+	if (
+		active
+		&& active.release_authorized
+		&& active.state === "released"
+		&& deriveRunOutcome(active) === "needs_attention"
+		&& !store.hasNeedsYou(factoryId, active.attempt_id)
+	) {
 		lines.push({
 			kind: "needs_you",
 			attemptId: active.attempt_id,
@@ -253,11 +259,12 @@ export function classifyRunAttentionForDaemon(
 	if (item.kind !== "failed_run") {
 		return { isNeedsYou: false, suppress: false };
 	}
+	if (attempt && !attempt.release_authorized) {
+		return { isNeedsYou: false, suppress: false };
+	}
 	const attemptOutcome = attempt ? deriveRunOutcome(attempt) : null;
 	const settledOutcome = attempt?.settlement?.outcome;
-	const isNeedsYou = attemptOutcome === "needs_attention"
-		|| settledOutcome === "needs_attention"
-		|| item.reason === "run outcome is needs_attention";
+	const isNeedsYou = item.reason === "run outcome is needs_attention";
 	const isRunOutcomeAlert = isNeedsYou
 		|| (attemptOutcome !== null && item.reason === `run outcome is ${attemptOutcome}`)
 		|| (settledOutcome !== undefined && item.reason === `run outcome is ${settledOutcome}`);

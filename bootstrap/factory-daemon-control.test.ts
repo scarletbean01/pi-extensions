@@ -2228,6 +2228,22 @@ test("fake hc launch failure raises bounded scrubbed attention with retry comman
 	const expectedRetry = `pi-factory retry ${published.factory_id} ${submitted.input_id} ${failedAtt.attempt_id}`;
 	assert.equal(item.retryCommand, expectedRetry);
 
+	// Daemon log reports the failed launch with its cause and never logs it as needs-you.
+	await waitFor(
+		() => daemonStderr.split(/\r?\n/).some(
+			line => line.includes(`Failed run ${failedAtt.task_id}`) && line.includes("fake-hc-launch-boom"),
+		),
+		`daemon log missing Failed run line with launch cause for ${failedAtt.task_id}:\n${daemonStderr}`,
+		10_000,
+	);
+	assert.equal(
+		daemonStderr.split(/\r?\n/).some(
+			line => (line.includes(failedAtt.task_id) || line.includes(submitted.input_id)) && /\bneeds you\b/i.test(line),
+		),
+		false,
+		`failed launch must never be logged as needs you:\n${daemonStderr}`,
+	);
+
 	// 1 & 2. status text shows scrubbed cause and retry command.
 	const statusText = runCli(["status", "launch-fail-cli"], env);
 	assert.equal(statusText.status, 0, `status stderr: ${statusText.stderr}`);
