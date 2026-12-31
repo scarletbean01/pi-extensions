@@ -80,6 +80,12 @@ export interface DaemonTakeoverFailure {
 	reason: string;
 }
 
+export interface DaemonAdvanceError {
+	factory_id: string;
+	factory_name?: string;
+	reason: string;
+}
+
 export interface DaemonStatusInfo {
 	running: boolean;
 	socket_path: string;
@@ -87,6 +93,7 @@ export interface DaemonStatusInfo {
 	error?: string;
 	starting?: boolean;
 	takeover_failures?: DaemonTakeoverFailure[];
+	advance_errors?: DaemonAdvanceError[];
 }
 
 export class DaemonDownError extends Error {
@@ -344,6 +351,30 @@ function parseTakeoverFailures(raw: unknown): DaemonTakeoverFailure[] | undefine
 	return parsed.length > 0 ? parsed : undefined;
 }
 
+function parseAdvanceErrors(raw: unknown): DaemonAdvanceError[] | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const parsed: DaemonAdvanceError[] = [];
+	for (const entry of raw) {
+		if (!entry || typeof entry !== "object") continue;
+		const factory_id = typeof (entry as { factory_id?: unknown }).factory_id === "string" && (entry as { factory_id: string }).factory_id.trim()
+			? (entry as { factory_id: string }).factory_id
+			: undefined;
+		const reason = typeof (entry as { reason?: unknown }).reason === "string" && (entry as { reason: string }).reason.trim()
+			? (entry as { reason: string }).reason
+			: undefined;
+		if (!factory_id || !reason) continue;
+		const factory_name = typeof (entry as { factory_name?: unknown }).factory_name === "string" && (entry as { factory_name: string }).factory_name.trim()
+			? (entry as { factory_name: string }).factory_name
+			: undefined;
+		parsed.push({
+			factory_id,
+			...(factory_name ? { factory_name } : {}),
+			reason,
+		});
+	}
+	return parsed.length > 0 ? parsed : undefined;
+}
+
 export async function probeDaemon(socketPath: string, timeoutMs = DEFAULT_PROBE_TIMEOUT_MS, signal?: AbortSignal): Promise<DaemonStatusInfo> {
 	try {
 		const res = await sendDaemonRequest(socketPath, { action: "ping" }, timeoutMs, signal);
@@ -359,12 +390,16 @@ export async function probeDaemon(socketPath: string, timeoutMs = DEFAULT_PROBE_
 		const takeoverFailures = res.data && typeof res.data === "object"
 			? parseTakeoverFailures((res.data as { takeover_failures?: unknown }).takeover_failures)
 			: undefined;
+		const advanceErrors = res.data && typeof res.data === "object"
+			? parseAdvanceErrors((res.data as { advance_errors?: unknown }).advance_errors)
+			: undefined;
 		return {
 			running: true,
 			socket_path: socketPath,
 			...(pid !== undefined ? { pid } : {}),
 			...(starting ? { starting: true } : {}),
 			...(takeoverFailures ? { takeover_failures: takeoverFailures } : {}),
+			...(advanceErrors ? { advance_errors: advanceErrors } : {}),
 		};
 	} catch (error) {
 		if (error instanceof DaemonDownError) {

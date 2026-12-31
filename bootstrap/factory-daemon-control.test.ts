@@ -2411,3 +2411,230 @@ test("exhausted command review loop shows needs you with printed respond command
 
 	await stopDaemon();
 });
+
+test("fake hc preflight failure reports bounded scrubbed advance error in status, monitor, and --json, scoped to factory, cleared on advance or daemon down", { timeout: 120_000 }, async t => {
+	const root = mkdtempSync(join(tmpdir(), "pi-fd-preflight-fail-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const checkout = join(root, "checkout");
+	mkdirSync(checkout, { recursive: true });
+	const fakeHc = setupFakeHcOnPath(root);
+	t.after(() => fakeHc.cleanup());
+
+	// Put a shim ahead of fake hc so `hc server status` (preflight) fails while fail-flag exists.
+	const shimBin = join(root, "hc-shim-bin");
+	mkdirSync(shimBin, { recursive: true });
+	const failFlag = join(root, "fail-hc-preflight");
+	const secret = "sk-preflightsecretvalue1234567890";
+	const leakedPath = join(checkout, "secret-dir", "preflight.log");
+	const padding = "y".repeat(600);
+	const rawCause = `fake-hc-preflight-boom ${leakedPath} API_KEY=${secret}\x1b[31m ${padding}`;
+	const shimHc = join(shimBin, "hc");
+	writeFileSync(
+		shimHc,
+		`#!/bin/sh\nif [ "$1" = "server" ] && [ "$2" = "status" ] && [ -f ${JSON.stringify(failFlag)} ]; then\n  cat ${JSON.stringify(failFlag)} >&2\n  exit 1\nfi\nexec ${JSON.stringify(fakeHc.executablePath)} "$@"\n`,
+		"utf8",
+	);
+	chmodSync(shimHc, 0o755);
+
+	const env = makeDaemonEnv(root, {
+		PATH: `${shimBin}:${fakeHc.binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+		HERDR_ENV: undefined,
+		HERDR_PANE_ID: undefined,
+		HC_TERMINAL_ID: undefined,
+	});
+	if (!gate(t, await probeCommand("pi", ["--version"], env))) return;
+	if (!gate(t, await probeCommand("python3", ["--version"], env))) return;
+
+	const statePath = join(env.PI_FACTORY_STATE_DIR!, "factories.sqlite");
+	const coordPath = join(env.PI_FACTORY_COORDINATION_DIR!, "factory-coordination.sqlite");
+	const runCountFile = join(root, "run-count.txt");
+	const emptySvc = serviceFixture(t).service;
+	const ops = factoryOperations(statePath, emptySvc, { coordinationPath: coordPath });
+	const errDraft = commandDraftForControl(
+		checkout,
+		`const fs = require("node:fs"); fs.appendFileSync(${JSON.stringify(runCountFile)}, "run\\n");`,
+	);
+	const okDraft = commandDraftForControl(checkout, `void 0;`);
+	const errFac = ops({ action: "publish", name: "err-fac", draft: errDraft, sessionModel });
+	const okFac = ops({ action: "publish", name: "ok-fac", draft: okDraft, sessionModel });
+
+	writeFileSync(join(env.PI_CODING_AGENT_DIR!, "trust.json"), JSON.stringify({ [checkout]: true }), "utf8");
+	const socketPath = join(env.PI_FACTORY_STATE_DIR!, "daemon.sock");
+	let daemonStderr = "";
+	let daemonChild: ReturnType<typeof spawn> | undefined;
+	const startDaemon = async () => {
+		daemonStderr = "";
+		daemonChild = spawn(PI_FACTORY_BIN, ["serve", "--service"], { env, cwd: checkout, stdio: ["ignore", "pipe", "pipe"] });
+		daemonChild.stderr?.on("data", chunk => { daemonStderr += chunk.toString(); });
+		await waitFor(() => existsSync(socketPath) || daemonChild?.exitCode !== null, `daemon did not start\nstderr: ${daemonStderr}`);
+		assert.equal(daemonChild.exitCode, null, `daemon exited early\nstderr: ${daemonStderr}`);
+	};
+	const stopDaemon = async () => {
+		const child = daemonChild;
+		if (!child || child.exitCode !== null || child.signalCode !== null) return;
+		child.kill("SIGTERM");
+		await new Promise<void>(resolveStop => {
+			const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* gone */ } }, 5_000);
+			timer.unref?.();
+			child.once("exit", () => { clearTimeout(timer); resolveStop(); });
+		});
+		daemonChild = undefined;
+	};
+	t.after(stopDaemon);
+
+	await startDaemon();
+	assert.equal(runCli(["add", "err-fac", "--yes"], env).status, 0);
+	assert.equal(runCli(["add", "ok-fac", "--yes"], env).status, 0);
+
+	// First input succeeds so err-fac has a prior SUCCEEDED run on screen.
+	const firstSubmit = runCli(["submit", "err-fac", "prev-ok-ref", "--json"], env, { input: "first succeeded run" });
+	assert.equal(firstSubmit.status, 0, `first submit stderr: ${firstSubmit.stderr}`);
+	await waitFor(() => {
+		const res = runCli(["status", "err-fac", "--json"], env);
+		if (res.status !== 0) return false;
+		const parsed = JSON.parse(res.stdout) as { last_run?: { state: string; outcome: string | null } | null };
+		return parsed.last_run?.state === "settled" && parsed.last_run?.outcome === "succeeded";
+	}, `first run did not succeed\ndaemon stderr: ${daemonStderr}`, 30_000);
+
+	// Now make fake hc fail preflight (`hc server status`) and submit a second input.
+	writeFileSync(failFlag, rawCause, "utf8");
+	const secondSubmit = runCli(["submit", "err-fac", "blocked-preflight-ref", "--json"], env, { input: "blocked on preflight" });
+	assert.equal(secondSubmit.status, 0, `second submit stderr: ${secondSubmit.stderr}`);
+	const submitted2 = JSON.parse(secondSubmit.stdout) as { input_id: string };
+
+	await waitFor(() => {
+		const res = runCli(["status", "--json"], env);
+		if (res.status !== 0) return false;
+		const parsed = JSON.parse(res.stdout) as {
+			daemon?: { advance_errors?: Array<{ factory_id: string; reason: string }> };
+		};
+		return Boolean(parsed.daemon?.advance_errors?.some(e => e.factory_id === errFac.factory_id));
+	}, `preflight advance error did not appear\ndaemon stderr: ${daemonStderr}`, 30_000);
+
+	// No attempt row was created for the input whose launch could not start.
+	const errInsp = ops({ action: "inspect", factory_id: errFac.factory_id });
+	assert.equal(errInsp.attempts.some(a => a.input_id === submitted2.input_id), false, "preflight failure must not create an attempt");
+
+	// 6. status --json (list and err-fac detail) carry bounded, scrubbed advance_errors.
+	const listJsonRes = runCli(["status", "--json"], env);
+	assert.equal(listJsonRes.status, 0, `status --json stderr: ${listJsonRes.stderr}`);
+	const listJson = JSON.parse(listJsonRes.stdout) as {
+		daemon: { running: boolean; advance_errors?: Array<{ factory_id: string; factory_name?: string; reason: string }> };
+	};
+	assert.equal(listJson.daemon.running, true);
+	assert.equal(listJson.daemon.advance_errors?.length, 1);
+	const advErr = listJson.daemon.advance_errors![0]!;
+	assert.equal(advErr.factory_id, errFac.factory_id);
+	assert.equal(advErr.factory_name, "err-fac");
+	assert.match(advErr.reason, /hc preflight/i);
+	assert.match(advErr.reason, /fake-hc-preflight-boom/);
+	assert.match(advErr.reason, /\[redacted-path\]/);
+	assert.match(advErr.reason, /\[redacted-secret\]/);
+	assert.equal(advErr.reason.includes(secret), false, "raw secret must be scrubbed");
+	assert.equal(advErr.reason.includes(leakedPath), false, "raw path must be scrubbed");
+	assert.equal(advErr.reason.includes("\x1b"), false, "control char must be scrubbed");
+	assert.ok(Array.from(advErr.reason).length <= 512, `reason exceeded 512 code points: ${Array.from(advErr.reason).length}`);
+	assert.ok(advErr.reason.endsWith("…"), "over-long reason must be bounded with ellipsis");
+
+	const errDetailJsonRes = runCli(["status", "err-fac", "--json"], env);
+	assert.equal(errDetailJsonRes.status, 0);
+	const errDetailJson = JSON.parse(errDetailJsonRes.stdout) as {
+		last_run?: { state: string; outcome: string | null } | null;
+		daemon?: { advance_errors?: Array<{ factory_id: string; reason: string }> };
+	};
+	assert.equal(errDetailJson.last_run?.outcome, "succeeded");
+	assert.deepEqual(errDetailJson.daemon?.advance_errors, listJson.daemon.advance_errors);
+
+	// 1. status and status err-fac show that the launch could not start alongside the previous succeeded run.
+	const listText = runCli(["status"], env);
+	assert.equal(listText.status, 0, `status stderr: ${listText.stderr}`);
+	assert.match(listText.stdout, /Launch could not start: err-fac .*fake-hc-preflight-boom/);
+	assert.match(listText.stdout, /^err-fac\b.*\[launch could not start\]/m);
+	assert.equal(listText.stdout.includes(secret), false);
+	assert.equal(listText.stdout.includes(leakedPath), false);
+	assert.equal(listText.stdout.includes("\x1b"), false);
+
+	const errDetailText = runCli(["status", "err-fac"], env);
+	assert.equal(errDetailText.status, 0, `status err-fac stderr: ${errDetailText.stderr}`);
+	assert.match(errDetailText.stdout, /Last run: SUCCEEDED \(prev-ok-ref,/);
+	assert.match(errDetailText.stdout, /Launch could not start: err-fac .*fake-hc-preflight-boom/);
+	assert.match(errDetailText.stdout, /\[redacted-path\]/);
+	assert.match(errDetailText.stdout, /\[redacted-secret\]/);
+	assert.equal(errDetailText.stdout.includes(secret), false);
+	assert.equal(errDetailText.stdout.includes(leakedPath), false);
+	assert.equal(errDetailText.stdout.includes("\x1b"), false);
+
+	// 2. monitor and monitor err-fac (including 80x24) show the same.
+	const monitorList = captureMonitorFrame(["monitor"], env, 120, 36);
+	assert.match(monitorList, /Launch could not start: err-fac/, `monitor list missing header:\n${monitorList}`);
+	assert.match(monitorList, /fake-hc-preflight-boom/, `monitor list missing cause:\n${monitorList}`);
+	assert.match(monitorList, /^err-fac\b.*\[launch could not start\]/m, `monitor list missing marker:\n${monitorList}`);
+	assert.equal(monitorList.includes(secret), false);
+	assert.equal(monitorList.includes(leakedPath), false);
+
+	const monitorDetail = captureMonitorFrame(["monitor", "err-fac"], env, 80, 24);
+	assert.match(monitorDetail, /Launch could not start: err-fac/, `monitor detail missing header:\n${monitorDetail}`);
+	assert.match(monitorDetail, /fake-hc-preflight-boom/, `monitor detail missing cause:\n${monitorDetail}`);
+	assert.equal(monitorDetail.includes(secret), false);
+	assert.equal(monitorDetail.includes(leakedPath), false);
+
+	// 4. Shown only for err-fac, never for ok-fac.
+	assert.doesNotMatch(listText.stdout, /^ok-fac\b.*\[launch could not start\]/m);
+	assert.doesNotMatch(listText.stdout, /Launch could not start: ok-fac/);
+	assert.doesNotMatch(monitorList, /^ok-fac\b.*\[launch could not start\]/m);
+	assert.doesNotMatch(monitorList, /Launch could not start: ok-fac/);
+	const okDetailJsonRes = runCli(["status", "ok-fac", "--json"], env);
+	assert.equal(okDetailJsonRes.status, 0);
+	const okDetailJson = JSON.parse(okDetailJsonRes.stdout) as { daemon?: { advance_errors?: unknown[] } };
+	assert.equal(okDetailJson.daemon?.advance_errors, undefined);
+	assert.equal(okDetailJsonRes.stdout.includes("fake-hc-preflight-boom"), false);
+	const okDetailText = runCli(["status", "ok-fac"], env);
+	assert.equal(okDetailText.status, 0);
+	assert.doesNotMatch(okDetailText.stdout, /Launch could not start|fake-hc-preflight-boom/);
+	const okMonitor = captureMonitorFrame(["monitor", "ok-fac"], env, 80, 24);
+	assert.doesNotMatch(okMonitor, /Launch could not start|fake-hc-preflight-boom/);
+	assert.equal(okFac.factory_id !== errFac.factory_id, true);
+
+	// 5. With the daemon down, no stale error is shown.
+	await stopDaemon();
+	const downListJson = JSON.parse(runCli(["status", "--json"], env).stdout) as {
+		daemon: { running: boolean; advance_errors?: unknown[] };
+	};
+	assert.equal(downListJson.daemon.running, false);
+	assert.equal(downListJson.daemon.advance_errors, undefined);
+	const downListText = runCli(["status"], env).stdout;
+	assert.doesNotMatch(downListText, /Launch could not start|fake-hc-preflight-boom/);
+	const downDetailText = runCli(["status", "err-fac"], env).stdout;
+	assert.doesNotMatch(downDetailText, /Launch could not start|fake-hc-preflight-boom/);
+	const downMonitor = captureMonitorFrame(["monitor", "err-fac"], env, 80, 24);
+	assert.doesNotMatch(downMonitor, /Launch could not start|fake-hc-preflight-boom/);
+
+	// 3. Restart with preflight still failing, then fix hc and confirm the error clears once advance succeeds.
+	await startDaemon();
+	await waitFor(() => {
+		const res = runCli(["status", "--json"], env);
+		if (res.status !== 0) return false;
+		const parsed = JSON.parse(res.stdout) as { daemon?: { advance_errors?: Array<{ factory_id: string }> } };
+		return Boolean(parsed.daemon?.advance_errors?.some(e => e.factory_id === errFac.factory_id));
+	}, `preflight error did not reappear after restart\ndaemon stderr: ${daemonStderr}`, 30_000);
+
+	unlinkSync(failFlag);
+	await waitFor(() => {
+		const res = runCli(["status", "--json"], env);
+		if (res.status !== 0) return false;
+		const parsed = JSON.parse(res.stdout) as { daemon?: { advance_errors?: unknown[] } };
+		return parsed.daemon?.advance_errors === undefined;
+	}, `advance error did not clear after hc recovered\ndaemon stderr: ${daemonStderr}`, 30_000);
+
+	await waitFor(
+		() => existsSync(runCountFile) && readFileSync(runCountFile, "utf8").trim().split("\n").length >= 2,
+		`second input did not run after hc recovered\ndaemon stderr: ${daemonStderr}`,
+		30_000,
+	);
+	assert.doesNotMatch(runCli(["status"], env).stdout, /Launch could not start|fake-hc-preflight-boom/);
+	assert.doesNotMatch(runCli(["status", "err-fac"], env).stdout, /Launch could not start|fake-hc-preflight-boom/);
+	assert.doesNotMatch(captureMonitorFrame(["monitor"], env, 120, 36), /Launch could not start|fake-hc-preflight-boom/);
+	assert.doesNotMatch(captureMonitorFrame(["monitor", "err-fac"], env, 80, 24), /Launch could not start|fake-hc-preflight-boom/);
+
+	await stopDaemon();
+});

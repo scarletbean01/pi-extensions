@@ -7,7 +7,7 @@ import {
 } from "../bootstrap/graph-view.ts";
 import { readCancelRecordSafe, readRunCancelRecordSafe } from "../bootstrap/cancellation.ts";
 import type { DirectionRequestView } from "../bootstrap/factory-requests.ts";
-import { resolveFactoryStatePath, type DaemonStatusInfo, type DaemonTakeoverFailure } from "./daemon.ts";
+import { resolveFactoryStatePath, type DaemonAdvanceError, type DaemonStatusInfo, type DaemonTakeoverFailure } from "./daemon.ts";
 import { type Inspection, type ReleasedFactoryRun } from "./operations.ts";
 import { validateToken } from "./storage.ts";
 import { buildQueueView, deriveRunOutcome, formatQueueTable, type QueueView } from "./queue.ts";
@@ -990,7 +990,8 @@ export function readFactoryStatusList(reader: ViewerReader, daemon?: DaemonStatu
 		}
 	}
 
-	return { ...(daemon ? { daemon } : {}), factories, damaged, deleted };
+	const safeDaemon = sanitizeDaemonInfo(daemon, blockedPaths);
+	return { ...(safeDaemon ? { daemon: safeDaemon } : {}), factories, damaged, deleted };
 }
 
 function damagedDetailResult(
@@ -1139,7 +1140,7 @@ export function readFactoryStatusDetail(reader: ViewerReader, rawTarget: string,
 					current_version: match.current_version,
 					management: null,
 					explanation: match.deletion_error,
-				}, daemon);
+				}, sanitizeDaemonInfo(daemon, blockedPaths, match.factory_id));
 			}
 		}
 		throw error;
@@ -1155,15 +1156,16 @@ export function readFactoryStatusDetail(reader: ViewerReader, rawTarget: string,
 			current_version: "unknown",
 			management,
 			explanation: error instanceof Error ? error.message : String(error),
-		}, daemon);
+		}, sanitizeDaemonInfo(daemon, blockedPaths, factoryId));
 	}
 	const deletion = projectViewerDeletion(ev.inspection.deletion ?? undefined, blockedPaths) ?? null;
 	const controlError = ev.inspection.control_error ?? null;
 	const currentError = ev.inspection.current_error ?? null;
 	const graph = ev.live.graph;
 	const nodes = graph.evidence === "available" ? graph.nodes : [];
+	const safeDaemon = sanitizeDaemonInfo(daemon, blockedPaths, ev.inspection.factory.factory_id);
 	return {
-		...(daemon ? { daemon } : {}),
+		...(safeDaemon ? { daemon: safeDaemon } : {}),
 		factory: {
 			factory_id: ev.inspection.factory.factory_id,
 			name: ev.inspection.factory.name,
@@ -1408,6 +1410,51 @@ export function takeoverRefusedFactoryIds(daemon: DaemonStatusInfo | undefined):
 	return new Set((daemon?.takeover_failures ?? []).flatMap(failure => failure.factory_id ? [failure.factory_id] : []));
 }
 
+function sanitizeDaemonInfo(
+	daemon: DaemonStatusInfo | undefined,
+	blockedPaths: readonly string[],
+	factoryId?: string,
+): DaemonStatusInfo | undefined {
+	if (!daemon) return undefined;
+	if (!daemon.advance_errors?.length) return daemon;
+	if (!daemon.running) {
+		const { advance_errors: _drop, ...rest } = daemon;
+		return rest;
+	}
+	const filtered = factoryId === undefined
+		? daemon.advance_errors
+		: daemon.advance_errors.filter(entry => entry.factory_id === factoryId);
+	if (filtered.length === 0) {
+		const { advance_errors: _drop, ...rest } = daemon;
+		return rest;
+	}
+	const advance_errors: DaemonAdvanceError[] = filtered.map(entry => ({
+		factory_id: entry.factory_id,
+		...(entry.factory_name ? { factory_name: sanitizeOperatorText(entry.factory_name, 128, blockedPaths) } : {}),
+		reason: sanitizeOperatorText(entry.reason, 512, blockedPaths) || "advance failed",
+	}));
+	return { ...daemon, advance_errors };
+}
+
+function formatAdvanceErrorLine(error: DaemonAdvanceError): string {
+	const who = error.factory_name
+		? `${stripTerminalControl(error.factory_name)} (${stripTerminalControl(error.factory_id)})`
+		: stripTerminalControl(error.factory_id);
+	return `  Launch could not start: ${who} — ${stripTerminalControl(error.reason)}`;
+}
+
+export function formatAdvanceErrorLines(daemon: DaemonStatusInfo | undefined, factoryId?: string): string[] {
+	if (!daemon?.running) return [];
+	return (daemon.advance_errors ?? [])
+		.filter(error => factoryId === undefined || error.factory_id === factoryId)
+		.map(formatAdvanceErrorLine);
+}
+
+export function advanceErrorFactoryIds(daemon: DaemonStatusInfo | undefined): Set<string> {
+	if (!daemon?.running) return new Set();
+	return new Set((daemon.advance_errors ?? []).map(error => error.factory_id));
+}
+
 export function formatDaemonStatusLine(daemon: DaemonStatusInfo): string {
 	if (daemon.running) {
 		return daemon.pid !== undefined ? `Daemon: running (pid ${daemon.pid})` : "Daemon: running";
@@ -1419,7 +1466,14 @@ export function formatStatusList(result: StatusListResult, options: { all?: bool
 	const showDeleted = options.all === true;
 	const visibleDeleted = showDeleted ? result.deleted : [];
 	const takeoverFailureIds = takeoverRefusedFactoryIds(result.daemon);
-	const header = result.daemon ? [formatDaemonStatusLine(result.daemon), ...formatTakeoverFailureLines(result.daemon)] : [];
+	const advanceErrorIds = advanceErrorFactoryIds(result.daemon);
+	const header = result.daemon
+		? [
+			formatDaemonStatusLine(result.daemon),
+			...formatTakeoverFailureLines(result.daemon),
+			...formatAdvanceErrorLines(result.daemon),
+		]
+		: [];
 	if (result.factories.length === 0 && result.damaged.length === 0 && visibleDeleted.length === 0) {
 		if (result.deleted.length > 0) {
 			return [...header, `No active factories published (${result.deleted.length} deleted; pass --all to show).`].join("\n");
@@ -1435,7 +1489,8 @@ export function formatStatusList(result: StatusListResult, options: { all?: bool
 				? `${baseMgmt} [stopped]`
 				: baseMgmt;
 		const mgmt = takeoverFailureIds.has(row.factory_id) ? `${mgmtBase} [takeover refused]` : mgmtBase;
-		const stateLabel = formatFactoryStateLabel(row);
+		const baseStateLabel = formatFactoryStateLabel(row);
+		const stateLabel = advanceErrorIds.has(row.factory_id) ? `${baseStateLabel} [launch could not start]` : baseStateLabel;
 		const lastRunLabel = row.summary.evidence === "available" && row.summary.state !== "ended" && row.last_run
 			? `  last=${formatLastRunShortWord(row.last_run)}`
 			: "";
@@ -1574,6 +1629,7 @@ export function formatStatusDetail(detail: StatusDetailResult, width = 100): str
 	const lines: string[] = [
 		...(detail.daemon ? [formatDaemonStatusLine(detail.daemon)] : []),
 		...formatTakeoverFailureLines(detail.daemon, f.factory_id),
+		...formatAdvanceErrorLines(detail.daemon, f.factory_id),
 		`Factory: ${stripTerminalControl(f.name)} (${f.factory_id})`,
 		`Version: ${stripTerminalControl(f.current_version)}  Management: ${mgmt}  Stopped: ${stopped}  State: ${stateLabel}`,
 		formatLastRunLine(detail.last_run),

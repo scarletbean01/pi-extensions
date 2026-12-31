@@ -69,11 +69,11 @@ function runInPty(args: string[], env: NodeJS.ProcessEnv, seconds = 0.4, columns
 import fcntl, json, os, select, signal, socket, struct, sys, termios, time
 mode = sys.argv[5]
 slow_probe = mode.startswith("slow-probe-")
-signal_name = mode.removeprefix("slow-probe-") if slow_probe else ("SIGINT" if mode in ("daemon-transition", "ctrl-c-key", "resize", "takeover") else mode)
+signal_name = mode.removeprefix("slow-probe-") if slow_probe else ("SIGINT" if mode in ("daemon-transition", "ctrl-c-key", "resize", "takeover", "advance-error") else mode)
 daemon_listener = None
 daemon_connection = None
 daemon_pings = 0
-if mode in ("daemon-transition", "takeover") or slow_probe:
+if mode in ("daemon-transition", "takeover", "advance-error") or slow_probe:
     daemon_listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     daemon_listener.bind(os.environ["PI_FACTORY_DAEMON_SOCKET"])
     daemon_listener.listen(4)
@@ -127,6 +127,7 @@ def receive(wait):
         else:
             data = {"pid": 12345}
             if mode == "takeover": data["takeover_failures"] = json.loads(os.environ["PI_FACTORY_TEST_TAKEOVER_FAILURES"])
+            if mode == "advance-error": data["advance_errors"] = json.loads(os.environ["PI_FACTORY_TEST_ADVANCE_ERRORS"])
             response = {"id": request["id"], "ok": True, "data": data, "messages": []}
             connection.sendall(json.dumps(response).encode() + b"\n")
             connection.close()
@@ -909,6 +910,62 @@ test("pi-factory monitor shows takeover refusals like status and prioritizes aff
 	const healthy = firstScreenFrame(read(["monitor", "aaa-healthy"]));
 	assert.ok(healthy.includes(refusalLines[1]!), healthy);
 	assert.doesNotMatch(healthy, /Still managed by Pi|zzz-refused/);
+});
+
+test("pi-factory monitor shows advance errors, prioritizes affected factories, scrubs raw daemon text, and scopes detail", t => {
+	const f = serviceFixture(t, ["builder"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const ops = factoryOperations(statePath, f.service, { coordinationPath: join(f.root, "factory-coordination.sqlite") });
+	const draft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Monitor advance errors",
+		agents: [{ node_id: "build", persona: "builder", sub_task: "Work" }],
+	};
+	ops({ action: "publish", name: "aaa-healthy", draft, sessionModel });
+	const failed = ops({ action: "publish", name: "zzz-failed", draft, sessionModel });
+	const secret = "sk-monsecret1234567890abcdef";
+	const leakedPath = join(f.cwd, "internal", "hc.log");
+	const rawReason = `hc preflight failed: ${leakedPath} API_KEY=${secret}\x1b[31m ${"z".repeat(600)}`;
+	const env = makeEnv(f.root);
+	env.FACTORY_STATE_PATH = statePath;
+	env.PI_FACTORY_TEST_ADVANCE_ERRORS = JSON.stringify([
+		{ factory_id: failed.factory_id, factory_name: "zzz-failed", reason: rawReason },
+	]);
+	let socketIndex = 0;
+	const read = (args: string[], width = 160, rows = 24) => {
+		env.PI_FACTORY_DAEMON_SOCKET = join(f.root, `advance-${socketIndex++}.sock`);
+		const result = runInPty(args, env, 0.1, width, rows, "advance-error");
+		assert.equal(result.status, 0, `stderr: ${result.stderr}`);
+		return result.stdout;
+	};
+	const summary = firstScreenFrame(read(["monitor"]));
+	assert.match(summary, /Launch could not start: zzz-failed .*hc preflight failed:/);
+	assert.match(summary, /\[redacted-path\]/);
+	assert.match(summary, /\[redacted-secret\]/);
+	assert.equal(summary.includes(secret), false);
+	assert.equal(summary.includes(leakedPath), false);
+	assert.match(summary, /^zzz-failed.*\[launch could not start\]/m);
+	assert.doesNotMatch(summary, /^aaa-healthy.*\[launch could not start\]/m);
+	assert.ok(summary.indexOf("\nzzz-failed") < summary.indexOf("\naaa-healthy"), summary);
+
+	const narrow = firstScreenFrame(read(["monitor"], 40, 5));
+	assertLinesFit(narrow, 40);
+	assert.match(narrow, /zzz-failed.*\[launch could not start\]/);
+
+	const detail = firstScreenFrame(read(["monitor", "zzz-failed"]));
+	assert.match(detail, /Launch could not start: zzz-failed/);
+	assert.match(detail, /\[redacted-path\]/);
+	assert.match(detail, /\[redacted-secret\]/);
+	assert.equal(detail.includes(secret), false);
+	assert.equal(detail.includes(leakedPath), false);
+
+	const narrowDetail = firstScreenFrame(read(["monitor", "zzz-failed"], 40, 24));
+	assertLinesFit(narrowDetail, 40);
+	assert.match(narrowDetail.replace(/\n/g, " "), /Launch could not start: zzz-failed/);
+
+	const healthy = firstScreenFrame(read(["monitor", "aaa-healthy"]));
+	assert.doesNotMatch(healthy, /Launch could not start|hc preflight|zzz-failed/);
 });
 
 test("pi-factory monitor shows last run line, running overlap, clearance, restart pending, none, and omits settled in narrow list", { timeout: 90_000 }, async t => {

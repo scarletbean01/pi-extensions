@@ -24,7 +24,9 @@ import {
 	type DaemonStatusInfo,
 } from "./daemon.ts";
 import {
+	advanceErrorFactoryIds,
 	FactoryStatusNotFoundError,
+	formatAdvanceErrorLines,
 	formatAttentionLines,
 	formatDaemonStatusLine,
 	formatFactoryEndedWord,
@@ -585,13 +587,13 @@ function factoryIdentity(name: string, state: string, width: number): string {
 	return `${fitMonitorLine(name, nameWidth)}${suffix}`;
 }
 
-function factoryListPriority(row: StatusFactoryRow, refused: boolean): number {
+function factoryListPriority(row: StatusFactoryRow, refused: boolean, advanceFailed: boolean): number {
 	if (row.uncertain || row.control_error || row.summary.evidence === "unavailable") return 0;
-	if (refused || row.needs_you || row.summary.attention_count > 0 || (row.summary.state === "ended" && row.summary.outcome === "failed")) return 1;
+	if (refused || advanceFailed || row.needs_you || row.summary.attention_count > 0 || (row.summary.state === "ended" && row.summary.outcome === "failed")) return 1;
 	return 2;
 }
 
-function formatMonitorListGroup(row: StatusFactoryRow, width: number, refused: boolean): string[] {
+function formatMonitorListGroup(row: StatusFactoryRow, width: number, refused: boolean, advanceFailed: boolean): string[] {
 	const queue = row.summary.evidence === "available" ? row.summary.queue_depth : "?";
 	const attention = row.summary.evidence === "available" ? row.summary.attention_count : "?";
 	const version = `Version: ${cleanMonitorText(row.current_version)}`;
@@ -607,12 +609,14 @@ function formatMonitorListGroup(row: StatusFactoryRow, width: number, refused: b
 		...(row.uncertain || row.summary.evidence === "unavailable" ? ["Evidence: uncertain/damaged"] : []),
 	];
 	const refusalMarker = "[takeover refused]";
-	const full = [`${name} · ${formatFactoryStateLabel(row)}`, version, refused ? `${management} ${refusalMarker}` : management, ...fields].join(" · ");
+	const advanceErrorMarker = "[launch could not start]";
+	const stateWithMarker = advanceFailed ? `${formatFactoryStateLabel(row)} ${advanceErrorMarker}` : formatFactoryStateLabel(row);
+	const full = [`${name} · ${stateWithMarker}`, version, refused ? `${management} ${refusalMarker}` : management, ...fields].join(" · ");
 	if (clipGraphText(full, width) === full) return [full];
 	const baseState = formatFactoryStateLabel({ ...row, needs_you: false });
 	const narrowFields = [...(row.needs_you ? ["needs you"] : []), ...fields];
-	const showState = refused || (row.summary.evidence === "available" && Boolean(row.summary.progress || (isLastRunSummary(row.last_run) && row.last_run.restart_pending && lastRunMatchesSummaryRun(row))));
-	return [factoryIdentity(name, refused ? refusalMarker : state, width), ...packMonitorFields([
+	const showState = refused || advanceFailed || (row.summary.evidence === "available" && Boolean(row.summary.progress || (isLastRunSummary(row.last_run) && row.last_run.restart_pending && lastRunMatchesSummaryRun(row))));
+	return [factoryIdentity(name, refused ? refusalMarker : advanceFailed ? advanceErrorMarker : state, width), ...packMonitorFields([
 		...(showState ? [`State: ${baseState}`] : []),
 		version, management, ...narrowFields,
 	], width)];
@@ -623,9 +627,10 @@ function formatMonitorList(result: StatusListResult, showAll: boolean, width: nu
 		"Evidence: damaged/uncertain", `Version: ${cleanMonitorText(row.current_version)}`, "Mgmt: unknown", "Stopped: unknown", "Queue: ?", "Attention: ?",
 	], width)]);
 	const refusedIds = takeoverRefusedFactoryIds(result.daemon);
-	const priority = (row: StatusFactoryRow) => factoryListPriority(row, refusedIds.has(row.factory_id));
+	const advanceErrorIds = advanceErrorFactoryIds(result.daemon);
+	const priority = (row: StatusFactoryRow) => factoryListPriority(row, refusedIds.has(row.factory_id), advanceErrorIds.has(row.factory_id));
 	const orderedFactories = [...result.factories].sort((left, right) => priority(left) - priority(right));
-	groups.push(...orderedFactories.map(row => formatMonitorListGroup(row, width, refusedIds.has(row.factory_id))));
+	groups.push(...orderedFactories.map(row => formatMonitorListGroup(row, width, refusedIds.has(row.factory_id), advanceErrorIds.has(row.factory_id))));
 	if (showAll) {
 		for (const row of result.deleted) {
 			groups.push([factoryIdentity(cleanMonitorText(row.name), "deleted", width), ...packMonitorFields([
@@ -637,23 +642,25 @@ function formatMonitorList(result: StatusListResult, showAll: boolean, width: nu
 		? `No active factories published (${result.deleted.length} deleted; pass --all to show).`
 		: "No factories published.";
 	const refusals = formatTakeoverFailureLines(result.daemon).flatMap(line => wrapMonitorText(line, width));
+	const advanceErrors = formatAdvanceErrorLines(result.daemon).flatMap(line => wrapMonitorText(line, width));
+	const notices = [...refusals, ...advanceErrors];
 	const lines: string[] = [monitorDaemonLine(result.daemon, width)];
 	if (height <= COLLAPSED_MONITOR_ROWS) {
 		const summary = groups.length > 1 ? `${groups.length} factories; use status` : groups[0]?.[0] ?? empty;
-		const extra = groups.length > 1 ? groups[0]?.[0] : refusals[0] ?? groups[0]?.[1];
+		const extra = groups.length > 1 ? groups[0]?.[0] : notices[0] ?? groups[0]?.[1];
 		return [...lines, summary, ...(extra ? [extra] : [])].slice(0, height).join("\n");
 	}
-	if (!groups.length) return [...lines, ...refusals, empty].join("\n");
+	if (!groups.length) return [...lines, ...notices, empty].join("\n");
 	const budget = height - 2;
 	const factoryRows = groups.flat();
-	if (refusals.length + factoryRows.length <= budget) return [...lines, ...refusals, ...factoryRows].join("\n");
-	// Keep at least one factory identity visible; give refusal details space before other fields.
+	if (notices.length + factoryRows.length <= budget) return [...lines, ...notices, ...factoryRows].join("\n");
+	// Keep at least one factory identity visible; give notice details space before other fields.
 	const room = budget - 1; // Reserve the truncation notice.
-	const refusalMinimum = refusals.length && room > 1 ? 1 : 0;
-	const shown = groups.slice(0, room - refusalMinimum);
-	const refusalCount = Math.min(refusals.length, room - shown.length);
-	lines.push(...refusals.slice(0, refusalCount));
-	let extra = room - shown.length - refusalCount;
+	const noticeMinimum = notices.length && room > 1 ? 1 : 0;
+	const shown = groups.slice(0, room - noticeMinimum);
+	const noticeCount = Math.min(notices.length, room - shown.length);
+	lines.push(...notices.slice(0, noticeCount));
+	let extra = room - shown.length - noticeCount;
 	for (const group of shown) {
 		const count = Math.min(extra, group.length - 1);
 		lines.push(...group.slice(0, 1 + count));
@@ -763,6 +770,7 @@ function detailMonitorLines(detail: StatusDetailResult, width: number, height: n
 	add([`State: ${cleanMonitorText(detail.state)}${stateTags.length > 0 ? ` ${stateTags.join(" ")}` : ""}`], 2);
 	prose(formatLastRunLine(detail.last_run), 3);
 	for (const refusal of formatTakeoverFailureLines(detail.daemon, f.factory_id)) prose(refusal, 7);
+	for (const advError of formatAdvanceErrorLines(detail.daemon, f.factory_id)) prose(advError, 7);
 	for (const field of packMonitorFields([`Mgmt: ${f.control_error ? "control uncertain" : f.deleted ? "deleted" : f.management ?? "unknown"}`, `Stopped: ${stoppedLabel(f.stopped)}`], width)) add([field], 10);
 	if (detail.damaged || detail.evidence === "unavailable" || detail.uncertain || detail.uncertainty.length > 0) {
 		add([detail.damaged ? "Evidence: damaged/uncertain" : "Evidence: uncertain"], 9);

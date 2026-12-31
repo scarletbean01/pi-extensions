@@ -3,6 +3,7 @@ import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@m
 import { Type } from "@sinclair/typebox";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { piAgentDir } from "./bootstrap/bootstrap-utils.ts";
@@ -27,6 +28,7 @@ import {
 	createDaemonControlServer,
 	resolveDaemonSocketPath,
 	resolveFactoryStatePath,
+	type DaemonAdvanceError,
 	type DaemonConfirmationPrompt,
 	type DaemonControlServerHandle,
 	type DaemonRequest,
@@ -34,6 +36,7 @@ import {
 	type DaemonTakeoverFailure,
 	type FactoryCommandMessage,
 } from "./factory/daemon.ts";
+import { sanitizeOperatorText } from "./factory/viewer/sanitize.ts";
 import { buildQueueView, formatQueueTable } from "./factory/queue.ts";
 import { createFactoryQueueScheduler } from "./factory/scheduler.ts";
 import { readFactoryFile } from "./factory/draft.ts";
@@ -730,9 +733,12 @@ export default function (pi: ExtensionAPI) {
 		authority: ManagerAuthority;
 		scheduler: ReturnType<typeof createFactoryQueueScheduler>;
 		alerts: Set<string>;
+		name?: string;
+		checkoutPath?: string;
 		retirementDiagnosticKey?: string;
 		status?: string;
 		error?: string;
+		advanceError?: string;
 	};
 	const formatRetirementDiagnostics = (diagnostics: ReadonlyArray<{ task_id: string; reason: string }>) =>
 		diagnostics.map(d => `${d.task_id}: ${d.reason}`).join("; ");
@@ -761,6 +767,8 @@ export default function (pi: ExtensionAPI) {
 			unwatchFactory(factoryId, watch);
 			return;
 		}
+		watch.name = view.factory.name;
+		if (view.definition?.project_cwd) watch.checkoutPath = view.definition.project_cwd;
 		const head = view.head_status;
 		const blocker = head.without_control_fence ?? head;
 		const hold = view.capacity.blocking_hold;
@@ -825,7 +833,9 @@ export default function (pi: ExtensionAPI) {
 				continue;
 			}
 			void watch.scheduler.advance().then(() => {
-				if (watchedFactories.get(factoryId) !== watch || !watch.error) return;
+				if (watchedFactories.get(factoryId) !== watch) return;
+				watch.advanceError = undefined;
+				if (!watch.error) return;
 				watch.error = undefined;
 				watch.ctx.ui.setStatus?.(statusKey(factoryId), watch.status);
 			}, error => {
@@ -855,6 +865,10 @@ export default function (pi: ExtensionAPI) {
 				},
 				onInspection: view => showFactory(watch, factoryId, view),
 				onRetirementDiagnostics: diagnostics => reportRetirementDiagnostics(watch, factoryId, diagnostics),
+				onAdvanceError: (error, { recordedAttempt }) => {
+					if (watchedFactories.get(factoryId) !== watch) return;
+					watch.advanceError = recordedAttempt ? undefined : errorMessage(error);
+				},
 				onLaunch: async launched => {
 					if (watchedFactories.get(factoryId) !== watch) return;
 					if (launched.restart) {
@@ -1186,10 +1200,40 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
+	const getDaemonAdvanceErrors = (): DaemonAdvanceError[] => {
+		const { env, home } = service.getEnvironment();
+		const coordPath = service.defaultCoordinationPath();
+		const baseBlockedPaths = [
+			factoryStore,
+			dirname(factoryStore),
+			coordPath,
+			dirname(coordPath),
+			service.store.indexRoot,
+			homedir(),
+			tmpdir(),
+			...(env.HOME ? [env.HOME] : []),
+			...(home ? [home] : []),
+		];
+		const errors: DaemonAdvanceError[] = [];
+		for (const [factory_id, watch] of watchedFactories) {
+			if (!watch.advanceError) continue;
+			const blockedPaths = watch.checkoutPath ? [...baseBlockedPaths, watch.checkoutPath] : baseBlockedPaths;
+			const reason = sanitizeOperatorText(watch.advanceError, 512, blockedPaths) || "advance failed";
+			const factory_name = watch.name ? sanitizeOperatorText(watch.name, 128, blockedPaths) : undefined;
+			errors.push({
+				factory_id,
+				...(factory_name ? { factory_name } : {}),
+				reason,
+			});
+		}
+		return errors;
+	};
+
 	const handleDaemonControlRequest = async (req: DaemonRequest): Promise<DaemonResponse> => {
 		if (req.action === "ping") {
 			// Never block ping on startup takeover; probeDaemon uses a 1.5s timeout.
 			const takeoverFailures = getDaemonTakeoverFailures();
+			const advanceErrors = getDaemonAdvanceErrors();
 			return {
 				id: req.id,
 				ok: true,
@@ -1199,6 +1243,7 @@ export default function (pi: ExtensionAPI) {
 					daemon: true,
 					...(daemonStartupPromise ? { starting: true } : {}),
 					...(takeoverFailures.length > 0 ? { takeover_failures: takeoverFailures } : {}),
+					...(advanceErrors.length > 0 ? { advance_errors: advanceErrors } : {}),
 				},
 				messages: [],
 			};
