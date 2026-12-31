@@ -2172,6 +2172,7 @@
         }
         else if (item.kind === "constraint_proposal") proposals.push({ key: `proposal:${ids.proposalId || index}`, tier: "person", source: "proposal", view: "needs-you", ...ids });
         else if (item.kind === "pending_restart") {
+          const retryCommand = safeRetryCommand(item, ids);
           pendingRestarts.push({
             key: `restart:${attentionText(item.restart_id) || ids.inputId || index}`,
             tier: "notice",
@@ -2184,6 +2185,7 @@
             remainingRestarts: typeof item.remaining_restarts === "number" ? item.remaining_restarts : null,
             trigger: attentionText(item.trigger),
             stopped: Boolean(item.stopped),
+            ...(retryCommand ? { retryCommand } : {}),
             ...ids,
           });
         }

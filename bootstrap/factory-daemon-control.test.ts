@@ -2236,13 +2236,26 @@ test("fake hc launch failure raises bounded scrubbed attention with retry comman
 	assert.equal(statusText.stdout.includes(secret), false);
 	assert.equal(statusText.stdout.includes(leakedPath), false);
 	assert.ok(statusText.stdout.includes(expectedRetry), `status text missing retry command:\n${statusText.stdout}`);
+	assert.ok(
+		statusText.stdout.indexOf(expectedRetry) < statusText.stdout.indexOf("fake-hc-launch-boom"),
+		`status text must show retry command before cause:\n${statusText.stdout}`,
+	);
 
-	// 1 & 2. monitor shows the same attention item, cause, and retry command.
+	// 1 & 2. monitor shows the same attention item, cause, and retry command (including 80x24 with full-length cause).
 	const monitorText = captureMonitorFrame(["monitor", "launch-fail-cli"], env, 120, 36);
 	assert.match(monitorText, /fake-hc-launch-boom/, `monitor missing launch error:\n${monitorText}`);
 	assert.equal(monitorText.includes(secret), false, `monitor leaked raw secret:\n${monitorText}`);
 	assert.equal(monitorText.includes(leakedPath), false, `monitor leaked raw path:\n${monitorText}`);
 	assert.ok(monitorText.replace(/\s+/g, " ").includes(expectedRetry), `monitor missing retry command:\n${monitorText}`);
+
+	const monitor80x24 = captureMonitorFrame(["monitor", "launch-fail-cli"], env, 80, 24);
+	assert.match(monitor80x24, /fake-hc-launch-boom/, `80x24 monitor missing launch error:\n${monitor80x24}`);
+	assert.equal(monitor80x24.includes(secret), false, `80x24 monitor leaked raw secret:\n${monitor80x24}`);
+	assert.equal(monitor80x24.includes(leakedPath), false, `80x24 monitor leaked raw path:\n${monitor80x24}`);
+	assert.ok(
+		monitor80x24.replace(/\s+/g, " ").includes(expectedRetry),
+		`80x24 monitor truncated retry command:\n${monitor80x24}`,
+	);
 
 	// 2. Running the exact shown retry command relaunches the input once hc stops failing.
 	unlinkSync(failFlag);

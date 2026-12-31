@@ -12,7 +12,7 @@ import { createManagerAuthority, factoryOperations, revokeManagerAuthority, type
 import { encodeSettlement } from "../factory/settlement.ts";
 import { deriveLastRun, formatFactoryEndedWord, formatFactoryStateLabel, formatLastRunLine, readFactoryStatusList, type StatusFactoryRow } from "../factory/status.ts";
 import { PROVEN_NON_RELEASE_ERROR } from "./factory-evidence.ts";
-import { buildAttemptRow, buildInputRow, type StoredAttempt } from "./factory-records.ts";
+import { buildAttemptRow, buildDaemonMemberRow, buildInputRow, type StoredAttempt } from "./factory-records.ts";
 import { createRequest, directionProcess, inTransaction, openRequestDatabase } from "./factory-requests.ts";
 import type { GenerateRequest } from "./lifecycle.ts";
 import { atomicJson, completionRecord, readJson, readyPath, resultPath, type WorkerConfig } from "./session-store.ts";
@@ -1471,6 +1471,12 @@ test("pending launch_not_released restart shows cause with no retry command, and
 	const published = ops({ action: "publish", name: "restart-attn-factory", draft, sessionModel });
 	const auth = createManagerAuthority({ pi_session_id: "sess-restart-attn" });
 	ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+	{
+		const dmDb = new DatabaseSync(statePath);
+		const dmRow = buildDaemonMemberRow({ factory_id: published.factory_id, added_at: new Date().toISOString() });
+		dmDb.prepare("INSERT INTO factory_daemon_members (factory_id, added_at, record_digest) VALUES (?, ?, ?)").run(dmRow.factory_id, dmRow.added_at, dmRow.record_digest);
+		dmDb.close();
+	}
 	const submitted = ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "rst-ref-1", brief: "Fail then restart" });
 
 	const markLatestExited = () => {
@@ -1555,5 +1561,98 @@ test("pending launch_not_released restart shows cause with no retry command, and
 	assert.ok(exhaustedText.includes(`pi-factory retry ${published.factory_id} ${submitted.input_id} ${att2.attempt_id}`), exhaustedText);
 
 	failNextLaunch = false;
+	revokeManagerAuthority(auth);
+});
+
+test("retry command is omitted with required next step when factory is stopped, unmanaged, or Pi-session-managed", { timeout: 60000 }, async t => {
+	const f = serviceFixture(t, ["builder"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(statePath, f.service, {
+		coordinationPath,
+		atLaunchCommit: phase => {
+			if (phase === "release_before_commit") {
+				throw new Error("hc-gate-boom");
+			}
+		},
+	});
+	const draft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Retry gating by factory state",
+		agents: [{ node_id: "build", persona: "builder", sub_task: "Work" }],
+	};
+	const published = ops({ action: "publish", name: "retry-gate-factory", draft, sessionModel });
+	const auth = createManagerAuthority({ pi_session_id: "sess-retry-gate" });
+	ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+	const submitted = ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "gate-ref-1", brief: "Fail launch" });
+
+	await assert.rejects(() => ops({ action: "launch", factory_id: published.factory_id, authority: auth }), /hc-gate-boom/);
+	const failedAtt = ops({ action: "inspect", factory_id: published.factory_id }).attempts.find(a => a.input_id === submitted.input_id)!;
+	const dir = join(f.cwd, ".pi", "agent-sessions", failedAtt.task_id);
+	for (const name of readdirSync(dir).filter(n => n.endsWith(".ready.json"))) {
+		const p = join(dir, name);
+		writeFileSync(p, JSON.stringify({ ...readJson<Record<string, unknown>>(p), pid: 999999801 }));
+	}
+	const settled = await ops({ action: "settle_run", factory_id: published.factory_id, authority: auth });
+	assert.equal(settled.proven_not_released, true);
+
+	const env = makeEnv(f.root, {
+		HOME: f.home,
+		PI_BOOTSTRAP_STATE_DIR: join(f.home, ".pi", "agent", "bootstrap-sessions"),
+		PI_FACTORY_STATE_DIR: f.root,
+		PI_FACTORY_COORDINATION_DIR: f.root,
+	});
+
+	// 1. Pi-session-managed (no factory_daemon_members row): omits retryCommand, names /factory retry and pi-factory add.
+	const piJson = JSON.parse(runCli(["status", "retry-gate-factory", "--json"], env).stdout) as {
+		attention: { items: Array<{ source: string; reason?: string; retryCommand?: string; attemptId?: string }> };
+	};
+	const piItem = piJson.attention.items.find(i => i.source === "failed_run" && i.attemptId === failedAtt.attempt_id)!;
+	assert.ok(piItem, JSON.stringify(piJson.attention));
+	assert.equal(piItem.retryCommand, undefined);
+	assert.match(piItem.reason ?? "", /managed by a Pi session/i);
+	assert.match(piItem.reason ?? "", /\/factory retry/);
+	assert.match(piItem.reason ?? "", /hc-gate-boom/);
+	const piText = runCli(["status", "retry-gate-factory"], env).stdout;
+	assert.equal(piText.includes("pi-factory retry"), false, piText);
+	assert.match(piText, /managed by a Pi session/i);
+
+	// 2. Daemon-managed + stopped: omits retryCommand, tells operator to run pi-factory resume.
+	{
+		const dmDb = new DatabaseSync(statePath);
+		const dmRow = buildDaemonMemberRow({ factory_id: published.factory_id, added_at: new Date().toISOString() });
+		dmDb.prepare("INSERT INTO factory_daemon_members (factory_id, added_at, record_digest) VALUES (?, ?, ?)").run(dmRow.factory_id, dmRow.added_at, dmRow.record_digest);
+		dmDb.close();
+	}
+	ops({ action: "stop", factory_id: published.factory_id, authority: auth });
+	const stoppedJson = JSON.parse(runCli(["status", "retry-gate-factory", "--json"], env).stdout) as {
+		attention: { items: Array<{ source: string; reason?: string; retryCommand?: string; attemptId?: string }> };
+	};
+	const stoppedItem = stoppedJson.attention.items.find(i => i.source === "failed_run" && i.attemptId === failedAtt.attempt_id)!;
+	assert.ok(stoppedItem, JSON.stringify(stoppedJson.attention));
+	assert.equal(stoppedItem.retryCommand, undefined);
+	assert.match(stoppedItem.reason ?? "", /factory is stopped/i);
+	assert.ok((stoppedItem.reason ?? "").includes(`pi-factory resume ${published.factory_id}`), stoppedItem.reason);
+	assert.match(stoppedItem.reason ?? "", /hc-gate-boom/);
+	const stoppedText = runCli(["status", "retry-gate-factory"], env).stdout;
+	assert.equal(stoppedText.includes("pi-factory retry"), false, stoppedText);
+	assert.ok(stoppedText.includes(`pi-factory resume ${published.factory_id}`), stoppedText);
+
+	// 3. Released / unmanaged: omits retryCommand, tells operator to run pi-factory add.
+	ops({ action: "release", factory_id: published.factory_id, authority: auth, remove_daemon_member: true });
+	const unmanagedJson = JSON.parse(runCli(["status", "retry-gate-factory", "--json"], env).stdout) as {
+		attention: { items: Array<{ source: string; reason?: string; retryCommand?: string; attemptId?: string }> };
+	};
+	const unmanagedItem = unmanagedJson.attention.items.find(i => i.source === "failed_run" && i.attemptId === failedAtt.attempt_id)!;
+	assert.ok(unmanagedItem, JSON.stringify(unmanagedJson.attention));
+	assert.equal(unmanagedItem.retryCommand, undefined);
+	assert.match(unmanagedItem.reason ?? "", /factory is unmanaged/i);
+	assert.ok((unmanagedItem.reason ?? "").includes(`pi-factory add ${published.factory_id}`), unmanagedItem.reason);
+	assert.match(unmanagedItem.reason ?? "", /hc-gate-boom/);
+	const unmanagedText = runCli(["status", "retry-gate-factory"], env).stdout;
+	assert.equal(unmanagedText.includes("pi-factory retry"), false, unmanagedText);
+	assert.ok(unmanagedText.includes(`pi-factory add ${published.factory_id}`), unmanagedText);
+
 	revokeManagerAuthority(auth);
 });

@@ -764,7 +764,21 @@ function detailMonitorLines(detail: StatusDetailResult, width: number, height: n
 		? detail.attention.total
 		: detail.uncertain ? "unknown" : 0;
 	add([`Attention: ${attentionCount}`], 8);
-	for (const item of formatAttentionLines(detail).slice(1)) prose(cleanMonitorText(item), 19);
+	const attentionItems = detail.attention && detail.attention.readable && !detail.attention.deleted
+		? detail.attention.items
+		: [];
+	const attentionLines = formatAttentionLines(detail).slice(1);
+	for (const [index, line] of attentionLines.entries()) {
+		const retryCommand = attentionItems[index]?.retryCommand;
+		if (retryCommand) {
+			const cleanRetry = cleanMonitorText(retryCommand);
+			const retryRows = wrapMonitorText(`Retry: ${cleanRetry}`, width);
+			add(retryRows, 8, retryRows.length, true);
+			prose(cleanMonitorText(line).replace(` — retry: ${cleanRetry}`, ""), 19);
+		} else {
+			prose(cleanMonitorText(line), 19);
+		}
+	}
 	for (const [index, row] of queueMonitorLines(detail, width).entries()) add([row], index < 2 ? 5 + index : 12);
 	const graph = graphMonitorLines(detail, width);
 	if (graph.length === 1) prose(graph[0]!, 13);

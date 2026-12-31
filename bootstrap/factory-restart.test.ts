@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { createContext, Script } from "node:vm";
 import {
+	buildDaemonMemberRow,
 	buildInputRow,
 	buildRestartRow,
 	FACTORY_STORAGE_VERSION,
@@ -3628,6 +3629,27 @@ test("fr-04 fix S5: confirmed manual retry atomically replaces a pending launch_
 	assert.equal(prior.retry_eligibility?.eligible, true);
 	assert.equal(prior.retry_eligibility?.replaces_pending_restart, true);
 	assert.match(prior.retry_eligibility?.reason ?? "", /will replace it with an unavailable-report notice/i);
+	const piPendingAttn = view.attention.find(a => a.kind === "pending_restart" && a.attempt_id === prior.attempt_id);
+	assert.ok(piPendingAttn, `expected pending_restart attention item:\n${JSON.stringify(view.attention)}`);
+	assert.match(piPendingAttn.reason, /cannot launch because previous run report is unavailable/i);
+	assert.match(piPendingAttn.reason, /managed by a Pi session/i);
+	assert.equal(piPendingAttn.retry_eligible, undefined, "Pi-session-managed pending restart must not advertise pi-factory retry");
+
+	const dmDb = new DatabaseSync(f.dbPath);
+	const dmRow = buildDaemonMemberRow({ factory_id: fac.factory_id, added_at: new Date().toISOString() });
+	dmDb.prepare("INSERT INTO factory_daemon_members (factory_id, added_at, record_digest) VALUES (?, ?, ?)").run(dmRow.factory_id, dmRow.added_at, dmRow.record_digest);
+	dmDb.close();
+	const daemonView = f.open()({ action: "inspect", factory_id: fac.factory_id });
+	const daemonPendingAttn = daemonView.attention.find(a => a.kind === "pending_restart" && a.attempt_id === prior.attempt_id);
+	assert.ok(daemonPendingAttn);
+	assert.match(daemonPendingAttn.reason, /cannot launch because previous run report is unavailable/i);
+	assert.equal(daemonPendingAttn.retry_eligible, true);
+	const daemonQueue = queueSnapshot(daemonView, fac.factory_id, "all", [f.cwd, f.root]);
+	const safeSummary = loadSafeApi().summarizeAttentionItems({ state: "uncertain" }, daemonQueue);
+	const safePending = safeSummary.items.find(i => i.source === "pending_restart" && i.attemptId === prior.attempt_id);
+	assert.ok(safePending, `expected shared pending_restart item:\n${JSON.stringify(safeSummary)}`);
+	assert.equal(safePending.retryCommand, `pi-factory retry ${fac.factory_id} ${inp.input_id} ${prior.attempt_id}`);
+	assert.match(safePending.reason ?? "", /cannot launch because previous run report is unavailable/i);
 
 	await assert.rejects(() => f.open()({ action: "launch", factory_id: fac.factory_id, input_id: inp.input_id, authority: auth }), /Restart refused:/i);
 

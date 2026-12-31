@@ -951,7 +951,7 @@ function formatAttentionItem(item: SharedAttentionItem): string {
 	const suffix = refs.length > 0 ? ` [${refs.join(", ")}]` : "";
 	const ref = item.reference ?? item.linkReference;
 	const refPrefix = ref ? `${stripTerminalControl(ref)} ` : "";
-	const retrySuffix = item.retryCommand ? ` — retry: ${stripTerminalControl(item.retryCommand)}` : "";
+	const retryPrefix = item.retryCommand ? ` — retry: ${stripTerminalControl(item.retryCommand)}` : "";
 	switch (item.source) {
 		case "blocked": {
 			const kind = stripTerminalControl(item.blockingKind ?? "blocked");
@@ -966,7 +966,7 @@ function formatAttentionItem(item: SharedAttentionItem): string {
 			return `  - Constraint proposal awaiting review${suffix}`;
 		case "failed_run": {
 			const reason = item.reason ? ` — ${stripTerminalControl(item.reason)}` : "";
-			return `  - Failed run${refPrefix ? `: ${refPrefix.trim()}` : ""}${reason}${retrySuffix}${suffix}`;
+			return `  - Failed run${refPrefix ? `: ${refPrefix.trim()}` : ""}${retryPrefix}${reason}${suffix}`;
 		}
 		case "result":
 			return `  - Recent ${stripTerminalControl(item.outcome ?? "result")}${refPrefix ? `: ${refPrefix.trim()}` : ""}${suffix}`;
@@ -979,18 +979,18 @@ function formatAttentionItem(item: SharedAttentionItem): string {
 				: "";
 			const stopped = item.stopped ? " [stopped]" : "";
 			const reason = item.reason ? `: ${stripTerminalControl(item.reason)}` : "";
-			return `  - Pending restart${seq}${rem}${stopped}${reason}${suffix}`;
+			return `  - Pending restart${seq}${rem}${stopped}${retryPrefix}${reason}${suffix}`;
 		}
 		case "restart_skipped": {
 			const reason = item.reason ? `: ${stripTerminalControl(item.reason)}` : "";
-			return `  - Restart skipped${reason}${retrySuffix}${suffix}`;
+			return `  - Restart skipped${retryPrefix}${reason}${suffix}`;
 		}
 		case "restart_exhausted": {
 			const used = item.usedRestarts !== null && item.usedRestarts !== undefined && item.maxRestarts !== null && item.maxRestarts !== undefined
 				? ` (${item.usedRestarts}/${item.maxRestarts})`
 				: "";
 			const reason = item.reason ? `: ${stripTerminalControl(item.reason)}` : "";
-			return `  - Restart limit exhausted${used}${reason}${retrySuffix}${suffix}`;
+			return `  - Restart limit exhausted${used}${retryPrefix}${reason}${suffix}`;
 		}
 		case "previous_report_unavailable": {
 			const reason = item.reason ? `: ${stripTerminalControl(item.reason)}` : "";
