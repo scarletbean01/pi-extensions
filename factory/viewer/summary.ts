@@ -61,6 +61,7 @@ export interface SharedAttentionItem {
 	usedRestarts?: number | null;
 	trigger?: string;
 	stopped?: boolean;
+	retryCommand?: string;
 	inputId?: string;
 	attemptId?: string;
 	requestId?: string;
@@ -149,6 +150,7 @@ function pickAttentionSummary(raw: unknown): SharedAttentionSummary {
 		const linkReference = optionalString(row.linkReference);
 		const reason = optionalString(row.reason);
 		const trigger = optionalString(row.trigger);
+		const retryCommand = optionalString(row.retryCommand);
 		const inputId = optionalString(row.inputId);
 		const attemptId = optionalString(row.attemptId);
 		const requestId = optionalString(row.requestId);
@@ -170,6 +172,7 @@ function pickAttentionSummary(raw: unknown): SharedAttentionSummary {
 		if (usedRestarts !== undefined) item.usedRestarts = usedRestarts;
 		if (trigger) item.trigger = trigger;
 		if (typeof row.stopped === "boolean") item.stopped = row.stopped;
+		if (retryCommand) item.retryCommand = retryCommand;
 		if (inputId) item.inputId = inputId;
 		if (attemptId) item.attemptId = attemptId;
 		if (requestId) item.requestId = requestId;

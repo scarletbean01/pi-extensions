@@ -304,12 +304,19 @@ export function summarizeAttention(value: Inspection, factoryId: string, blocked
 		const items = rawItems.map(item => {
 			const meta = ATTENTION_META[item.kind] ?? { label: "Attention", explanation: "Requires operator attention.", detailView: "inspect" as const };
 			const isPrevReportUnavailable = item.kind === "report_notice" && item.notice_kind === "previous_report_unavailable";
-			const scrubbedReason = item.kind === "restart_skipped" || isPrevReportUnavailable
+			const scrubbedReason = (
+				item.kind === "failed_run"
+				|| item.kind === "pending_restart"
+				|| item.kind === "restart_skipped"
+				|| item.kind === "restart_exhausted"
+				|| isPrevReportUnavailable
+			)
 				? sanitizeOperatorText(item.reason, 512, blockedPaths)
 				: undefined;
 			const label = isPrevReportUnavailable ? "Previous run report unavailable" : meta.label;
-			const explanation = scrubbedReason
-				?? (item.kind === "pending_restart" && item.stopped ? PENDING_RESTART_STOPPED_EXPLANATION : meta.explanation);
+			const explanation = scrubbedReason && (item.kind === "restart_skipped" || isPrevReportUnavailable)
+				? scrubbedReason
+				: (item.kind === "pending_restart" && item.stopped ? PENDING_RESTART_STOPPED_EXPLANATION : meta.explanation);
 			return {
 				kind: item.kind,
 				...(isPrevReportUnavailable ? { notice_kind: item.notice_kind } : {}),
@@ -330,6 +337,7 @@ export function summarizeAttention(value: Inspection, factoryId: string, blocked
 				...(item.remaining_restarts !== undefined ? { remaining_restarts: item.remaining_restarts } : {}),
 				...(item.trigger ? { trigger: item.trigger } : {}),
 				...(item.kind === "pending_restart" && item.stopped ? { stopped: true } : {}),
+				...(item.retry_eligible && item.input_id && item.attempt_id ? { retry_eligible: true } : {}),
 				...(scrubbedReason !== undefined ? { reason: scrubbedReason } : {}),
 				...(item.kind === "restart_skipped" && item.skip_action ? { skip_action: item.skip_action } : {}),
 			};

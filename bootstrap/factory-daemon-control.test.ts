@@ -7,6 +7,7 @@ import {
 	mkdtempSync,
 	rmSync,
 	statSync,
+	unlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { createServer } from "node:net";
@@ -14,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { PROVEN_NON_RELEASE_ERROR } from "./factory-evidence.ts";
 import { buildDaemonMemberRow, FACTORY_STORAGE_VERSION } from "./factory-records.ts";
 import { createManagerAuthority, factoryOperations, listDaemonMembersForTakeover, revokeManagerAuthority } from "../factory/operations.ts";
 import { readFactoryStatusDetail, readFactoryStatusList } from "../factory/status.ts";
@@ -2048,4 +2050,223 @@ process.exit(0);
 
 	await waitFor(() => existsSync(marker), `slow retried launch did not run\ndaemon stderr: ${daemon.stderr()}`, 30_000);
 	await daemon.stop();
+});
+
+function captureMonitorFrame(args: string[], env: NodeJS.ProcessEnv, columns = 120, rows = 36): string {
+	const python = String.raw`
+import fcntl, os, select, signal, struct, sys, termios, time
+pid, fd = os.forkpty()
+if pid == 0:
+    os.execve(sys.argv[1], [sys.argv[1], *sys.argv[4:]], os.environ.copy())
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", int(sys.argv[3]), int(sys.argv[2]), 0, 0))
+out = bytearray()
+deadline = time.monotonic() + 2.0
+while time.monotonic() < deadline:
+    ready, _, _ = select.select([fd], [], [], 0.1)
+    if fd in ready:
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError:
+            break
+        if not chunk:
+            break
+        out.extend(chunk)
+        if b"\x1b[2J\x1b[H" in out and time.monotonic() + 0.5 > deadline:
+            pass
+        if out.count(b"\x1b[2J\x1b[H") >= 1 and len(out) > 200:
+            time.sleep(0.25)
+            while True:
+                r2, _, _ = select.select([fd], [], [], 0.05)
+                if fd not in r2:
+                    break
+                try:
+                    c2 = os.read(fd, 65536)
+                except OSError:
+                    break
+                if not c2:
+                    break
+                out.extend(c2)
+            break
+try:
+    os.kill(pid, signal.SIGINT)
+except ProcessLookupError:
+    pass
+end = time.monotonic() + 2.0
+while time.monotonic() < end:
+    wpid, _ = os.waitpid(pid, os.WNOHANG)
+    if wpid == pid:
+        break
+    r3, _, _ = select.select([fd], [], [], 0.05)
+    if fd in r3:
+        try:
+            os.read(fd, 65536)
+        except OSError:
+            break
+try:
+    os.close(fd)
+except OSError:
+    pass
+sys.stdout.buffer.write(out)
+`;
+	const res = spawnSync("python3", ["-c", python, PI_FACTORY_BIN, String(columns), String(rows), ...args], {
+		encoding: "utf8",
+		env,
+		timeout: 15_000,
+	});
+	assert.equal(res.status, 0, `monitor pty failed: ${res.stderr}`);
+	return res.stdout.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "").replace(/\r/g, "");
+}
+
+test("fake hc launch failure raises bounded scrubbed attention with retry command in status, monitor, and --json and clears on retry", { timeout: 90_000 }, async t => {
+	const root = mkdtempSync(join(tmpdir(), "pi-fd-launch-fail-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const checkout = join(root, "checkout");
+	mkdirSync(checkout, { recursive: true });
+	const fakeHc = setupFakeHcOnPath(root);
+	t.after(() => fakeHc.cleanup());
+
+	// Put a tiny shim ahead of fake hc so `hc run` fails while fail-flag exists.
+	const shimBin = join(root, "hc-shim-bin");
+	mkdirSync(shimBin, { recursive: true });
+	const failFlag = join(root, "fail-hc-run");
+	const secret = "sk-testsecretvalue1234567890abcdef";
+	const leakedPath = join(checkout, "secret-dir", "boom.log");
+	const padding = "x".repeat(600);
+	const rawCause = `fake-hc-launch-boom ${leakedPath} API_KEY=${secret}\x1b[31m ${padding}`;
+	writeFileSync(failFlag, rawCause, "utf8");
+	const shimHc = join(shimBin, "hc");
+	writeFileSync(
+		shimHc,
+		`#!/bin/sh\nif [ "$1" = "run" ] && [ -f ${JSON.stringify(failFlag)} ]; then\n  cat ${JSON.stringify(failFlag)} >&2\n  exit 1\nfi\nexec ${JSON.stringify(fakeHc.executablePath)} "$@"\n`,
+		"utf8",
+	);
+	chmodSync(shimHc, 0o755);
+
+	const env = makeDaemonEnv(root, {
+		PATH: `${shimBin}:${fakeHc.binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+		HERDR_ENV: undefined,
+		HERDR_PANE_ID: undefined,
+		HC_TERMINAL_ID: undefined,
+	});
+	if (!gate(t, await probeCommand("pi", ["--version"], env))) return;
+	if (!gate(t, await probeCommand("python3", ["--version"], env))) return;
+
+	const statePath = join(env.PI_FACTORY_STATE_DIR!, "factories.sqlite");
+	const coordPath = join(env.PI_FACTORY_COORDINATION_DIR!, "factory-coordination.sqlite");
+	const marker = join(root, "retried-ran.txt");
+	const emptySvc = serviceFixture(t).service;
+	const ops = factoryOperations(statePath, emptySvc, { coordinationPath: coordPath });
+	const draft = commandDraftForControl(
+		checkout,
+		`const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(marker)}, "ran\\n");`,
+	);
+	const published = ops({ action: "publish", name: "launch-fail-cli", draft, sessionModel });
+
+	writeFileSync(join(env.PI_CODING_AGENT_DIR!, "trust.json"), JSON.stringify({ [checkout]: true }), "utf8");
+	const socketPath = join(env.PI_FACTORY_STATE_DIR!, "daemon.sock");
+	let daemonStderr = "";
+	const daemonChild = spawn(PI_FACTORY_BIN, ["serve", "--service"], { env, cwd: checkout, stdio: ["ignore", "pipe", "pipe"] });
+	daemonChild.stderr.on("data", chunk => { daemonStderr += chunk.toString(); });
+	const stopDaemon = async () => {
+		if (daemonChild.exitCode !== null || daemonChild.signalCode !== null) return;
+		daemonChild.kill("SIGTERM");
+		await new Promise<void>(resolveStop => {
+			const timer = setTimeout(() => { try { daemonChild.kill("SIGKILL"); } catch { /* gone */ } }, 5_000);
+			timer.unref?.();
+			daemonChild.once("exit", () => { clearTimeout(timer); resolveStop(); });
+		});
+	};
+	t.after(stopDaemon);
+	await waitFor(() => existsSync(socketPath) || daemonChild.exitCode !== null, `daemon did not start\nstderr: ${daemonStderr}`);
+	assert.equal(daemonChild.exitCode, null, `daemon exited early\nstderr: ${daemonStderr}`);
+
+	const addRes = runCli(["add", "launch-fail-cli", "--yes"], env);
+	assert.equal(addRes.status, 0, `add stderr: ${addRes.stderr}`);
+
+	const submitRes = runCli(["submit", "launch-fail-cli", "fail-ref-1", "--json"], env, { input: "run and fail launch" });
+	assert.equal(submitRes.status, 0, `submit stderr: ${submitRes.stderr}`);
+	const submitted = JSON.parse(submitRes.stdout) as { input_id: string };
+
+	await waitFor(() => {
+		const res = runCli(["status", "launch-fail-cli", "--json"], env);
+		if (res.status !== 0) return false;
+		const parsed = JSON.parse(res.stdout) as {
+			attention?: { items: Array<{ source: string; attemptId?: string }> } | null;
+			queue?: { inputs: Array<{ input_id: string; attempt_state: string | null }> } | null;
+		};
+		const attState = parsed.queue?.inputs.find(i => i.input_id === submitted.input_id)?.attempt_state;
+		return attState === "proven_not_released" && Boolean(parsed.attention?.items.some(i => i.source === "failed_run"));
+	}, `launch failure attention did not appear\ndaemon stderr: ${daemonStderr}`, 30_000);
+
+	// 1 & 6. status --json carries scrubbed, bounded cause and exact pi-factory retry command.
+	const jsonRes = runCli(["status", "launch-fail-cli", "--json"], env);
+	assert.equal(jsonRes.status, 0, `status --json stderr: ${jsonRes.stderr}`);
+	const detailJson = JSON.parse(jsonRes.stdout) as {
+		attention: { total: number; items: Array<{ source: string; inputId?: string; attemptId?: string; reason?: string; retryCommand?: string }> };
+		queue: { inputs: Array<{ input_id: string; attempt_state: string | null }> };
+	};
+	const failedAtt = ops({ action: "inspect", factory_id: published.factory_id }).attempts.find(a => a.input_id === submitted.input_id)!;
+	// 5. Non-release proof sentinel in DB row is untouched.
+	assert.equal(failedAtt.state, "proven_not_released");
+	assert.equal(failedAtt.error, PROVEN_NON_RELEASE_ERROR);
+	assert.equal(detailJson.queue.inputs.find(i => i.input_id === submitted.input_id)?.attempt_state, "proven_not_released");
+
+	const item = detailJson.attention.items.find(i => i.source === "failed_run" && i.attemptId === failedAtt.attempt_id)!;
+	assert.ok(item, `expected failed_run attention item:\n${jsonRes.stdout}`);
+	assert.equal(item.inputId, submitted.input_id);
+	assert.ok(item.reason, "attention item must carry underlying reason");
+	assert.match(item.reason, /fake-hc-launch-boom/);
+	assert.match(item.reason, /\[redacted-path\]/);
+	assert.match(item.reason, /\[redacted-secret\]/);
+	assert.equal(item.reason.includes(secret), false, "raw secret must be scrubbed");
+	assert.equal(item.reason.includes(leakedPath), false, "raw path must be scrubbed");
+	assert.equal(item.reason.includes("\x1b"), false, "control char must be scrubbed");
+	assert.ok(Array.from(item.reason).length <= 512, `reason exceeded 512 code points: ${Array.from(item.reason).length}`);
+	assert.ok(item.reason.endsWith("…"), "over-long reason must be bounded with ellipsis");
+
+	const expectedRetry = `pi-factory retry ${published.factory_id} ${submitted.input_id} ${failedAtt.attempt_id}`;
+	assert.equal(item.retryCommand, expectedRetry);
+
+	// 1 & 2. status text shows scrubbed cause and retry command.
+	const statusText = runCli(["status", "launch-fail-cli"], env);
+	assert.equal(statusText.status, 0, `status stderr: ${statusText.stderr}`);
+	assert.match(statusText.stdout, /fake-hc-launch-boom/);
+	assert.match(statusText.stdout, /\[redacted-path\]/);
+	assert.match(statusText.stdout, /\[redacted-secret\]/);
+	assert.equal(statusText.stdout.includes(secret), false);
+	assert.equal(statusText.stdout.includes(leakedPath), false);
+	assert.ok(statusText.stdout.includes(expectedRetry), `status text missing retry command:\n${statusText.stdout}`);
+
+	// 1 & 2. monitor shows the same attention item, cause, and retry command.
+	const monitorText = captureMonitorFrame(["monitor", "launch-fail-cli"], env, 120, 36);
+	assert.match(monitorText, /fake-hc-launch-boom/, `monitor missing launch error:\n${monitorText}`);
+	assert.equal(monitorText.includes(secret), false, `monitor leaked raw secret:\n${monitorText}`);
+	assert.equal(monitorText.includes(leakedPath), false, `monitor leaked raw path:\n${monitorText}`);
+	assert.ok(monitorText.replace(/\s+/g, " ").includes(expectedRetry), `monitor missing retry command:\n${monitorText}`);
+
+	// 2. Running the exact shown retry command relaunches the input once hc stops failing.
+	unlinkSync(failFlag);
+	const retryRes = runCli([...expectedRetry.split(" ").slice(1), "--yes"], env);
+	assert.equal(retryRes.status, 0, `retry failed:\nstdout: ${retryRes.stdout}\nstderr: ${retryRes.stderr}`);
+	const retryPayload = JSON.parse(retryRes.stdout) as { input_id: string; attempt_id: string; release_authorized: boolean };
+	assert.equal(retryPayload.input_id, submitted.input_id);
+	assert.notEqual(retryPayload.attempt_id, failedAtt.attempt_id);
+	assert.equal(retryPayload.release_authorized, true);
+
+	// 4. Attention item for the failed attempt disappears once the later attempt launches.
+	const afterJsonRes = runCli(["status", "launch-fail-cli", "--json"], env);
+	assert.equal(afterJsonRes.status, 0);
+	const afterJson = JSON.parse(afterJsonRes.stdout) as {
+		attention: { items: Array<{ source: string; attemptId?: string }> };
+	};
+	assert.equal(
+		afterJson.attention.items.some(i => i.attemptId === failedAtt.attempt_id),
+		false,
+		`failed launch attention must clear once retry launches:\n${afterJsonRes.stdout}`,
+	);
+	const afterStatusText = runCli(["status", "launch-fail-cli"], env).stdout;
+	assert.equal(afterStatusText.includes(expectedRetry), false, `retry command must disappear:\n${afterStatusText}`);
+
+	await waitFor(() => existsSync(marker), `retried command did not run\ndaemon stderr: ${daemonStderr}`, 30_000);
+	await stopDaemon();
 });

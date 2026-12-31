@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createManagerAuthority, factoryOperations, revokeManagerAuthority } from "../factory/operations.ts";
+import { PROVEN_NON_RELEASE_ERROR } from "./factory-evidence.ts";
 import { createRequest, directionProcess, inTransaction, openRequestDatabase } from "./factory-requests.ts";
 import type { GenerateRequest } from "./lifecycle.ts";
 import { atomicJson, completionRecord, readJson, readyPath, resultPath, type WorkerConfig } from "./session-store.ts";
@@ -868,4 +869,117 @@ test("pi-factory status detail prints attention summaries matching the shared vi
 
 	const healthyText = runCli(["status", "attn-healthy"], env).stdout;
 	assert.equal(healthyText.includes("Attention ("), false, `healthy factory must have no Attention section:\n${healthyText}`);
+});
+
+test("pending launch_not_released restart shows cause with no retry command, and exhausted non-release shows cause with retry command", { timeout: 60000 }, async t => {
+	const f = serviceFixture(t, ["builder"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const secret = "sk-restartsecret1234567890abcdefgh";
+	const leakedPath = join(f.cwd, "private-dir", "launch.log");
+	const longCause = `hc-restart-boom ${leakedPath} TOKEN=${secret}\x1b[33m ${"z".repeat(600)}`;
+	let failNextLaunch = true;
+	const ops = factoryOperations(statePath, f.service, {
+		coordinationPath,
+		atLaunchCommit: phase => {
+			if (phase === "release_before_commit" && failNextLaunch) {
+				throw new Error(longCause);
+			}
+		},
+	});
+	const draft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Pending non-release restart attention test",
+		restart: { max_restarts: 1 },
+		agents: [{ node_id: "build", persona: "builder", sub_task: "Work" }],
+	};
+	const published = ops({ action: "publish", name: "restart-attn-factory", draft, sessionModel });
+	const auth = createManagerAuthority({ pi_session_id: "sess-restart-attn" });
+	ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+	const submitted = ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "rst-ref-1", brief: "Fail then restart" });
+
+	const markLatestExited = () => {
+		const last = ops({ action: "inspect", factory_id: published.factory_id }).attempts.at(-1)!;
+		const dir = join(f.cwd, ".pi", "agent-sessions", last.task_id);
+		for (const name of readdirSync(dir).filter(n => n.endsWith(".ready.json"))) {
+			const p = join(dir, name);
+			writeFileSync(p, JSON.stringify({ ...readJson<Record<string, unknown>>(p), pid: 999999800 }));
+		}
+	};
+
+	await assert.rejects(() => ops({ action: "launch", factory_id: published.factory_id, authority: auth }), /hc-restart-boom/);
+	markLatestExited();
+	const settled1 = await ops({ action: "settle_run", factory_id: published.factory_id, authority: auth });
+	assert.equal(settled1.proven_not_released, true);
+
+	const env = makeEnv(f.root, {
+		HOME: f.home,
+		PI_BOOTSTRAP_STATE_DIR: join(f.home, ".pi", "agent", "bootstrap-sessions"),
+		PI_FACTORY_STATE_DIR: f.root,
+		PI_FACTORY_COORDINATION_DIR: f.root,
+	});
+
+	// Pending restart case: says restart is pending, carries bounded scrubbed cause, shows NO retry command.
+	const pendingJsonRes = runCli(["status", "restart-attn-factory", "--json"], env);
+	assert.equal(pendingJsonRes.status, 0, pendingJsonRes.stderr);
+	const pendingJson = JSON.parse(pendingJsonRes.stdout) as {
+		attention: { total: number; items: Array<{ source: string; inputId?: string; attemptId?: string; reason?: string; retryCommand?: string }> };
+		queue: { inputs: Array<{ input_id: string; attempt_state: string | null }> };
+	};
+	const att1 = ops({ action: "inspect", factory_id: published.factory_id }).attempts.find(a => a.input_id === submitted.input_id)!;
+	assert.equal(att1.state, "proven_not_released");
+	assert.equal(att1.error, PROVEN_NON_RELEASE_ERROR);
+	assert.equal(pendingJson.queue.inputs.find(i => i.input_id === submitted.input_id)?.attempt_state, "proven_not_released");
+	const pendingItem = pendingJson.attention.items.find(i => i.source === "pending_restart" && i.attemptId === att1.attempt_id)!;
+	assert.ok(pendingItem, `expected pending_restart item:\n${pendingJsonRes.stdout}`);
+	assert.equal(pendingJson.attention.items.some(i => i.source === "failed_run"), false, "pending restart must not also raise failed_run");
+	assert.equal(pendingItem.retryCommand, undefined, "pending restart must not carry retryCommand");
+	assert.ok(pendingItem.reason, "pending restart must carry underlying reason");
+	assert.match(pendingItem.reason, /hc-restart-boom/);
+	assert.match(pendingItem.reason, /\[redacted-path\]/);
+	assert.match(pendingItem.reason, /\[redacted-secret\]/);
+	assert.equal(pendingItem.reason.includes(secret), false);
+	assert.equal(pendingItem.reason.includes(leakedPath), false);
+	assert.equal(pendingItem.reason.includes("\x1b"), false);
+	assert.ok(Array.from(pendingItem.reason).length <= 512);
+
+	const pendingText = runCli(["status", "restart-attn-factory"], env).stdout;
+	assert.match(pendingText, /Pending restart 1\/1 \(1 left\)/);
+	assert.match(pendingText, /hc-restart-boom/);
+	assert.equal(pendingText.includes("pi-factory retry"), false, `pending restart must show no retry command:\n${pendingText}`);
+	assert.equal(pendingText.includes(secret), false);
+
+	// Launch the pending restart (and fail before release again) -> restart limit is exhausted, retry command is now shown.
+	await assert.rejects(() => ops({ action: "launch", factory_id: published.factory_id, authority: auth }), /hc-restart-boom/);
+	markLatestExited();
+	const settled2 = await ops({ action: "settle_run", factory_id: published.factory_id, authority: auth });
+	assert.equal(settled2.proven_not_released, true);
+	const exhaustedJsonRes = runCli(["status", "restart-attn-factory", "--json"], env);
+	assert.equal(exhaustedJsonRes.status, 0, exhaustedJsonRes.stderr);
+	const exhaustedJson = JSON.parse(exhaustedJsonRes.stdout) as {
+		attention: { items: Array<{ source: string; inputId?: string; attemptId?: string; reason?: string; retryCommand?: string }> };
+		queue: { inputs: Array<{ input_id: string; attempt_state: string | null }> };
+	};
+	const att2 = ops({ action: "inspect", factory_id: published.factory_id }).attempts.find(a => a.input_id === submitted.input_id && a.attempt_id !== att1.attempt_id)!;
+	assert.notEqual(att2.attempt_id, att1.attempt_id);
+	assert.equal(att2.state, "proven_not_released");
+	assert.equal(att2.error, PROVEN_NON_RELEASE_ERROR);
+	assert.equal(exhaustedJson.queue.inputs.find(i => i.input_id === submitted.input_id)?.attempt_state, "proven_not_released");
+	assert.equal(exhaustedJson.attention.items.some(i => i.attemptId === att1.attempt_id), false, "prior attempt attention must clear when restart launches");
+	const exhaustedItem = exhaustedJson.attention.items.find(i => i.source === "restart_exhausted" && i.attemptId === att2.attempt_id)!;
+	assert.ok(exhaustedItem, `expected restart_exhausted item:\n${exhaustedJsonRes.stdout}`);
+	assert.equal(exhaustedItem.retryCommand, `pi-factory retry ${published.factory_id} ${submitted.input_id} ${att2.attempt_id}`);
+	assert.match(exhaustedItem.reason ?? "", /hc-restart-boom/);
+	assert.equal((exhaustedItem.reason ?? "").includes(secret), false);
+	assert.equal((exhaustedItem.reason ?? "").includes(leakedPath), false);
+	assert.ok(Array.from(exhaustedItem.reason ?? "").length <= 512);
+
+	const exhaustedText = runCli(["status", "restart-attn-factory"], env).stdout;
+	assert.match(exhaustedText, /Restart limit exhausted \(1\/1\)/);
+	assert.match(exhaustedText, /hc-restart-boom/);
+	assert.ok(exhaustedText.includes(`pi-factory retry ${published.factory_id} ${submitted.input_id} ${att2.attempt_id}`), exhaustedText);
+
+	failNextLaunch = false;
+	revokeManagerAuthority(auth);
 });

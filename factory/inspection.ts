@@ -7,6 +7,7 @@ import { listProposalRows, proposalView } from "../bootstrap/constraint-proposal
 import {
 	evaluateDiscardedNonReleaseStructure,
 	evaluateTerminallySupersededStructure,
+	PROVEN_NON_RELEASE_ERROR,
 	readAndValidateManagedManifest,
 	resolveCheckoutIdentity,
 	verifyFactoryNonReleaseEvidence,
@@ -1604,6 +1605,37 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 	};
 }
 
+function readAbortError(abortPath: string): string | undefined {
+	try {
+		if (!pathEntryExists(abortPath)) return undefined;
+		const abort = readRegularJsonNoSymlink<{ error?: unknown }>(abortPath, "abort.json");
+		return typeof abort.error === "string" && abort.error.trim() ? abort.error.trim() : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function readLaunchFailureCause(att: {
+	state: string;
+	task_id: string;
+	canonical_checkout: string;
+	error?: string | null;
+	run?: { error?: string };
+}): string | undefined {
+	if (att.state === "failed_before_release" && att.error && att.error !== PROVEN_NON_RELEASE_ERROR && att.error.trim()) {
+		return att.error.trim();
+	}
+	if (att.run?.error && att.run.error.trim()) {
+		return att.run.error.trim();
+	}
+	const abortError = readAbortError(join(att.canonical_checkout, ".pi", "agent-sessions", att.task_id, "abort.json"));
+	if (abortError) return abortError;
+	if (att.error && att.error !== PROVEN_NON_RELEASE_ERROR && att.error.trim()) {
+		return att.error.trim();
+	}
+	return undefined;
+}
+
 export function inspectLaunchEvidence(
 	params: InspectLaunchEvidenceParams,
 ): { capacity: CapacityView; attempts: AttemptSummary[]; head_status: HeadStatus; uncertainty: string[]; interventions?: AttentionItem[] } {
@@ -2248,7 +2280,23 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 				return att;
 			});
 			const attemptByInput = new Map(annotatedAttempts.map(a => [a.input_id, a]));
+			const annotatedAttemptById = new Map(annotatedAttempts.map(a => [a.attempt_id, a]));
 			const taskIdByAttempt = new Map(annotatedAttempts.map(a => [a.attempt_id, a.task_id]));
+			const launchCauseByAttempt = new Map<string, string>();
+			for (const att of annotatedAttempts) {
+				if (!att.historical && !att.release_authorized && (att.state === "failed_before_release" || att.state === "proven_not_released")) {
+					const cause = readLaunchFailureCause(att);
+					if (cause) launchCauseByAttempt.set(att.attempt_id, cause);
+				}
+			}
+			const isManualRetryEligible = (attemptId: string, inputId: string): boolean => {
+				if (pendingNonReleaseRestartByInput.has(inputId)) return false;
+				return Boolean(annotatedAttemptById.get(attemptId)?.retry_eligibility?.eligible);
+			};
+			const handledNonReleaseAttemptIds = new Set<string>();
+			if (nonReleaseExhausted) handledNonReleaseAttemptIds.add(nonReleaseExhausted.attempt_id);
+			if (retryAutoRestartSkipped) handledNonReleaseAttemptIds.add(retryAutoRestartSkipped.attempt_id);
+			if (retryMissingReport?.auto_skipped) handledNonReleaseAttemptIds.add(retryMissingReport.attempt_id);
 			const queueWithAttempts = verifiedQueue.map(item => {
 				const att = attemptByInput.get(item.input_id);
 				const pending = pendingRestartByInput.get(item.input_id);
@@ -2338,9 +2386,14 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 						attempt_id: retryAutoRestartSkipped.attempt_id,
 						input_id: retryAutoRestartSkipped.input_id,
 						task_id: retryAutoRestartSkipped.task_id,
-						reason: retryAutoRestartSkipped.reason
-							? `Restart skipped: automatic restart not queued (${retryAutoRestartSkipped.reason}); use /factory retry`
-							: "Restart skipped: automatic restart not queued; use /factory retry",
+						...(isManualRetryEligible(retryAutoRestartSkipped.attempt_id, retryAutoRestartSkipped.input_id) ? { retry_eligible: true } : {}),
+						reason: (() => {
+							const cause = launchCauseByAttempt.get(retryAutoRestartSkipped.attempt_id);
+							const causeSuffix = cause ? ` — ${cause}` : "";
+							return retryAutoRestartSkipped.reason
+								? `Restart skipped: automatic restart not queued (${retryAutoRestartSkipped.reason}); use /factory retry${causeSuffix}`
+								: `Restart skipped: automatic restart not queued; use /factory retry${causeSuffix}`;
+						})(),
 					}] : []),
 					...(retryMissingReport ? [{
 						kind: (retryMissingReport.auto_skipped ? "restart_skipped" : "report_notice") as "restart_skipped" | "report_notice",
@@ -2350,8 +2403,13 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 						attempt_id: retryMissingReport.attempt_id,
 						input_id: retryMissingReport.input_id,
 						task_id: retryMissingReport.task_id,
+						...(retryMissingReport.auto_skipped && isManualRetryEligible(retryMissingReport.attempt_id, retryMissingReport.input_id) ? { retry_eligible: true } : {}),
 						reason: retryMissingReport.auto_skipped
-							? `Restart skipped: previous run report unavailable; automatic restart not queued; use /factory retry (will launch with an unavailable-report notice): ${retryMissingReport.reason}`
+							? (() => {
+								const cause = launchCauseByAttempt.get(retryMissingReport.attempt_id);
+								const causeSuffix = cause ? ` — ${cause}` : "";
+								return `Restart skipped: previous run report unavailable; automatic restart not queued; use /factory retry (will launch with an unavailable-report notice): ${retryMissingReport.reason}${causeSuffix}`;
+							})()
 							: `Previous run report unavailable; manual /factory retry will launch with an unavailable-report notice: ${retryMissingReport.reason}`,
 					}] : []),
 					...(nonReleaseExhausted ? [{
@@ -2363,7 +2421,12 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 						max_restarts: nonReleaseExhausted.max_restarts,
 						remaining_restarts: 0,
 						trigger: "launch_not_released" as const,
-						reason: `Restart limit used up (${nonReleaseExhausted.used_restarts}/${nonReleaseExhausted.max_restarts}) after launch not released; waiting for operator (/factory retry ${factoryId} ${nonReleaseExhausted.input_id} ${nonReleaseExhausted.attempt_id})`,
+						...(isManualRetryEligible(nonReleaseExhausted.attempt_id, nonReleaseExhausted.input_id) ? { retry_eligible: true } : {}),
+						reason: (() => {
+							const cause = launchCauseByAttempt.get(nonReleaseExhausted.attempt_id);
+							const causeSuffix = cause ? ` (${cause})` : "";
+							return `Restart limit used up (${nonReleaseExhausted.used_restarts}/${nonReleaseExhausted.max_restarts}) after launch not released${causeSuffix}; waiting for operator (/factory retry ${factoryId} ${nonReleaseExhausted.input_id} ${nonReleaseExhausted.attempt_id})`;
+						})(),
 					}] : []),
 					...ev.attempts.flatMap((att): AttentionItem[] => att.node_counts_error ? [{ kind: "report_notice", attempt_id: att.attempt_id, input_id: att.input_id, task_id: att.task_id, reason: att.node_counts_error }] : []),
 					...ev.attempts.flatMap((att): AttentionItem[] => att.settlement?.restart_unavailable_reason ? [{ kind: "restart_skipped", skip_action: "receipt", attempt_id: att.attempt_id, input_id: att.input_id, task_id: att.task_id, reason: `Restart skipped: ${att.settlement.restart_unavailable_reason}` }] : []),
@@ -2378,7 +2441,16 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 						trigger: att.settlement.restart_exhausted.trigger,
 						reason: `Restart limit used up (${att.settlement.restart_exhausted.used_restarts}/${att.settlement.restart_exhausted.max_restarts}) after ${att.settlement.restart_exhausted.trigger === "launch_not_released" ? "launch not released" : `${restartTriggerLabel(att.settlement.restart_exhausted.trigger)} run`} (${att.settlement.restart_exhausted.reason}); input settled without restarting`,
 					}] : []),
-					...ev.attempts.filter(att => att.state === "failed_before_release" && !att.historical).map((att): AttentionItem => ({ kind: "failed_run", attempt_id: att.attempt_id, input_id: att.input_id, task_id: att.task_id, reason: att.error ?? "Launch failed before release; inspect the retained attempt" })),
+					...ev.attempts
+						.filter(att => !att.historical && !att.release_authorized && (att.state === "failed_before_release" || att.state === "proven_not_released") && !pendingNonReleaseRestartByInput.has(att.input_id) && !handledNonReleaseAttemptIds.has(att.attempt_id))
+						.map((att): AttentionItem => ({
+							kind: "failed_run",
+							attempt_id: att.attempt_id,
+							input_id: att.input_id,
+							task_id: att.task_id,
+							...(isManualRetryEligible(att.attempt_id, att.input_id) ? { retry_eligible: true } : {}),
+							reason: launchCauseByAttempt.get(att.attempt_id) ?? "Launch failed before release; inspect the retained attempt",
+						})),
 					...ev.attempts.filter(att => !pendingRestartFromAttemptIds.has(att.attempt_id) && !restartedLinks.has(att.attempt_id)).flatMap(att => (att.settlement?.attention ?? []).map((reason): AttentionItem => ({ kind: "failed_run", attempt_id: att.attempt_id, input_id: att.input_id, task_id: att.task_id, reason }))),
 					...ev.attempts.filter(att => att.settlement?.capacity_release === "held" && att.settlement.execution_settlement.state === "unknown" && !att.uncertainty?.length).map((att): AttentionItem => ({ kind: "uncertain", attempt_id: att.attempt_id, input_id: att.input_id, task_id: att.task_id, reason: `capacity hold cannot be released: ${att.settlement!.execution_settlement.reason}${att.clearance_eligibility?.eligible ? "; operator clearance is available (/factory clear)" : ""}` })),
 					...ev.uncertainty.map((reason): AttentionItem => ({ kind: "uncertain", reason })),

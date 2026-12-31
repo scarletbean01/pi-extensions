@@ -2148,6 +2148,16 @@
         if (isFinishedEntry(entry)) return recent.has(inputId);
         return true;
       };
+      const factoryId = attentionText(q.factory_id) || attentionText(live && live.factory_id);
+      const safeToken = (value) => (typeof value === "string" && COMMAND_TOKEN.test(value) ? value : null);
+      const safeRetryCommand = (item, ids) => {
+        if (item.retry_eligible !== true) return undefined;
+        const fid = typeof factoryId === "string" && VALID_ID.test(factoryId) ? factoryId : null;
+        const inputId = safeToken(ids.inputId);
+        const attemptId = safeToken(ids.attemptId);
+        if (!fid || !inputId || !attemptId) return undefined;
+        return `pi-factory retry ${fid} ${inputId} ${attemptId}`;
+      };
       if (isAbsenceObject(q.attention) && q.attention.absence === "evidence unavailable") unconfirmed = true;
       const rawItems = q.attention && Array.isArray(q.attention.items) ? q.attention.items : [];
       /* Classify and window every item first; only the displayed list is capped, so a fresh item is never cut off behind old ones. */
@@ -2168,6 +2178,7 @@
             source: "pending_restart",
             view: "work",
             linkReference: attentionText(entryByInput.get(ids.inputId)?.reference),
+            reason: attentionText(item.reason),
             restartSeq: typeof item.restart_seq === "number" ? item.restart_seq : null,
             maxRestarts: typeof item.max_restarts === "number" ? item.max_restarts : null,
             remainingRestarts: typeof item.remaining_restarts === "number" ? item.remaining_restarts : null,
@@ -2179,6 +2190,7 @@
         else if (item.kind === "restart_skipped") {
           if (stillRelevant(ids.inputId)) {
             const entry = entryByInput.get(ids.inputId);
+            const retryCommand = safeRetryCommand(item, ids);
             restartSkipped.push({
               key: `restart_skipped:${ids.attemptId || ids.inputId || index}`,
               tier: "notice",
@@ -2188,6 +2200,7 @@
               linkReference: attentionText(entry?.reference),
               reason: attentionText(item.reason),
               skipAction: item.skip_action === "retry" ? "retry" : "receipt",
+              ...(retryCommand ? { retryCommand } : {}),
               ...ids,
             });
           }
@@ -2195,6 +2208,7 @@
         else if (item.kind === "restart_exhausted") {
           if (stillRelevant(ids.inputId)) {
             const entry = entryByInput.get(ids.inputId);
+            const retryCommand = safeRetryCommand(item, ids);
             restartExhausted.push({
               key: `restart_exhausted:${ids.attemptId || ids.inputId || index}`,
               tier: "notice",
@@ -2202,9 +2216,11 @@
               view: "work",
               reference: attentionText(entry?.reference),
               linkReference: attentionText(entry?.reference),
+              reason: attentionText(item.reason),
               usedRestarts: typeof item.used_restarts === "number" ? item.used_restarts : null,
               maxRestarts: typeof item.max_restarts === "number" ? item.max_restarts : null,
               trigger: attentionText(item.trigger),
+              ...(retryCommand ? { retryCommand } : {}),
               ...ids,
             });
           }
@@ -2224,7 +2240,21 @@
             });
           }
         }
-        else if (item.kind === "failed_run") { if (stillRelevant(ids.inputId)) failedRuns.push({ key: `failed:${ids.attemptId || ids.inputId || index}`, tier: "failure", source: "failed_run", view: "work", linkReference: attentionText(entryByInput.get(ids.inputId)?.reference), ...ids }); }
+        else if (item.kind === "failed_run") {
+          if (stillRelevant(ids.inputId)) {
+            const retryCommand = safeRetryCommand(item, ids);
+            failedRuns.push({
+              key: `failed:${ids.attemptId || ids.inputId || index}`,
+              tier: "failure",
+              source: "failed_run",
+              view: "work",
+              linkReference: attentionText(entryByInput.get(ids.inputId)?.reference),
+              reason: attentionText(item.reason),
+              ...(retryCommand ? { retryCommand } : {}),
+              ...ids,
+            });
+          }
+        }
         else unconfirmed = true;
       });
       const reported = new Set(failedRuns.map((item) => item.inputId).filter(Boolean));

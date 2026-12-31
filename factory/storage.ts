@@ -523,6 +523,7 @@ export interface AttentionItem {
 	trigger?: RestartTrigger;
 	skip_action?: "retry" | "receipt";
 	stopped?: boolean;
+	retry_eligible?: boolean;
 	reason: string;
 }
 
