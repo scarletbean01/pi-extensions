@@ -5394,7 +5394,19 @@ test("discard failed launch: refuses damaged evidence before confirmation and re
 	const v4Before = f4.open()({ action: "inspect", factory_id: fac4.factory_id });
 	assert.equal(v4Before.queue[0]?.has_pending_restart, undefined, "restart budget is exhausted");
 	assert.equal(v4Before.attempts.at(-1)?.state, "proven_not_released");
-	const d4 = await f4.open()({ action: "discard", factory_id: fac4.factory_id, input_id: in4.input_id, authority: auth4, confirm: async () => true });
+	let seenTarget4: any;
+	const d4 = await f4.open()({
+		action: "discard",
+		factory_id: fac4.factory_id,
+		input_id: in4.input_id,
+		authority: auth4,
+		confirm: async target => {
+			seenTarget4 = target;
+			return true;
+		},
+	});
+	assert.equal(seenTarget4.discard_kind, "failed_launch");
+	assert.match(seenTarget4.consequences, /earlier settled run's outcome can no longer be recorded/i);
 	assert.equal(d4?.disposition, "discarded");
 	const v4After = f4.open()({ action: "inspect", factory_id: fac4.factory_id });
 	assert.deepEqual(v4After.uncertainty, [], v4After.uncertainty.join("; "));

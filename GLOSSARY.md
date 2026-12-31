@@ -271,7 +271,7 @@ A software factory a person has permanently retired. It leaves the default listi
 _Avoid_: Purged factory, stopped factory, archived factory
 
 **Discarded input**:
-An accepted input whose receipt is retained permanently but which is removed from launch eligibility after direct human confirmation and commit-time revalidation. Calling off a pending **Restart** with `/factory discard` uses the same confirmation and revalidation while keeping earlier runs' records intact; the input itself becomes `discarded` only when a pending `launch_not_released` restart had no earlier settled run (otherwise it stays or returns to `settled`).
+An accepted input whose receipt is retained permanently but which is removed from launch eligibility after direct human confirmation and commit-time revalidation. This includes an unstarted queued input and a direct discard of a failed launch whose latest attempt is proven never to have released with no pending **Restart** (which releases both holds, retires `coord.managed_runs` for every verified `proven_not_released` attempt, and sets the input to `discarded` even when an earlier run settled, ending outcome recording for that settled run). Calling off a pending **Restart** with `/factory discard` uses the same confirmation and revalidation while keeping earlier runs' records intact; in that case the input itself becomes `discarded` only when a pending `launch_not_released` restart had no earlier settled run (otherwise it stays or returns to `settled`).
 _Avoid_: Deleted input, cancelled run
 
 **Execution handle**:

@@ -496,6 +496,9 @@ export async function discardInput(ctx: AdmissionContext, request: DiscardInput)
 					consequences,
 				});
 			} else if (initialFailedAttempt) {
+				initialHasEarlierSettled = Boolean(db.prepare(
+					"SELECT 1 AS x FROM factory_attempts WHERE factory_id = ? AND input_id = ? AND state = 'settled' LIMIT 1",
+				).get(factoryId, inputId));
 				const att = initialFailedAttempt.attempt;
 				target = Object.freeze({
 					factory_id: factoryId,
@@ -553,6 +556,9 @@ export async function discardInput(ctx: AdmissionContext, request: DiscardInput)
 				const att = initialFailedAttempt.attempt;
 				const cause = readFailedLaunchCause(att, canonicalDb, canonicalCoord);
 				const causeSuffix = cause ? ` (${cause})` : "";
+				const earlierOutcomeClause = initialHasEarlierSettled
+					? "earlier records stay intact (the earlier settled run's outcome can no longer be recorded)"
+					: "earlier records stay intact";
 				target = Object.freeze({
 					...target,
 					failed_attempt: Object.freeze({
@@ -562,7 +568,7 @@ export async function discardInput(ctx: AdmissionContext, request: DiscardInput)
 						state: "proven_not_released" as const,
 						...(cause ? { cause } : {}),
 					}),
-					consequences: `Discard failed launch ${att.task_id} (attempt ${att.attempt_id})${causeSuffix}, proven never to have released. Both capacity holds are released, this input will not run and is retained as discarded, earlier records stay intact, and the queue moves on.`,
+					consequences: `Discard failed launch ${att.task_id} (attempt ${att.attempt_id})${causeSuffix}, proven never to have released. Both capacity holds are released, this input will not run and is retained as discarded, ${earlierOutcomeClause}, and the queue moves on.`,
 				});
 			} finally {
 				try { preflightDb.exec("ROLLBACK"); } catch { /* ignore */ }
@@ -597,6 +603,12 @@ export async function discardInput(ctx: AdmissionContext, request: DiscardInput)
 					|| failedAttempt.attempt.request_id !== initialFailedAttempt.attempt.request_id
 					|| failedAttempt.attempt.bound_version !== initialFailedAttempt.attempt.bound_version
 				) {
+					throw new Error("Discard target changed during confirmation; inspect again");
+				}
+				const hasEarlierSettled = Boolean(db.prepare(
+					"SELECT 1 AS x FROM factory_attempts WHERE factory_id = ? AND input_id = ? AND state = 'settled' LIMIT 1",
+				).get(factoryId, inputId));
+				if (hasEarlierSettled !== initialHasEarlierSettled) {
 					throw new Error("Discard target changed during confirmation; inspect again");
 				}
 				const nonReleaseRows = verifyFailedLaunchDiscardEvidence({
