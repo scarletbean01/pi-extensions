@@ -4,15 +4,23 @@
 
 **Blocked by:** 08 (Discard a failed launch).
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `/factory discard <factory>` lists queued inputs, pending restarts, discardable failed launches and the running input, each with its reference, the start of its brief and its state.
-- [ ] `/factory discard` asks for the factory first, and skips that list when only one factory has something to remove.
-- [ ] Picking an entry that is not running discards it, with today's confirmation.
-- [ ] Picking the running input cancels its run; the confirmation says it is a cancellation, that it is not instant and that capacity stays held until the run settles.
-- [ ] A run that cannot settle is reported as needing **Operator clearance**; discard never clears on its own.
-- [ ] A cancelled input is not called discarded, and no restart follows.
-- [ ] Esc at any list changes nothing. With nothing to remove, the command says so.
-- [ ] `/factory discard <factory> <input-id>` still works, and input IDs complete while typing.
-- [ ] Without a UI, the command still refuses, as today.
-- [ ] Usage text and the operating guide describe it.
+- [x] `/factory discard <factory>` lists queued inputs, pending restarts, discardable failed launches and the running input, each with its reference, the start of its brief and its state.
+- [x] `/factory discard` asks for the factory first, and skips that list when only one factory has something to remove.
+- [x] Picking an entry that is not running discards it, with today's confirmation.
+- [x] Picking the running input cancels its run; the confirmation says it is a cancellation, that it is not instant and that capacity stays held until the run settles.
+- [x] A run that cannot settle is reported as needing **Operator clearance**; discard never clears on its own.
+- [x] A cancelled input is not called discarded, and no restart follows.
+- [x] Esc at any list changes nothing. With nothing to remove, the command says so.
+- [x] `/factory discard <factory> <input-id>` still works, and input IDs complete while typing.
+- [x] Without a UI, the command still refuses, as today.
+- [x] Usage text and the operating guide describe it.
+
+## Evidence
+
+Review 2 CLEAN; final commit `338621cc6aa0db05d261894013ef11cafe19a56b`. Deterministic 3178 passed, 1 failed, 5 skipped; the failure was a 25 ms timing limit in `bootstrap/graph-view.test.ts` under load, and that file passed 3 of 3 times when run alone. Strict typecheck and `git diff --check` passed.
+
+## Follow-ups
+
+BUG-234 and BUG-235 in `BUGS.md`. A real Pi dialog, real `hc` or Herdr hosts, and opt-in live tests were not verified.
