@@ -3018,3 +3018,66 @@ test("v7 migration retains the request ID and response history but never infers 
 	assert.match(saved.recovery_reason!, /legacy|original waiting invocation/);
 	assert.throws(() => wakeSaved(f, original.request_id), /no wake sent/);
 });
+
+test("status list and detail agree on cleared for an exhausted review loop whose execution stays unsettled", async t => {
+	const f = await fixture(t, revisionNodes(2, "needs_attention").slice(0, 2), true, { max_total_attempts: 2 });
+	const { review } = await exhaustedReview(t, f);
+	review.vanish();
+	const dir = join(f.cwd, ".pi", "agent-sessions", f.run.task_id);
+	for (const file of readdirSync(dir).filter(n => n.endsWith(".ready.json"))) {
+		const child = spawn("sleep", ["50"]);
+		const start = directionProcess(child.pid!).start;
+		const ready = readJson<WorkerReady>(join(dir, file));
+		atomicJson(join(dir, file), { ...ready, pid: child.pid, start_time: start });
+		child.kill("SIGKILL");
+		await once(child, "exit");
+	}
+	const cleared = await f.open()({
+		action: "clear_hold",
+		factory_id: f.factory.factory_id,
+		input_id: f.run.input_id,
+		attempt_id: f.run.attempt_id,
+		task_id: f.run.task_id,
+		authority: f.authority,
+		confirm: async () => ({ reason: "Workers exited", evidence: "PIDs gone", acknowledged_unknown_effects: true }),
+	});
+	assert.equal(cleared.cleared, true);
+	assert.equal(cleared.clearance.observations.execution_settlement.state, "unsettled");
+
+	const cli = fileURLToPath(new URL("../pi-factory", import.meta.url));
+	const env = {
+		PATH: process.env.PATH,
+		HOME: f.home,
+		PI_FACTORY_STATE_DIR: f.root,
+		PI_FACTORY_COORDINATION_DIR: f.root,
+		PI_BOOTSTRAP_STATE_DIR: f.stateDir,
+		PI_FACTORY_DAEMON_SOCKET: join(f.root, "absent.sock"),
+	};
+	const listRes = spawnSync(cli, ["status"], { env, encoding: "utf8" });
+	assert.equal(listRes.status, 0, listRes.stderr);
+	const listLine = listRes.stdout.split("\n").find(l => l.startsWith("direction "))!;
+	assert.ok(listLine.includes("ended (cleared)"), listLine);
+	assert.doesNotMatch(listLine, /needs_attention|succeeded|failed|partial|skipped|cancelled|blocked|settled/i);
+
+	const detailRes = spawnSync(cli, ["status", "direction"], { env, encoding: "utf8" });
+	assert.equal(detailRes.status, 0, detailRes.stderr);
+	const lastRunLine = detailRes.stdout.split("\n").find(l => l.startsWith("Last run:"))!;
+	assert.match(lastRunLine, /^Last run: CLEARED \(first, \d{2}:\d{2}\)$/);
+
+	const jsonRes = spawnSync(cli, ["status", "--json"], { env, encoding: "utf8" });
+	assert.equal(jsonRes.status, 0, jsonRes.stderr);
+	const parsed = JSON.parse(jsonRes.stdout) as {
+		factories: Array<{
+			name: string;
+			run_attempt_id: string | null;
+			summary: { settlement?: string };
+			last_run: { attempt_id: string; state: string; outcome: string | null } | null;
+		}>;
+	};
+	const row = parsed.factories.find(x => x.name === "direction")!;
+	assert.equal(row.summary.settlement, "unsettled");
+	assert.equal(row.run_attempt_id, f.run.attempt_id);
+	assert.equal(row.last_run?.attempt_id, f.run.attempt_id);
+	assert.equal(row.last_run?.state, "cleared");
+	assert.equal(row.last_run?.outcome, null);
+});

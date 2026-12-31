@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { createManagerAuthority, factoryOperations, revokeManagerAuthority } from "../factory/operations.ts";
+import { readRunCancelRecordSafe } from "../bootstrap/cancellation.ts";
+import { createManagerAuthority, factoryOperations, revokeManagerAuthority, type ClearanceDecision } from "../factory/operations.ts";
+import { encodeSettlement } from "../factory/settlement.ts";
+import { deriveLastRun, formatFactoryEndedWord, formatFactoryStateLabel, formatLastRunLine, readFactoryStatusList, type StatusFactoryRow } from "../factory/status.ts";
 import { PROVEN_NON_RELEASE_ERROR } from "./factory-evidence.ts";
+import { buildAttemptRow, buildInputRow, type StoredAttempt } from "./factory-records.ts";
 import { createRequest, directionProcess, inTransaction, openRequestDatabase } from "./factory-requests.ts";
 import type { GenerateRequest } from "./lifecycle.ts";
 import { atomicJson, completionRecord, readJson, readyPath, resultPath, type WorkerConfig } from "./session-store.ts";
@@ -493,15 +498,18 @@ test("pi-factory status surfaces damaged and uncertain records as such, and exit
 	// Querying the orphan deletion id directly shows it as damaged instead of falsely reporting not found.
 	const orphanDetail = runCli(["status", orphanId, "--json"], env);
 	assert.equal(orphanDetail.status, 0, `stderr: ${orphanDetail.stderr}`);
-	const orphanParsed = JSON.parse(orphanDetail.stdout) as { factory: { management: string | null }; uncertain: boolean; damaged?: boolean; evidence?: string };
+	const orphanParsed = JSON.parse(orphanDetail.stdout) as { factory: { management: string | null }; uncertain: boolean; damaged?: boolean; evidence?: string; last_run: { state: string; reason?: string } | null };
 	assert.equal(orphanParsed.factory.management, null);
 	assert.equal(orphanParsed.uncertain, true);
 	assert.equal(orphanParsed.damaged, true);
 	assert.equal(orphanParsed.evidence, "unavailable");
+	assert.equal(orphanParsed.last_run?.state, "unknown");
+	assert.ok(orphanParsed.last_run?.reason);
 
 	const orphanText = runCli(["status", orphanId], env);
 	assert.equal(orphanText.status, 0, `stderr: ${orphanText.stderr}`);
 	assert.match(orphanText.stdout, /Management:\s+unknown/i);
+	assert.match(orphanText.stdout, /^Last run: unknown$/m);
 
 	assertStateDirUnchanged(f.root, before, "damaged factory state root");
 
@@ -641,7 +649,7 @@ test("pi-factory status list and detail agree on damaged Direction request and n
 	assert.ok(reqRow.uncertainty.some(u => /request|digest/i.test(u)), `expected request error, got: ${reqRow.uncertainty.join("; ")}`);
 	// State preservation: keep real state and add an `[uncertain]` marker rather than replacing it with plain `uncertain`.
 	const reqLine = listText.trim().split("\n").find(l => l.startsWith("req-damaged "))!;
-	assert.match(reqLine, /ended \(succeeded, unsettled\) \[uncertain\]/, `expected preserved ended state with [uncertain] marker, got: ${reqLine}`);
+	assert.match(reqLine, /ended \(succeeded\) \[uncertain\]/, `expected preserved ended state with [uncertain] marker, got: ${reqLine}`);
 	const reqDetailText = runCli(["status", "req-damaged"], env).stdout;
 	assert.match(reqDetailText, /State:\s+ended \[uncertain\]/, `expected detail header to preserve ended [uncertain], got:\n${reqDetailText}`);
 	// Avoid duplicating request_errors under two headings in detail text.
@@ -869,6 +877,572 @@ test("pi-factory status detail prints attention summaries matching the shared vi
 
 	const healthyText = runCli(["status", "attn-healthy"], env).stdout;
 	assert.equal(healthyText.includes("Attention ("), false, `healthy factory must have no Attention section:\n${healthyText}`);
+});
+
+function expectedLocalTimeLabel(iso: string): string {
+	const d = new Date(iso);
+	const hh = String(d.getHours()).padStart(2, "0");
+	const mm = String(d.getMinutes()).padStart(2, "0");
+	const now = new Date();
+	const sameDay = d.getFullYear() === now.getFullYear()
+		&& d.getMonth() === now.getMonth()
+		&& d.getDate() === now.getDate();
+	if (sameDay) return `${hh}:${mm}`;
+	return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${hh}:${mm}`;
+}
+
+test("pi-factory status shows last run outcomes, running overlap, pending restart, clearance, and none without settled in list views", { timeout: 90000 }, async t => {
+	const f = serviceFixture(t, ["builder"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(statePath, f.service, { coordinationPath });
+	const baseDraft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Last run status test",
+		agents: [{ node_id: "build", persona: "builder", sub_task: "Work" }],
+	};
+
+	const settleSingleRun = async (
+		factoryId: string,
+		authority: ReturnType<typeof createManagerAuthority>,
+		reference: string,
+		status: "success" | "failure" | "partial",
+	) => {
+		ops({ action: "submit", factory_id: factoryId, authority, reference, brief: `Brief for ${reference}` });
+		const run = await ops({ action: "launch", factory_id: factoryId, authority });
+		const buildEntry = run.manifest.pane_manifest[0]!;
+		const buildConfig = readJson<WorkerConfig>(join(run.manifest.session_dir, `${buildEntry.instance_id}.config.json`));
+		atomicJson(
+			resultPath(run.manifest.session_dir, buildEntry.instance_id),
+			completionRecord(buildConfig, { agent_name: buildEntry.persona_name, node_id: "build", status, summary: `${reference} ${status}`, detail: `${reference} ${status}` }, "not_required"),
+		);
+		const settled = await ops({ action: "settle_run", factory_id: factoryId, authority });
+		assert.equal(settled.settled, true);
+		return { run, settled };
+	};
+
+	const rewriteSettledOutcome = (attemptId: string, outcome: "skipped" | "cancelled" | "blocked") => {
+		const db = new DatabaseSync(statePath);
+		try {
+			const row = db.prepare("SELECT * FROM factory_attempts WHERE attempt_id = ?").get(attemptId) as StoredAttempt;
+			const existing = JSON.parse(row.error!.slice(row.error!.indexOf("{"))) as {
+				cancellation: { intent: "none" | "requested" | "unknown" };
+				resource_closure: { state: "closed" | "unknown"; recorded_closed: string[]; not_recorded_closed: string[] };
+				execution_settlement: { state: "settled" | "unsettled" | "unknown"; reason: string };
+				resume_risk: string[];
+				attention: string[];
+				settled_at: string;
+				released_holds: { factory_held_at: string; checkout_held_at: string };
+			};
+			const newError = encodeSettlement(
+				{
+					cancellation: existing.cancellation,
+					resource_closure: existing.resource_closure,
+					execution_settlement: existing.execution_settlement,
+					outcome,
+					resume_risk: existing.resume_risk,
+					attention: existing.attention,
+				},
+				existing.settled_at,
+				existing.released_holds,
+			);
+			const updated = buildAttemptRow({
+				attempt_id: row.attempt_id,
+				factory_id: row.factory_id,
+				input_id: row.input_id,
+				bound_version: row.bound_version,
+				request_id: row.request_id,
+				task_id: row.task_id,
+				canonical_checkout: row.canonical_checkout,
+				checkout_key: row.checkout_key,
+				state: row.state,
+				release_authorized: row.release_authorized,
+				release_authorized_at: row.release_authorized_at,
+				release_token_digest: row.release_token_digest,
+				release_nonce_digest: row.release_nonce_digest,
+				error: newError,
+				created_at: row.created_at,
+				updated_at: row.updated_at,
+			});
+			db.prepare("UPDATE factory_attempts SET error = ?, record_digest = ? WHERE attempt_id = ?").run(updated.error, updated.record_digest, attemptId);
+		} finally {
+			db.close();
+		}
+	};
+
+	// 1. No finished run
+	const emptyFactory = ops({ action: "publish", name: "lr-none", draft: baseDraft, sessionModel });
+
+	// 2. All 6 terminal outcomes (one factory per outcome)
+	const outcomeFactories: Array<{ name: string; id: string; ref: string; outcome: string }> = [];
+	for (const [name, ref, status] of [
+		["lr-succeeded", "ref-ok", "success"],
+		["lr-failed", "ref-bad", "failure"],
+		["lr-partial", "ref-part", "partial"],
+	] as const) {
+		const pub = ops({ action: "publish", name, draft: baseDraft, sessionModel });
+		const auth = createManagerAuthority({ pi_session_id: `sess-${name}` });
+		ops({ action: "resume", factory_id: pub.factory_id, authority: auth });
+		await settleSingleRun(pub.factory_id, auth, ref, status);
+		revokeManagerAuthority(auth);
+		outcomeFactories.push({ name, id: pub.factory_id, ref, outcome: status === "success" ? "succeeded" : status === "failure" ? "failed" : "partial" });
+	}
+	for (const outcome of ["skipped", "cancelled", "blocked"] as const) {
+		const name = `lr-${outcome}`;
+		const ref = `ref-${outcome}`;
+		const pub = ops({ action: "publish", name, draft: baseDraft, sessionModel });
+		const auth = createManagerAuthority({ pi_session_id: `sess-${name}` });
+		ops({ action: "resume", factory_id: pub.factory_id, authority: auth });
+		const { run } = await settleSingleRun(pub.factory_id, auth, ref, "failure");
+		revokeManagerAuthority(auth);
+		rewriteSettledOutcome(run.attempt_id, outcome);
+		outcomeFactories.push({ name, id: pub.factory_id, ref, outcome });
+	}
+
+	// 3. Failed run with pending automatic restart
+	const restartFactory = ops({ action: "publish", name: "lr-restart", draft: { ...baseDraft, restart: { max_restarts: 2 } }, sessionModel });
+	const restartAuth = createManagerAuthority({ pi_session_id: "sess-lr-restart" });
+	ops({ action: "resume", factory_id: restartFactory.factory_id, authority: restartAuth });
+	const { settled: restartSettled } = await settleSingleRun(restartFactory.factory_id, restartAuth, "ref-retry-me", "failure");
+	assert.ok(restartSettled.restart_pending);
+	revokeManagerAuthority(restartAuth);
+
+	// 4. Cleared run (operator clearance)
+	const clearedFactory = ops({ action: "publish", name: "lr-cleared", draft: baseDraft, sessionModel });
+	const clearAuth = createManagerAuthority({ pi_session_id: "sess-lr-cleared" });
+	ops({ action: "resume", factory_id: clearedFactory.factory_id, authority: clearAuth });
+	ops({ action: "submit", factory_id: clearedFactory.factory_id, authority: clearAuth, reference: "ref-cleared", brief: "Uncertain run" });
+	const stuckRun = await ops({ action: "launch", factory_id: clearedFactory.factory_id, authority: clearAuth });
+	const stuckEntry = stuckRun.manifest.pane_manifest[0]!;
+	const stuckConfig = readJson<WorkerConfig>(join(stuckRun.manifest.session_dir, `${stuckEntry.instance_id}.config.json`));
+	atomicJson(
+		resultPath(stuckRun.manifest.session_dir, stuckEntry.instance_id),
+		completionRecord(stuckConfig, { agent_name: stuckEntry.persona_name, node_id: "build", status: "failure", summary: "Boom", detail: "Boom" }, "not_required"),
+	);
+	const db = new DatabaseSync(statePath);
+	try {
+		const row = db.prepare("SELECT * FROM factory_inputs WHERE input_id = ?").get(stuckRun.input_id) as Record<string, unknown>;
+		const bad = buildInputRow({ ...(row as Parameters<typeof buildInputRow>[0]), disposition: "blocked" });
+		db.prepare("UPDATE factory_inputs SET disposition = ?, record_digest = ? WHERE input_id = ?").run(bad.disposition, bad.record_digest, stuckRun.input_id);
+	} finally {
+		db.close();
+	}
+	const decision: ClearanceDecision = { reason: "Verified exited", evidence: "No process alive", acknowledged_unknown_effects: true };
+	const cleared = await ops({
+		action: "clear_hold",
+		factory_id: clearedFactory.factory_id,
+		input_id: stuckRun.input_id,
+		attempt_id: stuckRun.attempt_id,
+		task_id: stuckRun.task_id,
+		authority: clearAuth,
+		confirm: async () => decision,
+	});
+	assert.equal(cleared.cleared, true);
+	revokeManagerAuthority(clearAuth);
+
+	// 5. Running new input after previous failed run (launched last so it can hold the shared checkout)
+	const runningFactory = ops({ action: "publish", name: "lr-running", draft: baseDraft, sessionModel });
+	const runAuth = createManagerAuthority({ pi_session_id: "sess-lr-running" });
+	ops({ action: "resume", factory_id: runningFactory.factory_id, authority: runAuth });
+	await settleSingleRun(runningFactory.factory_id, runAuth, "ref-prev-bad", "failure");
+	ops({ action: "submit", factory_id: runningFactory.factory_id, authority: runAuth, reference: "ref-now", brief: "Second input" });
+	const activeRun = await ops({ action: "launch", factory_id: runningFactory.factory_id, authority: runAuth });
+	const activeBuild = activeRun.manifest.pane_manifest[0]!;
+	const proc = directionProcess(process.pid);
+	atomicJson(readyPath(activeRun.manifest.session_dir, activeBuild.instance_id), {
+		version: 2 as const,
+		task_id: activeRun.task_id,
+		token: activeRun.manifest.token,
+		instance_id: activeBuild.instance_id,
+		session_id: `sess-${activeBuild.instance_id}`,
+		direction_incarnation: "inc-lr-running-1",
+		pid: process.pid,
+		start_time: proc.start,
+		recorded_at: new Date().toISOString(),
+	});
+	atomicJson(join(activeRun.manifest.session_dir, `${activeBuild.instance_id}.progress.json`), {
+		token: activeRun.manifest.token,
+		state: "working",
+		attempt_id: activeBuild.attempt_id,
+		updated_at: Date.now(),
+		started_at: Date.now(),
+	});
+	revokeManagerAuthority(runAuth);
+
+	const env = makeEnv(f.root, {
+		HOME: f.home,
+		PI_BOOTSTRAP_STATE_DIR: join(f.home, ".pi", "agent", "bootstrap-sessions"),
+		PI_FACTORY_STATE_DIR: f.root,
+		PI_FACTORY_COORDINATION_DIR: f.root,
+	});
+
+	type LastRunJson = {
+		attempt_id: string;
+		run_id: string;
+		input_id: string;
+		reference: string;
+		state: "settled" | "cleared";
+		outcome: string | null;
+		ended_at: string | null;
+		restart_pending: boolean;
+		restart_seq?: number;
+		max_restarts?: number;
+		remaining_restarts?: number;
+	} | null;
+
+	const listRes = runCli(["status"], env);
+	assert.equal(listRes.status, 0, `stderr: ${listRes.stderr}`);
+	assert.doesNotMatch(listRes.stdout, /\bsettled\b/i, `status list must not say settled:\n${listRes.stdout}`);
+
+	const listJsonRes = runCli(["status", "--json"], env);
+	assert.equal(listJsonRes.status, 0, `stderr: ${listJsonRes.stderr}`);
+	const listJson = JSON.parse(listJsonRes.stdout) as { factories: Array<{ factory_id: string; name: string; last_run: LastRunJson }> };
+	const rowByName = new Map(listJson.factories.map(row => [row.name, row]));
+
+	const checkDetail = (name: string) => {
+		const textRes = runCli(["status", name], env);
+		assert.equal(textRes.status, 0, `status ${name} stderr: ${textRes.stderr}`);
+		const jsonRes = runCli(["status", name, "--json"], env);
+		assert.equal(jsonRes.status, 0, `status ${name} --json stderr: ${jsonRes.stderr}`);
+		const detailJson = JSON.parse(jsonRes.stdout) as { state: string; last_run: LastRunJson };
+		assert.deepEqual(detailJson.last_run, rowByName.get(name)?.last_run, `${name} list and detail last_run must match`);
+		return { text: textRes.stdout, json: detailJson };
+	};
+
+	// Verify no finished run
+	assert.ok(emptyFactory.factory_id);
+	const noneRes = checkDetail("lr-none");
+	assert.equal(noneRes.json.last_run, null);
+	assert.match(noneRes.text, /^Last run: none$/m);
+
+	// Verify all 6 terminal outcomes + queue table keeps disposition & outcome columns
+	for (const { name, ref, outcome } of outcomeFactories) {
+		const res = checkDetail(name);
+		assert.ok(res.json.last_run);
+		assert.equal(res.json.last_run.state, "settled");
+		assert.equal(res.json.last_run.outcome, outcome);
+		assert.equal(res.json.last_run.reference, ref);
+		assert.equal(res.json.last_run.restart_pending, false);
+		assert.ok(res.json.last_run.ended_at);
+		const timeLabel = expectedLocalTimeLabel(res.json.last_run.ended_at);
+		const lastRunLine = `Last run: ${outcome.toUpperCase()} (${ref}, ${timeLabel})`;
+		assert.ok(res.text.includes(lastRunLine), `expected "${lastRunLine}" in:\n${res.text}`);
+		const lines = res.text.split("\n");
+		assert.ok(lines.findIndex(l => l.startsWith("Last run:")) <= 5, `Last run line should appear near the top:\n${res.text}`);
+		assert.match(res.text, /POS\s+REF\s+DISPOSITION\s+ATTEMPT\s+OUTCOME/);
+		assert.match(res.text, /\bsettled\s+settled\b/, `queue table must keep settled disposition and attempt columns:\n${res.text}`);
+		const listLine = listRes.stdout.split("\n").find(l => l.startsWith(`${name} `))!;
+		assert.ok(listLine.includes(`ended (${outcome})`), `expected ended (${outcome}) in list line: ${listLine}`);
+	}
+
+	// Verify running input keeps previous run outcome visible
+	const runningRes = checkDetail("lr-running");
+	assert.equal(runningRes.json.state, "running");
+	assert.equal(runningRes.json.last_run?.outcome, "failed");
+	assert.equal(runningRes.json.last_run?.reference, "ref-prev-bad");
+	assert.match(runningRes.text, /State:\s+running/);
+	assert.ok(runningRes.text.includes(`Last run: FAILED (ref-prev-bad, ${expectedLocalTimeLabel(runningRes.json.last_run!.ended_at!)})`), runningRes.text);
+	const runningListLine = listRes.stdout.split("\n").find(l => l.startsWith("lr-running "))!;
+	assert.match(runningListLine, /running \(\d+\/\d+\)\s+last=failed/, runningListLine);
+
+	// Verify pending restart
+	const restartRes = checkDetail("lr-restart");
+	assert.equal(restartRes.json.last_run?.outcome, "failed");
+	assert.equal(restartRes.json.last_run?.restart_pending, true);
+	assert.equal(restartRes.json.last_run?.restart_seq, 1);
+	assert.equal(restartRes.json.last_run?.max_restarts, 2);
+	assert.equal(restartRes.json.last_run?.remaining_restarts, 2);
+	assert.ok(restartRes.text.includes(`Last run: FAILED (ref-retry-me, ${expectedLocalTimeLabel(restartRes.json.last_run!.ended_at!)}) — restart pending (1/2)`), restartRes.text);
+	const restartListLine = listRes.stdout.split("\n").find(l => l.startsWith("lr-restart "))!;
+	assert.ok(restartListLine.includes("ended (failed, restart pending)"), restartListLine);
+
+	// Verify operator clearance has no outcome
+	const clearedRes = checkDetail("lr-cleared");
+	assert.equal(clearedRes.json.last_run?.state, "cleared");
+	assert.equal(clearedRes.json.last_run?.outcome, null);
+	assert.equal(clearedRes.json.last_run?.reference, "ref-cleared");
+	const clearedLine = clearedRes.text.split("\n").find(l => l.startsWith("Last run:"))!;
+	assert.equal(clearedLine, `Last run: CLEARED (ref-cleared, ${expectedLocalTimeLabel(clearedRes.json.last_run!.ended_at!)})`);
+	assert.doesNotMatch(clearedLine, /succeeded|failed|partial|skipped|cancelled|blocked|incomplete/i);
+	const clearedListLine = listRes.stdout.split("\n").find(l => l.startsWith("lr-cleared "))!;
+	assert.ok(clearedListLine.includes("ended (cleared)"), clearedListLine);
+	assert.doesNotMatch(clearedListLine, /succeeded|failed|partial|skipped|cancelled|blocked|incomplete|settled/i);
+});
+
+test("pi-factory status handles ended unsettled runs, run-identity matching, deleted runs, and unknown evidence", { timeout: 90000 }, async t => {
+	const f = serviceFixture(t, ["builder"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(statePath, f.service, { coordinationPath });
+	const baseDraft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Last run review regressions",
+		agents: [{ node_id: "build", persona: "builder", sub_task: "Work" }],
+	};
+
+	const finishBuild = (
+		run: Awaited<ReturnType<typeof ops<{ action: "launch"; factory_id: string; authority: ReturnType<typeof createManagerAuthority> }>>>,
+		status: "success" | "failure",
+		reference: string,
+		completedAt?: string,
+	) => {
+		const buildEntry = run.manifest.pane_manifest[0]!;
+		const buildConfig = readJson<WorkerConfig>(join(run.manifest.session_dir, `${buildEntry.instance_id}.config.json`));
+		atomicJson(
+			resultPath(run.manifest.session_dir, buildEntry.instance_id),
+			completionRecord(
+				buildConfig,
+				{ agent_name: buildEntry.persona_name, node_id: "build", status, summary: `${reference} ${status}`, detail: `${reference} ${status}` },
+				"not_required",
+				completedAt,
+			),
+		);
+	};
+
+	// S3: deleted factory after a failed settled run retains its last run instead of saying none.
+	const delPub = ops({ action: "publish", name: "lr-deleted", draft: baseDraft, sessionModel });
+	const delAuth = createManagerAuthority({ pi_session_id: "sess-lr-deleted" });
+	ops({ action: "resume", factory_id: delPub.factory_id, authority: delAuth });
+	ops({ action: "submit", factory_id: delPub.factory_id, authority: delAuth, reference: "ref-del", brief: "Will fail then delete" });
+	const delRun = await ops({ action: "launch", factory_id: delPub.factory_id, authority: delAuth });
+	finishBuild(delRun, "failure", "ref-del");
+	assert.equal((await ops({ action: "settle_run", factory_id: delPub.factory_id, authority: delAuth })).settled, true);
+	await ops({ action: "delete", factory_id: delPub.factory_id, authority: delAuth, confirm: async () => true });
+	revokeManagerAuthority(delAuth);
+
+	// S1: older succeeded settled run followed by newer failed unsettled run (launched last to hold checkout).
+	const unsettledPub = ops({ action: "publish", name: "lr-unsettled", draft: baseDraft, sessionModel });
+	const unsettledAuth = createManagerAuthority({ pi_session_id: "sess-lr-unsettled" });
+	ops({ action: "resume", factory_id: unsettledPub.factory_id, authority: unsettledAuth });
+	ops({ action: "submit", factory_id: unsettledPub.factory_id, authority: unsettledAuth, reference: "ref-old", brief: "Older success" });
+	const oldRun = await ops({ action: "launch", factory_id: unsettledPub.factory_id, authority: unsettledAuth });
+	finishBuild(oldRun, "success", "ref-old");
+	assert.equal((await ops({ action: "settle_run", factory_id: unsettledPub.factory_id, authority: unsettledAuth })).settled, true);
+	ops({ action: "submit", factory_id: unsettledPub.factory_id, authority: unsettledAuth, reference: "ref-new", brief: "Newer unsettled failure" });
+	const newRun = await ops({ action: "launch", factory_id: unsettledPub.factory_id, authority: unsettledAuth });
+	const newCompletedAt = new Date(Date.now() - 60_000).toISOString();
+	finishBuild(newRun, "failure", "ref-new", newCompletedAt);
+	revokeManagerAuthority(unsettledAuth);
+
+	const env = makeEnv(f.root, {
+		HOME: f.home,
+		PI_BOOTSTRAP_STATE_DIR: join(f.home, ".pi", "agent", "bootstrap-sessions"),
+		PI_FACTORY_STATE_DIR: f.root,
+		PI_FACTORY_COORDINATION_DIR: f.root,
+	});
+
+	// S1 checks: list, detail, and JSON all report the newer unsettled failure.
+	const listRes = runCli(["status"], env);
+	assert.equal(listRes.status, 0, `stderr: ${listRes.stderr}`);
+	const unsettledLine = listRes.stdout.split("\n").find(l => l.startsWith("lr-unsettled "))!;
+	assert.ok(unsettledLine.includes("ended (failed)"), unsettledLine);
+
+	const listJsonRes = runCli(["status", "--json"], env);
+	assert.equal(listJsonRes.status, 0, `stderr: ${listJsonRes.stderr}`);
+	const listJson = JSON.parse(listJsonRes.stdout) as {
+		factories: Array<{
+			name: string;
+			run_attempt_id: string | null;
+			summary: { state: string; outcome?: string; settlement?: string };
+			last_run: { attempt_id: string; state: string; outcome: string | null; reference: string; ended_at: string | null } | null;
+		}>;
+	};
+	const unsettledRow = listJson.factories.find(row => row.name === "lr-unsettled")!;
+	assert.equal(unsettledRow.summary.outcome, "failed");
+	assert.equal(unsettledRow.summary.settlement, "unsettled");
+	assert.equal(unsettledRow.run_attempt_id, newRun.attempt_id);
+	assert.equal(unsettledRow.last_run?.state, "unsettled");
+	assert.equal(unsettledRow.last_run?.attempt_id, newRun.attempt_id);
+	assert.equal(unsettledRow.last_run?.outcome, "failed");
+	assert.equal(unsettledRow.last_run?.reference, "ref-new");
+	assert.equal(unsettledRow.last_run?.ended_at, newCompletedAt);
+
+	const detailTextRes = runCli(["status", "lr-unsettled"], env);
+	assert.equal(detailTextRes.status, 0, `stderr: ${detailTextRes.stderr}`);
+	assert.ok(detailTextRes.stdout.includes(`Last run: FAILED (ref-new, ${expectedLocalTimeLabel(newCompletedAt)})`), detailTextRes.stdout);
+	assert.doesNotMatch(detailTextRes.stdout, /Last run: SUCCEEDED|ref-old.*Last run/);
+
+	const detailJsonRes = runCli(["status", "lr-unsettled", "--json"], env);
+	assert.equal(detailJsonRes.status, 0, `stderr: ${detailJsonRes.stderr}`);
+	const detailJson = JSON.parse(detailJsonRes.stdout) as { last_run: typeof unsettledRow.last_run };
+	assert.deepEqual(detailJson.last_run, unsettledRow.last_run);
+
+	// S3 deleted factory check: retains failed settled run rather than printing none.
+	const delTextRes = runCli(["status", "lr-deleted"], env);
+	assert.equal(delTextRes.status, 0, `stderr: ${delTextRes.stderr}`);
+	assert.doesNotMatch(delTextRes.stdout, /^Last run: none$/m);
+	const delJsonRes = runCli(["status", "lr-deleted", "--json"], env);
+	assert.equal(delJsonRes.status, 0, `stderr: ${delJsonRes.stderr}`);
+	const delJson = JSON.parse(delJsonRes.stdout) as { last_run: { state: string; outcome: string | null; reference: string; ended_at: string | null } | null };
+	assert.equal(delJson.last_run?.state, "settled");
+	assert.equal(delJson.last_run?.outcome, "failed");
+	assert.equal(delJson.last_run?.reference, "ref-del");
+	assert.ok(delTextRes.stdout.includes(`Last run: FAILED (ref-del, ${expectedLocalTimeLabel(delJson.last_run!.ended_at!)})`), delTextRes.stdout);
+
+	// S3 list inspection failure check: unknown, not null/none.
+	const failingList = readFactoryStatusList({
+		blockedPaths: [],
+		op: (request: { action: string }) => {
+			if (request.action === "list") {
+				return [{ factory_id: "fac-boom", name: "boom", current_version: "v1", management: "managed", deleted: false }];
+			}
+			throw new Error("unexpected op");
+		},
+		inspectLive: () => {
+			throw new Error("corrupt attempt store");
+		},
+	} as unknown as Parameters<typeof readFactoryStatusList>[0]);
+	assert.deepEqual(failingList.factories[0]?.last_run, { state: "unknown", reason: "This factory's summary could not be read: corrupt attempt store" });
+	assert.equal(formatLastRunLine(failingList.factories[0]!.last_run), "Last run: unknown");
+
+	// S2 run-identity matching checks (cleared run with unsettled settlement + mismatched attempt IDs).
+	const baseRow: StatusFactoryRow = {
+		factory_id: "fac-id",
+		name: "id-check",
+		current_version: "v1",
+		management: "managed",
+		stopped: false,
+		uncertain: false,
+		uncertainty: [],
+		control_error: null,
+		current_error: null,
+		summary: { evidence: "available", state: "ended", outcome: "needs_attention", settlement: "unsettled", queue_depth: 0, attention_count: 1 },
+		run_attempt_id: "att-1",
+		last_run: {
+			attempt_id: "att-1",
+			run_id: "run-1",
+			input_id: "in-1",
+			reference: "ref-1",
+			state: "cleared",
+			outcome: null,
+			ended_at: newCompletedAt,
+			restart_pending: false,
+		},
+	};
+	assert.equal(formatFactoryEndedWord(baseRow), "cleared");
+	assert.equal(formatFactoryStateLabel(baseRow), "ended (cleared)");
+
+	const mismatchedCleared: StatusFactoryRow = { ...baseRow, run_attempt_id: "att-2" };
+	assert.equal(formatFactoryEndedWord(mismatchedCleared), "needs_attention");
+	assert.equal(formatFactoryStateLabel(mismatchedCleared), "ended (needs_attention)");
+
+	const mismatchedRestart: StatusFactoryRow = {
+		...baseRow,
+		summary: { evidence: "available", state: "ended", outcome: "failed", settlement: "settled", queue_depth: 0, attention_count: 0 },
+		run_attempt_id: "att-2",
+		last_run: { ...baseRow.last_run!, state: "settled", outcome: "failed", restart_pending: true },
+	};
+	assert.equal(formatFactoryStateLabel(mismatchedRestart), "ended (failed)");
+});
+
+test("pi-factory status uses cancel record requested_at for cancelled unsettled node and leaves ended_at null if any terminal node lacks a time", { timeout: 90000 }, async t => {
+	const f = serviceFixture(t, ["builder"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(statePath, f.service, { coordinationPath });
+	const draft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Cancelled node end time regression",
+		agents: [
+			{ node_id: "first", persona: "builder", sub_task: "Exit then cancel" },
+			{ node_id: "second", persona: "builder", sub_task: "Finished earlier" },
+		],
+	};
+	const pub = ops({ action: "publish", name: "lr-cancel-time", draft, sessionModel });
+	const auth = createManagerAuthority({ pi_session_id: "sess-lr-cancel-time" });
+	ops({ action: "resume", factory_id: pub.factory_id, authority: auth });
+	ops({ action: "submit", factory_id: pub.factory_id, authority: auth, reference: "ref-cancel", brief: "Two-node cancel" });
+	const run = await ops({ action: "launch", factory_id: pub.factory_id, authority: auth });
+
+	// Node 1 exits without a result/disposition record so it is cancelled solely by cancel record.
+	const firstEntry = run.manifest.pane_manifest.find(e => e.node_id === "first")!;
+	const child = spawn("sleep", ["100"]);
+	const proc = directionProcess(child.pid!);
+	atomicJson(readyPath(run.manifest.session_dir, firstEntry.instance_id), {
+		version: 2 as const,
+		task_id: run.task_id,
+		token: run.manifest.token,
+		instance_id: firstEntry.instance_id,
+		session_id: `sess-${firstEntry.instance_id}`,
+		direction_incarnation: "inc-cancel-time-1",
+		pid: child.pid,
+		start_time: proc.start,
+		recorded_at: new Date().toISOString(),
+	});
+	child.kill("SIGKILL");
+	await once(child, "exit");
+
+	// Node 2 finished 3 hours earlier.
+	const secondEntry = run.manifest.pane_manifest.find(e => e.node_id === "second")!;
+	const secondConfig = readJson<WorkerConfig>(join(run.manifest.session_dir, `${secondEntry.instance_id}.config.json`));
+	const earlierAt = new Date(Date.now() - 3 * 3600_000).toISOString();
+	atomicJson(
+		resultPath(run.manifest.session_dir, secondEntry.instance_id),
+		completionRecord(secondConfig, { agent_name: secondEntry.persona_name, node_id: "second", status: "success", summary: "Early finish", detail: "Early finish" }, "not_required", earlierAt),
+	);
+
+	await ops({
+		action: "cancel_run",
+		factory_id: pub.factory_id,
+		input_id: run.input_id,
+		attempt_id: run.attempt_id,
+		task_id: run.task_id,
+		authority: auth,
+		reason: "Stop run",
+		confirm: async () => true,
+	});
+	revokeManagerAuthority(auth);
+
+	const runCancel = readRunCancelRecordSafe(run.manifest.session_dir, run.task_id);
+	assert.ok(runCancel.record?.requested_at, `expected stored run cancel record, got: ${runCancel.error ?? "none"}`);
+	const expectedCancelAt = runCancel.record.requested_at;
+	assert.ok(Date.parse(expectedCancelAt) > Date.parse(earlierAt));
+
+	const env = makeEnv(f.root, {
+		HOME: f.home,
+		PI_BOOTSTRAP_STATE_DIR: join(f.home, ".pi", "agent", "bootstrap-sessions"),
+		PI_FACTORY_STATE_DIR: f.root,
+		PI_FACTORY_COORDINATION_DIR: f.root,
+	});
+
+	const detailJsonRes = runCli(["status", "lr-cancel-time", "--json"], env);
+	assert.equal(detailJsonRes.status, 0, `stderr: ${detailJsonRes.stderr}`);
+	const detailJson = JSON.parse(detailJsonRes.stdout) as { last_run: { state: string; outcome: string | null; reference: string; ended_at: string | null } | null };
+	assert.equal(detailJson.last_run?.state, "unsettled");
+	assert.equal(detailJson.last_run?.outcome, "cancelled");
+	assert.equal(detailJson.last_run?.reference, "ref-cancel");
+	assert.equal(detailJson.last_run?.ended_at, expectedCancelAt);
+
+	const detailTextRes = runCli(["status", "lr-cancel-time"], env);
+	assert.equal(detailTextRes.status, 0, `stderr: ${detailTextRes.stderr}`);
+	assert.ok(
+		detailTextRes.stdout.includes(`Last run: CANCELLED (ref-cancel, ${expectedLocalTimeLabel(expectedCancelAt)})`),
+		detailTextRes.stdout,
+	);
+
+	// If any terminal node still lacks a known time, ended_at must be null instead of borrowing another node's time.
+	const syntheticInspection = {
+		attempts: [{ attempt_id: "att-x", input_id: "in-x", task_id: "run-x", release_authorized: true, state: "released", updated_at: earlierAt }],
+		queue: [{ input_id: "in-x", reference: "ref-x", has_pending_restart: false }],
+	} as unknown as Parameters<typeof deriveLastRun>[0];
+	const syntheticLive = {
+		state: "ended",
+		outcome: "failed",
+		run: { attempt_id: "att-x" },
+		graph: {
+			evidence: "available",
+			nodes: [
+				{ id: "done", status: "succeeded", current_attempt: { completed_at: earlierAt } },
+				{ id: "notime", status: "failed", current_attempt: {} },
+			],
+		},
+	} as unknown as Parameters<typeof deriveLastRun>[1];
+	const syntheticLastRun = deriveLastRun(syntheticInspection, syntheticLive, []);
+	assert.ok(syntheticLastRun && syntheticLastRun.state === "unsettled");
+	assert.equal(syntheticLastRun.ended_at, null);
 });
 
 test("pending launch_not_released restart shows cause with no retry command, and exhausted non-release shows cause with retry command", { timeout: 60000 }, async t => {

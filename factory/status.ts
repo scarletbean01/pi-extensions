@@ -5,11 +5,12 @@ import {
 	type GraphViewModel,
 	type GraphViewNode,
 } from "../bootstrap/graph-view.ts";
+import { readCancelRecordSafe, readRunCancelRecordSafe } from "../bootstrap/cancellation.ts";
 import type { DirectionRequestView } from "../bootstrap/factory-requests.ts";
 import { resolveFactoryStatePath, type DaemonStatusInfo, type DaemonTakeoverFailure } from "./daemon.ts";
 import { type Inspection, type ReleasedFactoryRun } from "./operations.ts";
 import { validateToken } from "./storage.ts";
-import { buildQueueView, formatQueueTable, type QueueView } from "./queue.ts";
+import { buildQueueView, deriveRunOutcome, formatQueueTable, type QueueView } from "./queue.ts";
 import { liveSnapshot } from "./viewer/live.ts";
 import { queueSnapshot } from "./viewer/queue.ts";
 import { projectViewerDeletion, type ViewerDeletionSummary } from "./viewer/sanitize.ts";
@@ -25,6 +26,31 @@ export type LiveGraphNode = Extract<LiveGraphResult, { evidence: "available" }>[
 export type AttentionSummary = SharedAttentionSummary;
 export type FactoryManagement = "managed" | "unmanaged" | null;
 
+export interface LastRunSummary {
+	attempt_id: string;
+	run_id: string;
+	input_id: string;
+	reference: string;
+	state: "settled" | "cleared" | "unsettled";
+	outcome: string | null;
+	ended_at: string | null;
+	restart_pending: boolean;
+	restart_seq?: number;
+	max_restarts?: number;
+	remaining_restarts?: number;
+}
+
+export interface LastRunUnknown {
+	state: "unknown";
+	reason: string;
+}
+
+export type LastRunValue = LastRunSummary | LastRunUnknown | null;
+
+export function isLastRunSummary(value: LastRunValue): value is LastRunSummary {
+	return value !== null && value.state !== "unknown";
+}
+
 export interface StatusFactoryRow {
 	factory_id: string;
 	name: string;
@@ -36,6 +62,8 @@ export interface StatusFactoryRow {
 	control_error: string | null;
 	current_error: string | null;
 	summary: FactorySummary;
+	run_attempt_id: string | null;
+	last_run: LastRunValue;
 }
 
 export interface StatusDamagedRow {
@@ -103,6 +131,7 @@ export interface StatusDetailResult {
 	uncertain: boolean;
 	uncertainty: string[];
 	summary: FactorySummary | null;
+	last_run: LastRunValue;
 	attention: AttentionSummary | null;
 	queue: QueueView | null;
 	live: LiveSnapshotResult | null;
@@ -230,12 +259,144 @@ interface SharedFactoryEvidence {
 	queue: QueueView;
 	live: LiveSnapshotResult;
 	summary: FactorySummary | null;
+	liveRunAttemptId: string | null;
+	lastRun: LastRunValue;
 	attention: AttentionSummary | null;
 	pendingRequests: StatusPendingRequest[];
 	requestErrors: string[];
 	nodeErrors: string[];
 	uncertainty: string[];
 	uncertain: boolean;
+}
+
+function liveRunAttemptIdOf(live: LiveSnapshotResult): string | null {
+	if (live.run && typeof live.run === "object" && "attempt_id" in live.run && typeof live.run.attempt_id === "string") {
+		return live.run.attempt_id;
+	}
+	return null;
+}
+
+function cancelRequestedAtForNode(
+	release: ReleasedFactoryRun | undefined,
+	node: LiveGraphNode,
+	runCancel: { loaded: boolean; requestedAt: string | null },
+): string | null {
+	if (!release || node.status !== "cancelled") return null;
+	const dir = release.manifest.session_dir;
+	const runId = release.manifest.task_id;
+	const entry = release.manifest.pane_manifest.find(e => e.node_id === node.id);
+	if (entry) {
+		const nodeCancel = readCancelRecordSafe(dir, {
+			run_id: runId,
+			instance_id: entry.instance_id,
+			node_id: entry.node_id,
+			persona_name: entry.persona_name,
+		});
+		if (nodeCancel.record) {
+			const recordAttemptId = nodeCancel.record.identity.attempt_id;
+			if (!recordAttemptId || !node.attempt_id || recordAttemptId === node.attempt_id) {
+				return nodeCancel.record.requested_at;
+			}
+		} else if (nodeCancel.error) {
+			return null;
+		}
+	}
+	if (!runCancel.loaded) {
+		runCancel.loaded = true;
+		const loaded = readRunCancelRecordSafe(dir, runId);
+		runCancel.requestedAt = loaded.record?.requested_at ?? null;
+	}
+	return runCancel.requestedAt;
+}
+
+function latestNodeEndedAt(live: LiveSnapshotResult, release: ReleasedFactoryRun | undefined): string | null {
+	if (live.graph.evidence !== "available" || live.graph.nodes.length === 0) return null;
+	const runCancel: { loaded: boolean; requestedAt: string | null } = { loaded: false, requestedAt: null };
+	let latestMs = -Infinity;
+	let latestIso: string | null = null;
+	for (const node of live.graph.nodes) {
+		const completedAt = node.current_attempt.completed_at;
+		const candidate = typeof completedAt === "string" && completedAt
+			? completedAt
+			: cancelRequestedAtForNode(release, node, runCancel);
+		if (typeof candidate !== "string" || !candidate) return null;
+		const ms = Date.parse(candidate);
+		if (!Number.isFinite(ms)) return null;
+		if (ms > latestMs) {
+			latestMs = ms;
+			latestIso = candidate;
+		}
+	}
+	return latestIso;
+}
+
+function buildLastRunEntry(
+	inspection: Inspection,
+	attempt: Inspection["attempts"][number],
+	state: LastRunSummary["state"],
+	outcome: string | null,
+	endedAt: string | null,
+): LastRunSummary {
+	const queueEntry = inspection.queue.find(entry => entry.input_id === attempt.input_id);
+	const reference = queueEntry?.reference ?? attempt.input_id;
+	const pending = queueEntry?.pending_restart;
+	const restartPending = Boolean(
+		queueEntry?.has_pending_restart && (!pending || pending.from_attempt_id === attempt.attempt_id),
+	);
+	return {
+		attempt_id: attempt.attempt_id,
+		run_id: attempt.task_id,
+		input_id: attempt.input_id,
+		reference,
+		state,
+		outcome,
+		ended_at: typeof endedAt === "string" && endedAt ? endedAt : null,
+		restart_pending: restartPending,
+		...(restartPending && pending
+			? {
+				restart_seq: pending.restart_seq,
+				max_restarts: pending.max_restarts,
+				remaining_restarts: pending.remaining_restarts,
+			}
+			: {}),
+	};
+}
+
+export function deriveLastRun(
+	inspection: Inspection,
+	live?: LiveSnapshotResult | null,
+	releases?: readonly ReleasedFactoryRun[],
+): LastRunValue {
+	if (live && live.state === "ended" && live.graph.evidence === "available") {
+		const liveAttemptId = liveRunAttemptIdOf(live);
+		const liveAttempt = liveAttemptId
+			? inspection.attempts.find(a => a.attempt_id === liveAttemptId && a.release_authorized && a.state === "released")
+			: undefined;
+		if (liveAttempt) {
+			const release = releases?.find(r => r.attempt_id === liveAttempt.attempt_id);
+			const outcome = "outcome" in live && typeof live.outcome === "string" ? live.outcome : "uncertain";
+			return buildLastRunEntry(inspection, liveAttempt, "unsettled", outcome, latestNodeEndedAt(live, release));
+		}
+	}
+	const attempt = inspection.attempts.findLast(
+		a => a.release_authorized && (a.state === "settled" || a.state === "cleared"),
+	);
+	if (attempt) {
+		if (attempt.state === "cleared") {
+			return buildLastRunEntry(inspection, attempt, "cleared", null, attempt.clearance?.cleared_at ?? attempt.updated_at);
+		}
+		return buildLastRunEntry(
+			inspection,
+			attempt,
+			"settled",
+			deriveRunOutcome(attempt) ?? "uncertain",
+			attempt.settlement?.settled_at ?? attempt.updated_at,
+		);
+	}
+	if (live?.state === "uncertain" && inspection.attempts.some(a => a.release_authorized)) {
+		return { state: "unknown", reason: live.reason };
+	}
+	return null;
 }
 
 function collectFactoryEvidence(reader: ViewerReader, factoryId: string): SharedFactoryEvidence {
@@ -259,6 +420,8 @@ function collectFactoryEvidence(reader: ViewerReader, factoryId: string): Shared
 			summary = unavailableSummary(`This factory's summary could not be read: ${msg}`);
 		}
 	}
+	const liveRunAttemptId = liveRunAttemptIdOf(live);
+	const lastRun = deriveLastRun(inspection, live, releases);
 	const { pendingRequests, requestErrors } = readFactoryRequestsEvidence(reader, factoryId, inspection);
 	const nodeErrors = collectNodeEvidenceErrors(live);
 	const uncertainty = [...new Set([
@@ -278,6 +441,8 @@ function collectFactoryEvidence(reader: ViewerReader, factoryId: string): Shared
 		queue,
 		live,
 		summary,
+		liveRunAttemptId,
+		lastRun,
 		attention,
 		pendingRequests,
 		requestErrors,
@@ -380,6 +545,8 @@ export function readFactoryStatusList(reader: ViewerReader, daemon?: DaemonStatu
 				control_error: controlError,
 				current_error: currentError,
 				summary,
+				run_attempt_id: ev.liveRunAttemptId,
+				last_run: ev.lastRun,
 			});
 		} catch (error) {
 			const msg = error instanceof Error ? error.message : String(error);
@@ -395,6 +562,8 @@ export function readFactoryStatusList(reader: ViewerReader, daemon?: DaemonStatu
 				control_error: null,
 				current_error: null,
 				summary: unavailableSummary(explanation),
+				run_attempt_id: null,
+				last_run: { state: "unknown", reason: explanation },
 			});
 		}
 	}
@@ -427,6 +596,7 @@ function damagedDetailResult(
 		uncertain: true,
 		uncertainty: [entry.explanation],
 		summary: null,
+		last_run: { state: "unknown", reason: entry.explanation },
 		attention: null,
 		queue: null,
 		live: null,
@@ -508,6 +678,7 @@ export function readFactoryStatusDetail(reader: ViewerReader, rawTarget: string,
 		uncertain: ev.uncertain,
 		uncertainty: ev.uncertainty,
 		summary: ev.summary,
+		last_run: ev.lastRun,
 		attention: ev.attention,
 		queue: ev.queue,
 		live: ev.live,
@@ -624,14 +795,79 @@ export function formatNodeLine(node: LiveGraphNode): string {
 	return `  ${stripTerminalControl(node.id)}  ${state}${meta}${reason}`;
 }
 
+function pad2(value: number): string {
+	return String(value).padStart(2, "0");
+}
+
+function formatLastRunTime(iso: string | null): string | null {
+	if (!iso) return null;
+	const date = new Date(iso);
+	if (Number.isNaN(date.getTime())) return stripTerminalControl(iso);
+	const now = new Date();
+	const hhmm = `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+	const sameDay = date.getFullYear() === now.getFullYear()
+		&& date.getMonth() === now.getMonth()
+		&& date.getDate() === now.getDate();
+	if (sameDay) return hhmm;
+	return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${hhmm}`;
+}
+
+export function lastRunMatchesSummaryRun(row: StatusFactoryRow): boolean {
+	return isLastRunSummary(row.last_run)
+		&& row.run_attempt_id !== null
+		&& row.last_run.attempt_id === row.run_attempt_id;
+}
+
+export function formatLastRunLine(lastRun: LastRunValue): string {
+	if (!lastRun) return "Last run: none";
+	if (lastRun.state === "unknown") return "Last run: unknown";
+	const ref = stripTerminalControl(lastRun.reference);
+	const time = formatLastRunTime(lastRun.ended_at);
+	const details = [ref, ...(time ? [time] : [])].join(", ");
+	const restart = lastRun.restart_pending
+		? (lastRun.restart_seq !== undefined && lastRun.max_restarts !== undefined
+			? ` — restart pending (${lastRun.restart_seq}/${lastRun.max_restarts})`
+			: " — restart pending")
+		: "";
+	if (lastRun.state === "cleared") {
+		return `Last run: CLEARED (${details})${restart}`;
+	}
+	const outcome = stripTerminalControl(lastRun.outcome ?? "uncertain").toUpperCase();
+	return `Last run: ${outcome} (${details})${restart}`;
+}
+
+export function formatLastRunShortWord(lastRun: LastRunSummary | LastRunUnknown): string {
+	if (lastRun.state === "unknown") return "unknown";
+	const word = lastRun.state === "cleared" ? "cleared" : stripTerminalControl(lastRun.outcome ?? "uncertain");
+	return lastRun.restart_pending ? `${word} (restart pending)` : word;
+}
+
+export function formatFactoryEndedWord(row: StatusFactoryRow): string | null {
+	if (row.summary.evidence === "available" && row.summary.state === "ended") {
+		if (isLastRunSummary(row.last_run) && row.last_run.state === "cleared" && lastRunMatchesSummaryRun(row)) {
+			return "cleared";
+		}
+		if (row.summary.outcome) return stripTerminalControl(row.summary.outcome);
+	}
+	if (isLastRunSummary(row.last_run)) {
+		return row.last_run.state === "cleared" ? "cleared" : stripTerminalControl(row.last_run.outcome ?? "uncertain");
+	}
+	return null;
+}
+
 export function formatFactoryStateLabel(row: StatusFactoryRow): string {
 	if (row.summary.evidence === "unavailable") return "uncertain";
-	const { state, outcome, settlement, progress } = row.summary;
+	const { state, progress } = row.summary;
 	let label = state;
 	if (state === "running" && progress) label = `running (${progress.finished}/${progress.total})`;
-	else if (state === "ended" && (outcome || settlement)) {
-		const parts = [outcome, settlement].filter(Boolean);
-		label = `ended (${parts.join(", ")})`;
+	else if (state === "ended") {
+		const word = formatFactoryEndedWord(row);
+		if (word) {
+			const restartSuffix = isLastRunSummary(row.last_run) && row.last_run.restart_pending && lastRunMatchesSummaryRun(row)
+				? ", restart pending"
+				: "";
+			label = `ended (${word}${restartSuffix})`;
+		}
 	}
 	return row.uncertain && state !== "uncertain" ? `${label} [uncertain]` : label;
 }
@@ -683,6 +919,9 @@ export function formatStatusList(result: StatusListResult, options: { all?: bool
 				: baseMgmt;
 		const mgmt = takeoverFailureIds.has(row.factory_id) ? `${mgmtBase} [takeover refused]` : mgmtBase;
 		const stateLabel = formatFactoryStateLabel(row);
+		const lastRunLabel = row.summary.evidence === "available" && row.summary.state !== "ended" && row.last_run
+			? `  last=${formatLastRunShortWord(row.last_run)}`
+			: "";
 		const queueLabel = row.summary.evidence === "available" ? `queue=${row.summary.queue_depth}` : "queue=?";
 		const attnLabel = row.summary.evidence === "available" ? `attention=${row.summary.attention_count}` : "attention=?";
 		const noteText = row.uncertainty.length > 0
@@ -691,7 +930,7 @@ export function formatStatusList(result: StatusListResult, options: { all?: bool
 				? row.summary.explanation
 				: row.summary.reason ?? "";
 		const note = noteText ? ` — ${stripTerminalControl(noteText)}` : "";
-		lines.push(`${stripTerminalControl(row.name)} (${row.factory_id})  ${stripTerminalControl(row.current_version)}  ${mgmt}  ${stateLabel}  ${queueLabel}  ${attnLabel}${note}`);
+		lines.push(`${stripTerminalControl(row.name)} (${row.factory_id})  ${stripTerminalControl(row.current_version)}  ${mgmt}  ${stateLabel}${lastRunLabel}  ${queueLabel}  ${attnLabel}${note}`);
 	}
 	for (const row of result.damaged) {
 		lines.push(`${stripTerminalControl(row.name)} (${row.factory_id})  ${stripTerminalControl(row.current_version)}  damaged/uncertain — ${stripTerminalControl(row.explanation)}`);
@@ -792,6 +1031,7 @@ export function formatStatusDetail(detail: StatusDetailResult, width = 100): str
 		...formatTakeoverFailureLines(detail.daemon, f.factory_id),
 		`Factory: ${stripTerminalControl(f.name)} (${f.factory_id})`,
 		`Version: ${stripTerminalControl(f.current_version)}  Management: ${mgmt}  Stopped: ${stopped}  State: ${stateLabel}`,
+		formatLastRunLine(detail.last_run),
 		`Reason: ${stripTerminalControl(detail.reason)}`,
 	];
 	if (detail.uncertainty.length > 0) {
