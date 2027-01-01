@@ -5,6 +5,14 @@
 - **Overview and command pages:** `pi-factory --help` explains what factories are and lists each command by purpose. `pi-factory help <command>` and `pi-factory <command> --help` describe one command, its options and examples.
 - **Manual:** `pi-factory help --man | man -l -` shows everything as a man page, generated from the same text.
 
+# Scoped Antigravity delegates can run shell commands
+
+## What is new
+
+- **Shell commands no longer end a scoped `agy` delegate:** `scoped` now also passes `"toolPermission":"proceed-in-sandbox"` in its session-only `--settings`. Before, print mode denied shell commands such as `grep ... | head`, and `agy` ended the turn with an empty `SUCCESS`, reported as `Delegate did not return native structured_output`.
+- **No sandbox bypass requests:** the scoped prompt tells the delegate not to set `BypassSandbox`, because that request is still denied and ends the turn.
+- **Limits:** sandboxed commands cannot write to `$HOME` or `.git` or use the network, but can write to `/tmp`.
+
 # Faster status polling
 
 ## What is new

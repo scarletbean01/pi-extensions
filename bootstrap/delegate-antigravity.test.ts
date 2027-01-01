@@ -379,7 +379,7 @@ test("antigravity buildInvocation emits --no-server, stream-json, scoped posture
 	assert.equal(inv.args[inv.args.indexOf("--add-dir") + 1], "/tmp/session");
 	assert.equal(inv.args[inv.args.indexOf("--mode") + 1], "accept-edits");
 	assert.equal(inv.args.includes("--sandbox"), true);
-	assert.equal(inv.args[inv.args.indexOf("--settings") + 1], JSON.stringify({ allowNonWorkspaceAccess: false }));
+	assert.equal(inv.args[inv.args.indexOf("--settings") + 1], JSON.stringify({ allowNonWorkspaceAccess: false, toolPermission: "proceed-in-sandbox" }));
 	assert.equal(inv.args[inv.args.indexOf("--model") + 1], "Gemini Neon (Medium)");
 	assert.equal(inv.args[inv.args.indexOf("--effort") + 1], "high");
 	assert.equal(inv.args.includes("--dangerously-skip-permissions"), false);
@@ -387,6 +387,7 @@ test("antigravity buildInvocation emits --no-server, stream-json, scoped posture
 	assert.ok(promptArg, "prompt must be attached via -p=...");
 	assert.doesNotMatch(promptArg, /bootstrap_read_input/);
 	assert.match(promptArg, /task-input\.json/);
+	assert.match(promptArg, /Never set BypassSandbox/);
 	assert.match(inv.systemPrompt ?? "", /Build X/);
 	assert.doesNotMatch(inv.systemPrompt ?? "", /bootstrap_read_input/);
 });
@@ -423,6 +424,7 @@ test("antigravity buildInvocation handles bypass posture and rejects undefined H
 	assert.equal(inv.args.includes("--dangerously-skip-permissions"), true);
 	assert.equal(inv.args.includes("--sandbox"), false);
 	assert.equal(inv.args.includes("--settings"), false);
+	assert.doesNotMatch(inv.args.find(arg => arg.startsWith("-p="))!, /BypassSandbox/);
 
 	assert.throws(
 		() => antigravityDelegateAdapter.buildInvocation(config, makeInvocationContext({ baseEnv: { PATH: "/usr/bin" } }) as never),
