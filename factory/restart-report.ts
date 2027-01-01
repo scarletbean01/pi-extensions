@@ -42,6 +42,8 @@ import {
 	type ArtifactRedactionMatcher,
 } from "./viewer/sanitize.ts";
 
+import { nodeFailureSummary } from "./failure-summary.ts";
+
 export interface BuildPreviousRunReportParams {
 	factoryId: string;
 	inputId: string;
@@ -292,6 +294,15 @@ function renderNodeBlock(
 	} else {
 		lines.push(`- ${safeNode.text} (${obs.attempt_status})`);
 	}
+	const failure = nodeFailureSummary(obs, blockedPaths, matcher);
+	if (failure) {
+		for (const [label, value] of [["Provider error", failure.provider_error], ["Last response", failure.last_response], ["Delegate error", failure.error_class]] as const) {
+			if (!value) continue;
+			const excerpt = sanitizeSingleLine(value, budgets.causeMaxChars, blockedPaths, matcher);
+			lines.push(`  ${label}: ${excerpt.text}`);
+			truncated ||= excerpt.truncated;
+		}
+	}
 	return { text: lines.join("\n"), truncated };
 }
 
@@ -307,7 +318,7 @@ function renderNodeSummaryOnlyLine(
 	if (obs.has_result && obs.result_record) raw = obs.result_record.result.summary;
 	else if (obs.has_disposition && obs.disposition_record) raw = obs.disposition_record.reason || `Recorded disposition: ${obs.disposition_record.state}.`;
 	else if (obs.upstream_closed) raw = obs.raw_reason || obs.reason || "Blocked by upstream review closure.";
-	else if (obs.error_source) raw = obs.error_message || obs.evidence_problem || "Execution error without a recorded result.";
+	else if (obs.error_source) raw = nodeFailureSummary(obs, blockedPaths, matcher)?.summary || obs.error_message || obs.evidence_problem || "Execution error without a recorded result.";
 	else if (obs.attempt_status === "cancelled") raw = obs.cancel_reason || "Cancelled.";
 	if (!raw) return stateLine;
 	const clean = sanitizeSingleLine(raw, maxChars, blockedPaths, matcher);

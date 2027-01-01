@@ -19,6 +19,7 @@ import { verifyLaunchTimeEvidenceAtAdmission } from "./launch-evidence.ts";
 import { PREVIOUS_RUN_REPORT_MAX_BYTES } from "./restart-report.ts";
 import { readJson, type BootstrapManifest, type WorkerConfig } from "./session-store.ts";
 import { createManagerAuthority, factoryOperations, revokeManagerAuthority, type ClearanceDecision } from "../factory/operations.ts";
+import { buildPreviousRunReport } from "../factory/restart-report.ts";
 import { createFactoryQueueScheduler } from "../factory/scheduler.ts";
 import { buildQueueView, formatQueueTable } from "../factory/queue.ts";
 import { readFactoryStatusDetail } from "../factory/status.ts";
@@ -1281,6 +1282,31 @@ for (const chain of ["P-A-B-C", "A-B-C-D-E", "max-limit-3-mixed"] as const) {
 		assert.deepEqual(f.open()({ action: "inspect", factory_id: id }).uncertainty, []);
 	});
 }
+
+test("previous run report carries scrubbed errors from an attempt without output", async t => {
+	const f = restartFixture(t);
+	const fac = f.publish("trace-carryover");
+	const authority = f.makeAuthority();
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority });
+	const input = f.open()({ action: "submit", factory_id: fac.factory_id, reference: "trace", brief: "Work", authority });
+	const run = await f.open()({ action: "launch", factory_id: fac.factory_id, authority });
+	const entry = run.manifest.pane_manifest[0]!;
+	writeFileSync(join(run.manifest.session_dir, `${entry.instance_id}.error.json`), JSON.stringify({
+		error: "Worker exited", last_response: "Validation started", provider_error: `Request failed at ${f.dbPath}; Bearer synthetic-restart-token`,
+	}));
+	const definition = f.open()({ action: "inspect", factory_id: fac.factory_id }).definition!;
+	const result = buildPreviousRunReport({
+		factoryId: fac.factory_id, inputId: input.input_id, fromAttemptId: run.attempt_id, fromTaskId: run.task_id,
+		boundVersion: input.bound_version, canonicalCheckout: f.cwd, factoryDbPath: f.dbPath,
+		coordDbPath: join(f.root, "factory-coordination.sqlite"), definition,
+		restartId: "rst-test", restartSeq: 1, maxRestarts: 1, outcome: "failed", observedReason: "Worker exited",
+	});
+	assert.equal(result.ok, true, result.ok ? undefined : result.reason);
+	if (!result.ok) return;
+	assert.match(result.report.report_text, /Last response: Validation started/);
+	assert.match(result.report.report_text, /Provider error: Request failed/);
+	assert.doesNotMatch(result.report.report_text, /synthetic-restart-token|factories\.sqlite/);
+});
 
 test("restarted run receives previous run's scrubbed, separated report without transcripts, logs, or brief drift", async t => {
 	const draft = {

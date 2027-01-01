@@ -580,6 +580,8 @@ export function buildMarkdownReport(results: ReportEntry[], nodeCounts?: NodeAtt
 		if (result.causes?.length) lines.push("Caused by:", ...result.causes.map(cause => `  - ${causeText(cause)}: ${cause.reason}`));
 		if (result.metrics) lines.push(`Metrics: ${Object.entries(result.metrics).map(([key, value]) => `${key}=${value}`).join(", ")}`);
 		if (result.detail) lines.push(`Detail: ${result.detail}`);
+		if (result.provider_error) lines.push(`Provider error: ${result.provider_error}`);
+		if (result.last_response) lines.push(`Last response: ${result.last_response}`);
 		if (result.outputs && Object.keys(result.outputs).length) lines.push(`Outputs: ${JSON.stringify(result.outputs)}`);
 		const audit = extractAuditOutputs(result);
 		if (audit) {

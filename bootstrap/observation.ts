@@ -3669,11 +3669,18 @@ function reportableModelFailure(agent: AgentState): ModelFailureCause | undefine
 	return agent.execution === "needs_attention" && !agent.result_status ? agent.model_failure_cause : undefined;
 }
 
-/** The manual report can account for a resultless model failure, but not for unrelated unfinished work or errors. */
+function reportableAttemptFailure(agent: AgentState): string | undefined {
+	if (agent.result_status || (agent.execution !== "needs_attention" && agent.execution !== "failed")) return undefined;
+	const cause = reportableModelFailure(agent);
+	if (cause) return modelFailureLabel(cause);
+	return agent.last_response || agent.provider_error ? agent.error : undefined;
+}
+
+/** The manual report can account for a recorded resultless failure, but not unrelated unfinished work. */
 export function reportHasOnlyModelFailuresOutstanding(status: RunStatus): boolean {
 	const failures = new Map(status.agents.flatMap(agent => {
-		const cause = reportableModelFailure(agent);
-		return cause ? [[agent.node_id, `${nodeLabel(agent)}: ${modelFailureLabel(cause)}`] as const] : [];
+		const failure = reportableAttemptFailure(agent);
+		return failure ? [[agent.node_id, `${nodeLabel(agent)}: ${failure}`] as const] : [];
 	}));
 	const messages = new Set<string>(failures.values());
 	return failures.size > 0 && !status.delivery_errors.length
@@ -3803,12 +3810,16 @@ export function assembleReportEntries(
 			}
 			continue;
 		}
-		const cause = agent && reportableModelFailure(agent);
-		if (cause) {
+		const failure = agent && reportableAttemptFailure(agent);
+		if (agent && failure) {
+			const cause = reportableModelFailure(agent);
 			seen.add(entry);
+			const outcome = agent.execution === "failed"
+				? { status: "failure", execution_state: "failed" } as const
+				: { status: "needs_attention", execution_state: "needs_attention" } as const;
 			collected.push({
-				agent_name: entry.persona_name, node_id: entry.node_id, status: "needs_attention", execution_state: "needs_attention",
-				summary: modelFailureLabel(cause), detail: "", causes: agent.execution_causes, model_failure_cause: cause,
+				agent_name: entry.persona_name, node_id: entry.node_id, ...outcome,
+				summary: failure, detail: "", causes: agent.execution_causes, ...(cause ? { model_failure_cause: cause } : {}),
 				...projectFailureTrace(agent),
 				...(agent.write_scope ? { write_scope: agent.write_scope } : {}),
 			});

@@ -1,6 +1,6 @@
 import { projectFailureTrace, type FailureTrace } from "../bootstrap/failure-trace.ts";
 import type { ResolvedNodeObservation } from "./viewer/attempt-resolution.ts";
-import { collectArtifactPathTokens, sanitizeOperatorText } from "./viewer/sanitize.ts";
+import { collectArtifactPathTokens, sanitizeOperatorText, type ArtifactRedactionMatcher } from "./viewer/sanitize.ts";
 
 export interface NodeFailureSummary extends FailureTrace {
 	status: string;
@@ -10,7 +10,7 @@ export interface NodeFailureSummary extends FailureTrace {
 }
 
 /** Prefer verified attempt output, then runner diagnostics and recorded disposition/error evidence. */
-export function nodeFailureSummary(obs: ResolvedNodeObservation, blockedPaths: readonly string[]): NodeFailureSummary | undefined {
+export function nodeFailureSummary(obs: ResolvedNodeObservation, blockedPaths: readonly string[], runMatcher?: ArtifactRedactionMatcher): NodeFailureSummary | undefined {
 	if (obs.corrupt_or_unverified || obs.handoff_error) return undefined;
 	const status = obs.attempt_status;
 	if (!["failed", "partial", "blocked", "needs_attention", "cancelled"].includes(status) && !obs.error_source) return undefined;
@@ -18,7 +18,7 @@ export function nodeFailureSummary(obs: ResolvedNodeObservation, blockedPaths: r
 	const disp = obs.disposition_record;
 	const command = result?.command_evidence ?? disp?.command_evidence;
 	const delegate = obs.result_record?.delegate_evidence ?? disp?.delegate_evidence;
-	const tokens = collectArtifactPathTokens(result?.artifacts, blockedPaths[0]);
+	const tokens = runMatcher ?? collectArtifactPathTokens(result?.artifacts, blockedPaths[0]);
 	const safe = (raw: string | undefined | null, limit: number) => raw ? sanitizeOperatorText(raw, limit, blockedPaths, tokens) : "";
 	const trace = projectFailureTrace(obs, blockedPaths, tokens);
 	const runnerError = command?.spawn_error || command?.termination_error || command?.stderr_excerpt;

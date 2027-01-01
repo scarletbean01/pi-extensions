@@ -124,7 +124,7 @@ export interface NotExecutedEntry {
 	command_evidence?: CommandEvidence;
 }
 /** A worker error is evidence about a resultless attempt, not a result submitted by the worker. */
-interface ModelFailureReportEntry {
+interface AttemptFailureReportEntry {
 	agent_name: string;
 	node_id: string;
 	status: "needs_attention";
@@ -133,10 +133,9 @@ interface ModelFailureReportEntry {
 	detail: string;
 	causes: CauseRef[];
 	command_evidence?: undefined;
-	model_failure_cause: import("./model-failure.ts").ModelFailureCause;
 }
-/** One node's line in a report: its worker's result, its model failure, or the record that it did not execute. */
-export type ReportEntry = import("./failure-trace.ts").FailureTrace & ((BootstrapResult & { execution_state?: ExecutionState; execution_reason?: string; causes?: CauseRef[] }) | NotExecutedEntry | ModelFailureReportEntry) & {
+/** One node's line in a report: its worker's result, its recorded failure, or the record that it did not execute. */
+export type ReportEntry = import("./failure-trace.ts").FailureTrace & ((BootstrapResult & { execution_state?: ExecutionState; execution_reason?: string; causes?: CauseRef[] }) | NotExecutedEntry | AttemptFailureReportEntry) & {
 	kind?: NodeKind;
 	delegate_evidence?: DelegateEvidence;
 	model_failure_cause?: import("./model-failure.ts").ModelFailureCause;
