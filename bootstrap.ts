@@ -38,7 +38,7 @@ import {
 	type FactoryCommandMessage,
 } from "./factory/daemon.ts";
 import { sanitizeOperatorText } from "./factory/viewer/sanitize.ts";
-import { buildQueueView, classifyHeldSettlement, formatQueueTable, formatRemovableInputChoice, listRemovableInputs, type RemovableInputEntry } from "./factory/queue.ts";
+import { buildQueueView, classifyHeldSettlement, formatDiscardFactoryChoice, formatQueueTable, formatRemovableInputChoice, listRemovableInputs, type DiscardChoices, type DiscardFactoryChoice, type RemovableInputEntry } from "./factory/queue.ts";
 import { classifyRunAttentionForDaemon, createDaemonRunLogStore, planDaemonRunLogLines, type DaemonRunLogStore } from "./factory/daemon-run-log.ts";
 import { createFactoryQueueScheduler } from "./factory/scheduler.ts";
 import { assertRunnable, removeRunMarker, RUN_MANAGER_ENV, writeRunMarker } from "./factory/run-manager.ts";
@@ -1795,6 +1795,7 @@ export default function (pi: ExtensionAPI) {
 						const pickedAttemptId = picked.attempt_id;
 						const pickedTaskId = picked.task_id;
 						const pickedBrief = picked.brief_preview || "(empty brief)";
+						const clearCommand = options.controlRequest ? `pi-factory clear ${factoryId}` : `/factory clear ${factoryId}`;
 						const currentView = factory({ action: "inspect", factory_id: factoryId });
 						const held = heldReleasedAttempt(currentView);
 						if (
@@ -1811,10 +1812,10 @@ export default function (pi: ExtensionAPI) {
 						}
 						const settlementStatus = classifyHeldSettlement(held);
 						const clearanceNote = settlementStatus.kind === "needs_clearance"
-							? ` This run cannot settle and needs operator clearance (/factory clear ${factoryId}); discard never clears a hold on its own.`
+							? ` This run cannot settle and needs operator clearance (${clearCommand}); discard never clears a hold on its own.`
 							: settlementStatus.kind === "uncertain_not_clearable"
 								? ` This run's evidence is uncertain (${settlementStatus.reason}); operator clearance is not currently eligible, and discard never clears a hold on its own.`
-								: ` If it cannot settle, it will need operator clearance (/factory clear ${factoryId}); discard never clears a hold on its own.`;
+								: ` If it cannot settle, it will need operator clearance (${clearCommand}); discard never clears a hold on its own.`;
 						const invokeCancel = () => factory({
 							action: "cancel_run",
 							factory_id: factoryId,
@@ -1835,8 +1836,10 @@ export default function (pi: ExtensionAPI) {
 						try {
 							result = await invokeCancel();
 						} catch (error) {
+							// The daemon's confirmation round trip must reach the CLI unchanged.
+							if (error instanceof ConfirmationRequiredError) throw error;
 							if (settlementStatus.kind === "needs_clearance") {
-								throw new Error(`${errorMessage(error)}. This run cannot settle and needs operator clearance (/factory clear ${factoryId}); discard never clears a hold on its own.`);
+								throw new Error(`${errorMessage(error)}. This run cannot settle and needs operator clearance (${clearCommand}); discard never clears a hold on its own.`);
 							}
 							if (settlementStatus.kind === "uncertain_not_clearable") {
 								throw new Error(`${errorMessage(error)}. This run's evidence is uncertain (${settlementStatus.reason}); operator clearance is not currently eligible, and discard never clears a hold on its own.`);
@@ -1849,7 +1852,7 @@ export default function (pi: ExtensionAPI) {
 						}
 						if (settlementStatus.kind === "needs_clearance") {
 							ctx.ui.notify(
-								`Cancellation requested for ${result.target.task_id} (input ${result.target.input_id}, ref ${picked.reference}); no restart will follow. This run cannot settle and needs operator clearance (/factory clear ${factoryId}). Capacity stays held until settled or cleared; discard never clears a hold on its own.`,
+								`Cancellation requested for ${result.target.task_id} (input ${result.target.input_id}, ref ${picked.reference}); no restart will follow. This run cannot settle and needs operator clearance (${clearCommand}). Capacity stays held until settled or cleared; discard never clears a hold on its own.`,
 								"warning",
 							);
 						} else if (settlementStatus.kind === "uncertain_not_clearable") {
@@ -1859,7 +1862,7 @@ export default function (pi: ExtensionAPI) {
 							);
 						} else {
 							ctx.ui.notify(
-								`Cancellation requested for ${result.target.task_id} (input ${result.target.input_id}, ref ${picked.reference}); no restart will follow. Cancellation is not instant; capacity stays held until the run settles. Use /factory inspect ${factoryId} to watch settlement. If the run cannot settle, it needs operator clearance (/factory clear ${factoryId}); discard never clears a hold on its own.`,
+								`Cancellation requested for ${result.target.task_id} (input ${result.target.input_id}, ref ${picked.reference}); no restart will follow. Cancellation is not instant; capacity stays held until the run settles. Use ${options.controlRequest ? "pi-factory status" : "/factory inspect"} ${factoryId} to watch settlement. If the run cannot settle, it needs operator clearance (${clearCommand}); discard never clears a hold on its own.`,
 								"info",
 							);
 						}
@@ -1867,13 +1870,76 @@ export default function (pi: ExtensionAPI) {
 					};
 
 					if (rest.length > 2) throw new Error("Usage: /factory discard [factory [input-id]]");
+					const control = options.controlRequest;
+					const collectRemovable = () => {
+						const candidates: DiscardFactoryChoice[] = [];
+						let skippedCount = 0;
+						for (const item of factory({ action: "list" })) {
+							try {
+								const view = factory({ action: "inspect", factory_id: item.factory_id });
+								const itemEntries = listRemovableInputs(view);
+								if (itemEntries.length > 0) {
+									candidates.push({ factory_id: item.factory_id, factory_name: view.factory.name, entries: itemEntries });
+								}
+							} catch {
+								skippedCount++;
+							}
+						}
+						return {
+							candidates,
+							skippedNote: skippedCount > 0 ? ` (${skippedCount} ${skippedCount === 1 ? "factory" : "factories"} could not be inspected)` : "",
+						};
+					};
 					if (rest.length === 2) {
 						const { factoryId, factoryName, capturedBinding, authority } = beginManagerCommand(ctx, rest, { usage: "/factory discard [factory [input-id]]", args: [1, 2], subject: "discard", needsUi: true });
 						const inputId = validateFactoryToken(rest[1], "input_id");
+						if (control) {
+							assertDaemonManagesFactory(factoryId, factoryName, authority, "discard");
+							const entry = listRemovableInputs(factory({ action: "inspect", factory_id: factoryId })).find(item => item.input_id === inputId);
+							const running = entry?.kind === "running_input" ? entry : undefined;
+							const pickedAttemptId = controlText(control, "picked_attempt_id");
+							if (pickedAttemptId !== undefined && running?.attempt_id !== pickedAttemptId) {
+								throw new Error(`The picked run for input ${inputId} is no longer running; nothing changed. Run pi-factory discard again.`);
+							}
+							if (running && control.answers?.picked_discard !== true) {
+								return await runCancelFromDiscard(factoryId, factoryName, running, capturedBinding, authority);
+							}
+						}
 						return await runDiscardInput(factoryId, factoryName, inputId, capturedBinding, authority);
 					}
 					if (inAgentSession()) throw new Error("Factory discard cannot run from a Bootstrap worker session");
 					if (!ctx.hasUI) throw new Error("Factory discard requires an interactive Pi session with a UI");
+					if (control) {
+						// The CLI shows the list itself; only work this daemon manages can be acted on.
+						let choices: DiscardChoices;
+						if (rest.length === 1) {
+							const { factoryId, factoryName, authority } = beginManagerCommand(ctx, rest, { usage: "/factory discard [factory [input-id]]", args: [1, 2], subject: "discard", needsUi: true });
+							assertDaemonManagesFactory(factoryId, factoryName, authority, "discard");
+							const entries = listRemovableInputs(factory({ action: "inspect", factory_id: factoryId }));
+							choices = {
+								factories: entries.length > 0 ? [{ factory_id: factoryId, factory_name: factoryName, entries }] : [],
+								empty_message: `Nothing to discard or cancel in ${factoryName} (${factoryId}).`,
+							};
+						} else {
+							const authority = ensureAuthority(ctx);
+							const { candidates, skippedNote } = collectRemovable();
+							const managed: DiscardFactoryChoice[] = [];
+							const others: string[] = [];
+							for (const candidate of candidates) {
+								try {
+									assertDaemonManagesFactory(candidate.factory_id, candidate.factory_name, authority, "discard");
+									managed.push(candidate);
+								} catch (error) {
+									others.push(errorMessage(error));
+								}
+							}
+							if (managed.length === 0 && others.length > 0) throw new Error(others.join("\n"));
+							for (const other of others) ctx.ui.notify(other, "warning");
+							if (skippedNote && managed.length > 0) ctx.ui.notify(`Factories missing from this list${skippedNote}.`, "warning");
+							choices = { factories: managed, empty_message: `Nothing to discard or cancel in any factory.${skippedNote}` };
+						}
+						return choices;
+					}
 					if (typeof ctx.ui?.select !== "function") throw new Error("Interactive /factory discard requires Pi UI picker support");
 
 					let factoryId: string;
@@ -1892,36 +1958,14 @@ export default function (pi: ExtensionAPI) {
 					} else {
 						capturedBinding = currentBinding(ctx);
 						authority = ensureAuthority(ctx);
-						const listed = factory({ action: "list" });
-						const candidates: Array<{ factoryId: string; factoryName: string; entries: RemovableInputEntry[] }> = [];
-						let skippedCount = 0;
-						for (const item of listed) {
-							try {
-								const view = factory({ action: "inspect", factory_id: item.factory_id });
-								const itemEntries = listRemovableInputs(view);
-								if (itemEntries.length > 0) {
-									candidates.push({ factoryId: item.factory_id, factoryName: view.factory.name, entries: itemEntries });
-								}
-							} catch {
-								skippedCount++;
-							}
-						}
+						const { candidates, skippedNote } = collectRemovable();
 						if (candidates.length === 0) {
-							const skippedNote = skippedCount > 0 ? ` (${skippedCount} ${skippedCount === 1 ? "factory" : "factories"} could not be inspected)` : "";
 							ctx.ui.notify(`Nothing to discard or cancel in any factory.${skippedNote}`, "info");
 							return { discarded: false };
 						}
 						let chosen = candidates[0]!;
 						if (candidates.length > 1) {
-							const factoryChoices = candidates.map(c => {
-								const discardable = c.entries.filter(e => e.discardable).length;
-								const running = c.entries.filter(e => !e.discardable).length;
-								const parts = [
-									discardable > 0 ? `${discardable} discardable` : undefined,
-									running > 0 ? `${running} running` : undefined,
-								].filter(Boolean);
-								return `${c.factoryName} (${c.factoryId}) — ${parts.join(", ")}`;
-							});
+							const factoryChoices = candidates.map(formatDiscardFactoryChoice);
 							const selectedFactory = await ctx.ui.select("Select a factory to discard or cancel work from", factoryChoices);
 							if (typeof selectedFactory !== "string") {
 								ctx.ui.notify("Discard cancelled; nothing changed", "info");
@@ -1935,8 +1979,8 @@ export default function (pi: ExtensionAPI) {
 							chosen = candidates[factoryIdx]!;
 						}
 						assertLiveAuthority(ctx, authority, capturedBinding);
-						factoryId = chosen.factoryId;
-						factoryName = chosen.factoryName;
+						factoryId = chosen.factory_id;
+						factoryName = chosen.factory_name;
 						entries = chosen.entries;
 					}
 

@@ -14,6 +14,7 @@ import {
 	DaemonDownError,
 	isBootstrapWorkerSession,
 	probeDaemon,
+	promptChoice,
 	promptConfirmation,
 	rawDaemonSocketPath,
 	resolveDaemonSocketPath,
@@ -61,6 +62,7 @@ import {
 import { runRunCommand } from "./run.ts";
 import { getFactoryViewerStatus, startFactoryViewer, stopFactoryViewer } from "./viewer-command.ts";
 import { createViewerReader } from "./viewer/server.ts";
+import { formatDiscardFactoryChoice, formatRemovableInputChoice, isDiscardChoices } from "./queue.ts";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const BOOTSTRAP_EXTENSION_PATH = resolve(REPO_ROOT, "bootstrap.ts");
@@ -81,6 +83,8 @@ function usage(): string {
 		"  pi-factory stop <factory> [--yes]",
 		"  pi-factory resume <factory>",
 		"  pi-factory cancel <factory> [--yes]",
+		"  pi-factory discard [<factory> [<input-id>]] [--yes]",
+		"    Without <input-id>, discard shows a numbered list and needs a terminal.",
 		"  pi-factory retry <factory> <input-id> <previous-attempt-id> [--yes]",
 		"  pi-factory submit <factory> [reference] [--file <path>] [--reference <ref>] [--json]",
 		"  pi-factory run <factory> [--file <path|->] [--reference <ref>] [--json]",
@@ -294,6 +298,65 @@ async function runStop(rest: string[]): Promise<number> {
 
 async function runCancel(rest: string[]): Promise<number> {
 	return runTargetConfirmedCommand("cancel", rest);
+}
+
+async function runDiscard(rest: string[]): Promise<number> {
+	let parsed;
+	try {
+		parsed = parseArgs({ args: rest, options: { help: { type: "boolean", short: "h" }, yes: { type: "boolean", short: "y" } }, allowPositionals: true });
+	} catch (error) {
+		process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n${usage()}\n`);
+		return DAEMON_EXIT_CODES.usage;
+	}
+	if (parsed.values.help) {
+		process.stdout.write(`${usage()}\n`);
+		return DAEMON_EXIT_CODES.ok;
+	}
+	if (parsed.positionals.length > 2) {
+		process.stderr.write(`Unexpected argument: ${parsed.positionals[2]}\n${usage()}\n`);
+		return DAEMON_EXIT_CODES.usage;
+	}
+	const [target, inputId] = parsed.positionals;
+	const yes = parsed.values.yes === true;
+	if (inputId !== undefined) return runConfirmedDaemonCommand("discard", parsed.positionals, yes);
+	if (isBootstrapWorkerSession(process.env)) {
+		process.stderr.write('Refusing to run changing command "discard" from inside a Bootstrap worker session.\n');
+		return DAEMON_EXIT_CODES.error;
+	}
+	if (!process.stdin.isTTY || !process.stderr.isTTY) {
+		process.stderr.write(`Without an <input-id>, pi-factory discard needs a terminal to show its list; nothing changed.\n${usage()}\n`);
+		return DAEMON_EXIT_CODES.usage;
+	}
+	const res = await sendDaemonRequest(resolveDaemonSocketPath(process.env), { action: "discard", args: target === undefined ? [] : [target] });
+	if (!res.ok) {
+		writeMessages(res.messages, process.stderr, safeCommandText);
+		process.stderr.write(`${safeCommandText(res.error)}\n`);
+		return DAEMON_EXIT_CODES.error;
+	}
+	writeMessages(res.messages, process.stderr, safeCommandText);
+	if (!isDiscardChoices(res.data)) throw new Error("The factory daemon did not return a discard list; restart it so it runs the same version as this command.");
+	const choose = async (title: string, labels: string[]) => {
+		const index = await promptChoice(title, labels.map(stripTerminalControl));
+		if (index === undefined) process.stderr.write("Cancelled; nothing changed.\n");
+		return index;
+	};
+	const { factories } = res.data;
+	if (factories.length === 0) {
+		process.stdout.write(`${safeCommandText(res.data.empty_message)}\n`);
+		return DAEMON_EXIT_CODES.ok;
+	}
+	const factoryIndex = factories.length === 1 ? 0 : await choose("Select a factory to discard or cancel work from", factories.map(formatDiscardFactoryChoice));
+	if (factoryIndex === undefined) return DAEMON_EXIT_CODES.error;
+	const chosen = factories[factoryIndex]!;
+	const entryIndex = await choose(
+		`Select work to discard or cancel in ${stripTerminalControl(chosen.factory_name)} (${stripTerminalControl(chosen.factory_id)})`,
+		chosen.entries.map(formatRemovableInputChoice),
+	);
+	if (entryIndex === undefined) return DAEMON_EXIT_CODES.error;
+	const entry = chosen.entries[entryIndex]!;
+	// The daemon does only what was picked: a queued entry is never cancelled, and a run only while it is still that run.
+	return runConfirmedDaemonCommand("discard", [chosen.factory_id, entry.input_id], yes, undefined,
+		entry.discardable ? { picked_discard: true } : { picked_attempt_id: entry.attempt_id });
 }
 
 async function runResume(rest: string[]): Promise<number> {
@@ -1331,6 +1394,7 @@ async function main(argv: string[]): Promise<number> {
 	if (subcommand === "stop") return runStop(rest);
 	if (subcommand === "resume") return runResume(rest);
 	if (subcommand === "cancel") return runCancel(rest);
+	if (subcommand === "discard") return runDiscard(rest);
 	if (subcommand === "retry") return runRetry(rest);
 	if (subcommand === "submit") return runSubmit(rest);
 	if (subcommand === "run") return runRunCommand(rest, { env: process.env, cwd: process.cwd(), bootstrapPath: BOOTSTRAP_EXTENSION_PATH, readBrief: readSubmitBrief });
