@@ -110,6 +110,7 @@ test("pi-factory receipt reads both settled runs of a restarted input after the 
 	assert.equal(receipt.outcome, "succeeded");
 	assert.deepEqual(receipt.runs.map((run: any) => run.task_id), run_ids);
 	assert.deepEqual(receipt.runs.map((run: any) => run.outcome), ["failed", "succeeded"]);
+	assert.deepEqual(receipt.runs.map((run: any) => run.error), [undefined, undefined]);
 	assert.deepEqual(receipt.runs.map((run: any) => run.nodes.map((node: any) => [node.node_id, node.state])), [[["check", "failed"]], [["check", "succeeded"]]]);
 	assert.equal(receipt.runs[0].nodes[0].command.exit_code, 3);
 	assertStateDirUnchanged(stateDir, stateBefore);
@@ -121,6 +122,8 @@ test("pi-factory receipt reads both settled runs of a restarted input after the 
 	assert.equal(text.status, 0, text.stderr);
 	assert.match(text.stdout, /^Outcome: merged$/m);
 	assert.match(text.stdout, /check: failed.*exit code 3/);
+	assert.doesNotMatch(text.stdout, /settlement:/);
+	assert.doesNotMatch(text.stdout.split("  Run 2:")[1]!, /^\s+Error:/m);
 });
 
 test("pi-factory run refuses a factory it must not touch, says why and changes nothing", { timeout: 150_000 }, async t => {

@@ -92,7 +92,7 @@ test("pi-factory receipt reads historical inputs and recorded node errors withou
 	assert.ok(text.stdout.includes(run.manifest.task_id));
 	assert.match(text.stdout, /build.*provider unavailable.*unconfirmed/);
 	assert.doesNotMatch(text.stdout, /\x1b/);
-	for (const token of [input.input_id, "case-failed", "case-f", "2"]) {
+	for (const token of [input.input_id, input.input_id.slice(0, 12), "case-failed", "case-f", "2"]) {
 		const result = runCli(["receipt", factory_id, token, "--json"], env);
 		assert.equal(result.status, 0, result.stderr);
 		const receipt = JSON.parse(result.stdout);
@@ -104,14 +104,26 @@ test("pi-factory receipt reads historical inputs and recorded node errors withou
 	assert.equal(discarded.status, 0, discarded.stderr);
 	assert.equal(JSON.parse(discarded.stdout).disposition, "discarded");
 	const ambiguous = runCli(["receipt", factory_id, "case-"], env);
-	assert.notEqual(ambiguous.status, 0);
+	assert.equal(ambiguous.status, 1, ambiguous.stderr);
+	assert.equal(ambiguous.stdout, "");
 	assert.match(ambiguous.stderr, /#1 case-dropped/);
 	assert.match(ambiguous.stderr, /#2 case-failed/);
 	const missing = runCli(["receipt", factory_id, "--json"], env);
-	assert.notEqual(missing.status, 0);
+	assert.equal(missing.status, 2, missing.stderr);
 	assert.match(missing.stderr, /Usage: pi-factory receipt/);
 	assert.equal(missing.stdout, "");
 	assertStateDirUnchanged(f.root, before);
+
+	const db = new DatabaseSync(join(f.root, "factories.sqlite"));
+	try {
+		db.prepare("UPDATE factory_attempts SET record_digest = ? WHERE attempt_id = ?").run("0".repeat(64), run.attempt_id);
+	} finally { db.close(); }
+	const damaged = runCli(["receipt", factory_id, "2", "--json"], env);
+	assert.equal(damaged.status, 0, damaged.stderr);
+	const receipt = JSON.parse(damaged.stdout);
+	assert.equal(receipt.input_id, input.input_id);
+	assert.equal(receipt.runs[0].evidence, "unavailable");
+	assert.match(receipt.runs[0].evidence_error, /attempt evidence mismatch/i);
 });
 
 test("pi-factory status reports no factories when store is empty (text and --json) without writing storage", () => {
@@ -1198,6 +1210,15 @@ test("pi-factory status shows last run outcomes, running overlap, pending restar
 		PI_FACTORY_COORDINATION_DIR: f.root,
 	});
 
+	const clearedReceipt = runCli(["receipt", "lr-cleared", "ref-cleared"], env);
+	assert.equal(clearedReceipt.status, 0, clearedReceipt.stderr);
+	assert.match(clearedReceipt.stdout, /^State: cleared$/m);
+	assert.doesNotMatch(clearedReceipt.stdout, /clearance:|^\s+Error:/m);
+	assert.equal(clearedReceipt.stdout.match(/Boom/g)?.length, 1, clearedReceipt.stdout);
+	const clearedJson = runCli(["receipt", "lr-cleared", "ref-cleared", "--json"], env);
+	assert.equal(clearedJson.status, 0, clearedJson.stderr);
+	assert.equal(JSON.parse(clearedJson.stdout).runs[0].error, undefined);
+
 	type LastRunJson = {
 		attempt_id: string;
 		run_id: string;
@@ -1633,6 +1654,14 @@ test("pending launch_not_released restart shows cause with no retry command, and
 	const att1 = ops({ action: "inspect", factory_id: published.factory_id }).attempts.find(a => a.input_id === submitted.input_id)!;
 	assert.equal(att1.state, "proven_not_released");
 	assert.equal(att1.error, PROVEN_NON_RELEASE_ERROR);
+	const launchReceipt = runCli(["receipt", "restart-attn-factory", "rst-ref-1", "--json"], env);
+	assert.equal(launchReceipt.status, 0, launchReceipt.stderr);
+	const launchError: string = JSON.parse(launchReceipt.stdout).runs[0].error;
+	assert.match(launchError, /hc-restart-boom/);
+	assert.equal(launchError.includes(secret), false);
+	assert.equal(launchError.includes(leakedPath), false);
+	assert.doesNotMatch(launchError, /\x1b/);
+	assert.ok(Array.from(launchError).length <= 500);
 	assert.equal(pendingJson.queue.inputs.find(i => i.input_id === submitted.input_id)?.attempt_state, "proven_not_released");
 	const pendingItem = pendingJson.attention.items.find(i => i.source === "pending_restart" && i.attemptId === att1.attempt_id)!;
 	assert.ok(pendingItem, `expected pending_restart item:\n${pendingJsonRes.stdout}`);

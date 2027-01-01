@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { stripVTControlCharacters } from "node:util";
 import { cancelPath, readRunCancelRecordSafe } from "../bootstrap/cancellation.ts";
@@ -1618,9 +1618,9 @@ export function inspectLaunchEvidenceDetail(params: InspectLaunchEvidenceParams)
 
 function readAbortError(abortPath: string): string | undefined {
 	try {
-		if (!pathEntryExists(abortPath)) return undefined;
-		const abort = readRegularJsonNoSymlink<{ error?: unknown }>(abortPath, "abort.json");
-		return typeof abort.error === "string" && abort.error.trim() ? abort.error.trim() : undefined;
+		const saved = readBoundedRegularJsonIfExists<{ error?: unknown } | null>(dirname(abortPath), abortPath, "abort.json");
+		const error = saved.exists ? saved.value?.error : undefined;
+		return typeof error === "string" ? error.trim() || undefined : undefined;
 	} catch {
 		return undefined;
 	}
@@ -1681,10 +1681,13 @@ function receiptDiagnostic(value: string | undefined): string | undefined {
 function receiptRunDetails(
 	ctx: Pick<PassiveInspectionContext, "path" | "coordPath">,
 	factory: Identity,
-	attempt: StoredAttempt,
+	attempt: AttemptSummary,
+	releaseTokenDigest: StoredAttempt["release_token_digest"],
+	checkoutKey: StoredAttempt["checkout_key"],
 	definition: Definition | undefined,
 ): Pick<ReceiptRunView, "nodes" | "error" | "evidence" | "evidence_error"> {
-	const error = receiptDiagnostic(attempt.error ?? undefined);
+	const launchFailed = attempt.state === "failed_before_release" || attempt.state === "proven_not_released";
+	const error = receiptDiagnostic(launchFailed ? readLaunchFailureCause(attempt) : attempt.error ?? undefined);
 	if (!attempt.release_authorized) return { error };
 	try {
 		if (!definition) throw new Error(`Bound version ${attempt.bound_version} is unavailable`);
@@ -1697,10 +1700,10 @@ function receiptRunDetails(
 				version: 1, factory_id: factory.factory_id, factory_name: factory.name,
 				input_id: attempt.input_id, attempt_id: attempt.attempt_id, request_id: attempt.request_id,
 				bound_version: attempt.bound_version, canonical_checkout: attempt.canonical_checkout,
-				checkout_key: attempt.checkout_key, state_db_path: ctx.path, coord_db_path: ctx.coordPath,
+				checkout_key: checkoutKey, state_db_path: ctx.path, coord_db_path: ctx.coordPath,
 			},
 		});
-		if (digest(manifest.token) !== attempt.release_token_digest) throw new Error("Run manifest token contradicts release authorization");
+		if (digest(manifest.token) !== releaseTokenDigest) throw new Error("Run manifest token contradicts release authorization");
 		if (manifest.status === "cleaned") throw new Error("Run session evidence was removed");
 		const { observations } = resolveRunObservations(factory.factory_id, {
 			manifest, definition, attempt_id: attempt.attempt_id, bound_version: attempt.bound_version,
@@ -1708,13 +1711,15 @@ function receiptRunDetails(
 		return { error, nodes: [...observations].map(([node_id, obs]) => {
 			const message = receiptDiagnostic(obs.error_message);
 			const evidence_error = receiptDiagnostic(obs.damage_detail);
+			const summary = receiptDiagnostic(obs.summary);
+			const reason = receiptDiagnostic(obs.reason);
 			return {
 				node_id, state: obs.status,
 				...(obs.command ? { command: obs.command } : {}),
-				...(obs.summary ? { summary: receiptDiagnostic(obs.summary) } : {}),
+				...(summary ? { summary } : {}),
 				...(message && obs.error_source ? { recorded_error: { message, source: obs.error_source, verification: "unconfirmed" as const } } : {}),
 				...(evidence_error ? { evidence_error } : {}),
-				...(!message && !evidence_error && obs.reason ? { reason: receiptDiagnostic(obs.reason) } : {}),
+				...(!message && !evidence_error && reason && reason !== summary ? { reason } : {}),
 			};
 		}) };
 	} catch (failure) {
@@ -2699,7 +2704,9 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 						...(outcome ? { outcome } : {}),
 						created_at: att.created_at,
 						updated_at: att.updated_at,
-						...(selector !== undefined ? receiptRunDetails(ctx, row, attemptRows[idx]!, maybeCatalog?.definitionsByVersion.get(att.bound_version)) : {}),
+						...(selector !== undefined ? receiptRunDetails(ctx, row, att,
+							attemptRows[idx]!.release_token_digest, attemptRows[idx]!.checkout_key,
+							maybeCatalog?.definitionsByVersion.get(att.bound_version)) : {}),
 						...(launchedBy ? {
 							restart: {
 								restart_id: launchedBy.restart_id,
