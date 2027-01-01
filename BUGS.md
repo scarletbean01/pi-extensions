@@ -870,6 +870,51 @@ Priorities:
 - **What happens:** it takes "no longer watched" to mean already released. The watcher also unwatches when `verify_manager` throws, for example on a locked store, which would leave the factory managed by a dead process without saying so. Found by reading.
 - **Fix:** check the management record, or flag the leave request.
 
+### BUG-253: The finished-but-held stop of `run` has no test
+- **Where:** `factory/run-wait.ts`, `factory/run.ts`. **Found:** one-shot run ticket 12 review 1. **Owner:** none yet.
+- **What happens:** part of an acceptance criterion is proven only by reading.
+- **Fix:** add a test.
+
+### BUG-254: The "wait for it to finish before retrying" wording has no test
+- **Where:** `factory/inspection.ts`. **Found:** one-shot run ticket 12 review 1. **Owner:** none yet.
+- **What happens:** the test that covered it was removed because `run` now ends on that state.
+- **Fix:** cover the wording at the inspection level.
+
+### BUG-255: `--timeout` does not apply while the private manager starts
+- **Where:** `factory/run.ts`, `docs/factory-guide.md`. **Found:** one-shot run ticket 12 review 1. **Owner:** none yet.
+- **What happens:** startup can take up to 120 s; the guide mentions only a launch or settlement in progress.
+- **Fix:** apply the timeout, or say so in the guide.
+
+### BUG-256: A Restart that cannot start is treated as if nothing ran
+- **Where:** `factory/run.ts`. **Found:** one-shot run ticket 12 review 1. **Owner:** none yet.
+- **What happens:** the comment "Nothing ran and nothing is held" is wrong after a settled first run, and by reading `run` exits 1 although a run took place.
+- **Fix:** count the earlier run in the result and exit code.
+
+### BUG-257: No test sends a signal at the `Proceed? [y/N]` prompt
+- **Where:** `factory/run.ts`. **Found:** one-shot run ticket 12 review 2. **Owner:** none yet.
+- **What happens:** it behaves correctly today (checked by the reviewer).
+- **Fix:** add a test.
+
+### BUG-258: An unreleased launch names only the daemon route
+- **Where:** `factory/run.ts`, `factory/run-wait.ts`. **Found:** one-shot run ticket 12 review 2. **Owner:** none yet.
+- **What happens:** `/factory resume` then `/factory discard` in Pi needs no daemon and is not printed.
+- **Fix:** print it too, as the Direction request stop does.
+
+### BUG-259: A join with one failed source is not counted as starved
+- **Where:** `factory/run-wait.ts` (`starved`). **Found:** one-shot run ticket 12 review 3. **Owner:** none yet.
+- **What happens:** with no source still able to move it counts as able to move. No effect with real nodes today.
+- **Fix:** count it as starved.
+
+### BUG-260: An ended holder with a pending request gets 15 s, not 60 s
+- **Where:** `factory/run-wait.ts`. **Found:** one-shot run ticket 12 review 4. **Owner:** none yet.
+- **What happens:** if its review loop fails by itself and its watcher is delayed that long, the waiting `run` exits 1 and wrongly says "it needs a person". By reading.
+- **Fix:** give it the 60 s limit.
+
+### BUG-261: The guide explains the 60 s limit only for nodes that cannot move
+- **Where:** `docs/factory-guide.md`. **Found:** one-shot run ticket 12 review 4. **Owner:** none yet.
+- **What happens:** the minute for an ended holder is mentioned only in the bullet above.
+- **Fix:** mention both.
+
 ## Known limits (no fix requested)
 
 - A model with no credential configured at all is rejected before the run starts, so no cause is recorded. The README says so. (03 review 1)
