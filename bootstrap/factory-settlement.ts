@@ -7,6 +7,8 @@ import type { RunState } from "./outcomes.ts";
 export interface LocalExecutionObservation {
 	label: string;
 	state: "empty" | "live" | "unknown";
+	/** True only when a delegate runner is alive and has not yet created its execution handle. Does not relax settlement or clearance checks. */
+	pending_start?: true;
 }
 
 export function localExecutionRisks(observations: readonly LocalExecutionObservation[]): string[] {
@@ -30,6 +32,8 @@ export interface SettlementInput {
 export interface SettlementObservations {
 	/** True when the run's status could not be read at all, so these observations are only what could be recovered. */
 	evidence_unreadable?: true;
+	/** True when execution_settlement is "unknown" solely because local command/delegate execution is live or pending start under a live runner. */
+	local_execution_active_only?: true;
 	cancellation: { intent: "none" | "requested" | "unknown"; reason?: string; requested_at?: string; error?: string };
 	resource_closure: { state: "closed" | "unknown"; recorded_closed: string[]; not_recorded_closed: string[] };
 	/** `settled` only on reliable evidence that no attempt, revision or in-flight tool can still act; never from tabs, heartbeat or cancellation alone. */
@@ -56,7 +60,9 @@ export function observeSettlement(input: SettlementInput): SettlementObservation
 	const blockers: string[] = [];
 	const unknown: string[] = [];
 	// A known local execution boundary must be verified empty; an exited runner is not proof.
-	const risk = localExecutionRisks(input.localExecution ?? []);
+	const localObs = input.localExecution ?? [];
+	const risk = localExecutionRisks(localObs);
+	const activeLocalCount = localObs.filter(obs => obs.state === "live" || (obs.state === "unknown" && obs.pending_start === true)).length;
 	unknown.push(...risk);
 	if (cancellation.intent === "unknown") unknown.push(`cancellation record is unreadable (${cancellation.error})`);
 	if (input.sessionDirRemoved) unknown.push("run session evidence is no longer present");
@@ -92,6 +98,7 @@ export function observeSettlement(input: SettlementInput): SettlementObservation
 		? { state: "unknown", reason: unknown.join("; ") }
 		: blockers.length ? { state: "unsettled", reason: blockers.join("; ") }
 		: { state: "settled", reason: "every node is terminal; nothing is cancelling, parked, working or pending" };
+	const local_execution_active_only = unknown.length > 0 && unknown.length === activeLocalCount ? true : undefined;
 	const attention = ["failed", "needs_attention", "blocked", "partial"].includes(input.outcome.state) ? [`run outcome is ${input.outcome.state}`] : [];
-	return { cancellation, resource_closure, execution_settlement, outcome: input.outcome.state, resume_risk: [...new Set(risk)], attention };
+	return { ...(local_execution_active_only ? { local_execution_active_only } : {}), cancellation, resource_closure, execution_settlement, outcome: input.outcome.state, resume_risk: [...new Set(risk)], attention };
 }

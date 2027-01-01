@@ -7,6 +7,8 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { clipGraphText } from "./graph-view.ts";
+import { formatStatusDetail, formatStatusList, monitorDetail, monitorList } from "../factory/status-view.ts";
+import { CLEAR_SAFETY_REMINDER, type StatusDetailResult, type StatusListResult } from "../factory/status.ts";
 import { createManagerAuthority, factoryOperations, revokeManagerAuthority, type ClearanceDecision } from "../factory/operations.ts";
 import { buildInputRow } from "./factory-records.ts";
 import { createRequest, directionProcess, inTransaction, openRequestDatabase } from "./factory-requests.ts";
@@ -414,6 +416,10 @@ test("pi-factory monitor keeps status detail content and uses a narrow Run graph
 	const before = snapshotStateDir(f.root);
 	const status = runCli(["status", "monitor-detail"], env);
 	assert.equal(status.status, 0, `stderr: ${status.stderr}`);
+	assert.match(status.stdout, /Queue \(1 active · 20\/32 queued · 10 closed omitted\)/);
+	assert.match(status.stdout, /\bhistory-open-1\b/);
+	assert.match(status.stdout, /\+17 more waiting/);
+	assert.match(status.stdout, /Slots: factory \+ checkout held by/);
 	for (const width of [28, 40, 80]) {
 		const monitor = runInPty(["monitor", "monitor-detail", "--interval", "0.1"], env, 0.1, width, 24);
 		assert.equal(monitor.status, 0, `stderr: ${monitor.stderr}`);
@@ -424,9 +430,8 @@ test("pi-factory monitor keeps status detail content and uses a narrow Run graph
 		assert.match(detailFrame, /^! monitor-detail v1\b/m);
 		assert.match(detailFrame, /RUNNING/);
 		assert.doesNotMatch(detailFrame, /STOPPED/);
-		assert.match(detailFrame, /Queue: 20 waiting/);
-		assert.match(detailFrame, /#\d+ history-open-1\b/);
-		assert.match(detailFrame, /\+17 more waiting/);
+		assert.match(detailFrame, width >= 40 ? /Queue \(1 active · 20\/32 queued/ : /Queue \(1 active/);
+		assert.match(detailFrame, /Slots:/);
 		assert.match(detailFrame, /Action needed \(1\)/);
 		assert.match(detailFrame, /^Run {2}…[0-9a-f]{8}\b/m);
 		assert.match(detailFrame, /build/);
@@ -481,7 +486,7 @@ test("pi-factory monitor keeps status detail content and uses a narrow Run graph
 		assert.match(damagedFrame, /UNCERTAIN/);
 		assert.match(damagedFrame, /Evidence: uncertain/);
 		assert.doesNotMatch(damagedFrame, /STOPPED|Nothing needs attention/);
-		assert.match(damagedFrame, /Queue:/);
+		assert.match(damagedFrame, /Queue \(/);
 
 		const damagedList = runInPty(["monitor", "--interval", "0.1"], env, 0.1, width, 24);
 		assert.equal(damagedList.status, 0, `stderr: ${damagedList.stderr}`);
@@ -638,7 +643,7 @@ test("pi-factory monitor preserves five-node Run graph, late failure, explanatio
 		assert.match(short, /^! five-node[^\n]*(ENDED|\n[^\n]*ENDED)/m);
 		assert.match(short, /↳ failed: late-failure[^\n]*…$/im);
 		assert.doesNotMatch(short, /^Run {2}[^\n]*\n…/m);
-		if (rows === 18) assert.match(short, /Queue: /);
+		if (rows === 18) assert.match(short, /Queue \(/);
 	}
 	const crowded = runInPty(["monitor", "five-node-monitor"], env, 0.1, 28, 29);
 	assert.equal(crowded.status, 0, crowded.stderr);
@@ -1514,6 +1519,129 @@ test("monitor shows needs_attention disposition error once as unconfirmed and ex
 		const reason = "The worker exited without a verified result.";
 		assert.equal(flat.split(reason).length - 1, 1, frame);
 		assert.doesNotMatch(flat, /Uncertainty: Node build:/);
+	}
+});
+
+test("monitor keeps clear command paired atomically with its safety reminder across truncation and narrow panes", () => {
+	const factoryId = "11111111-2222-4333-8444-555555555555";
+	const cancelAt = "2027-01-01T12:34:56.000Z";
+	const clearCmd = `pi-factory clear ${factoryId}`;
+	const nextAction = {
+		kind: "clear" as const,
+		command: clearCmd,
+		safety_reminder: CLEAR_SAFETY_REMINDER,
+		cancel_requested: { at: cancelAt },
+		reason: "Execution settlement is unknown; operator clearance is eligible.",
+		hold: {
+			factory_id: factoryId,
+			input_id: "sub-1",
+			attempt_id: "att-1",
+			task_id: "task-1",
+			state: "released",
+			release_authorized: true,
+		},
+	};
+	const detail: StatusDetailResult = {
+		daemon: { running: true, socket_path: "/tmp/test.sock", pid: 42 },
+		factory: {
+			factory_id: factoryId,
+			name: "stuck-mon",
+			current_version: "v1",
+			management: "managed",
+			stopped: false,
+			deleted: false,
+			deletion: null,
+			control_error: null,
+			current_error: null,
+		},
+		state: "uncertain",
+		reason: "Execution settlement is unknown",
+		needs_you: false,
+		needs_you_items: [],
+		uncertain: true,
+		uncertainty: ["Execution settlement is unknown"],
+		summary: {
+			evidence: "available",
+			state: "uncertain",
+			queue_depth: 0,
+			attention_count: 0,
+		},
+		last_run: null,
+		attention: { deleted: false, readable: true, total: 0, items: [] },
+		queue: null,
+		live: null,
+		graph: { evidence: "unavailable", absence: "evidence unavailable", explanation: "unknown" },
+		nodes: [],
+		pending_requests: [],
+		request_errors: [],
+		node_errors: [],
+		next_action: nextAction,
+	};
+	const list: StatusListResult = {
+		daemon: { running: true, socket_path: "/tmp/test.sock", pid: 42 },
+		factories: [
+			{
+				factory_id: factoryId,
+				name: "stuck-mon",
+				current_version: "v1",
+				management: "managed",
+				stopped: false,
+				needs_you: false,
+				uncertain: true,
+				uncertainty: ["Execution settlement is unknown"],
+				control_error: null,
+				current_error: null,
+				summary: { evidence: "available", state: "uncertain", queue_depth: 0, attention_count: 0 },
+				run_attempt_id: "att-1",
+				last_run: null,
+				next_action: nextAction,
+			},
+			{
+				factory_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+				name: "healthy-mon",
+				current_version: "v1",
+				management: "managed",
+				stopped: false,
+				needs_you: false,
+				uncertain: false,
+				uncertainty: [],
+				control_error: null,
+				current_error: null,
+				summary: { evidence: "available", state: "running", queue_depth: 0, attention_count: 0, progress: { total: 1, finished: 0, active: [] } },
+				run_attempt_id: "att-2",
+				last_run: null,
+			},
+		],
+		damaged: [],
+		deleted: [],
+	};
+
+	// Full detail and list render cancel time first, bare clear, and adjacent safety reminder.
+	const fullDetail = formatStatusDetail(detail, { width: 100 });
+	assert.ok(fullDetail.indexOf(cancelAt) < fullDetail.indexOf(clearCmd), fullDetail);
+	assert.ok(fullDetail.indexOf(clearCmd) < fullDetail.indexOf(CLEAR_SAFETY_REMINDER), fullDetail);
+	const fullList = formatStatusList(list, { width: 100 });
+	assert.match(fullList, /Action needed \(1\)/);
+	assert.ok(fullList.indexOf(cancelAt) < fullList.indexOf(clearCmd), fullList);
+	assert.ok(fullList.indexOf(clearCmd) < fullList.indexOf(CLEAR_SAFETY_REMINDER), fullList);
+
+	// Sweep small heights and narrow widths: clear MUST NEVER appear without its reminder!
+	const clearCompact = clearCmd.replace(/\s+/g, "");
+	for (const width of [28, 50, 80, 120]) {
+		for (const height of [1, 2, 3, 4, 5, 6, 8, 12]) {
+			const detailFrame = monitorDetail(detail, { width }, height).join("\n");
+			const detailFlat = detailFrame.replace(/\s+/g, " ");
+			if (detailFlat.includes("pi-factory clear")) {
+				assert.ok(detailFrame.replace(/\s+/g, "").includes(clearCompact), `width=${width} height=${height} clipped clear cmd:\n${detailFrame}`);
+				assert.ok(detailFlat.includes(CLEAR_SAFETY_REMINDER), `width=${width} height=${height} dropped safety reminder:\n${detailFrame}`);
+			}
+			const listFrame = monitorList(list, { width }, height).join("\n");
+			const listFlat = listFrame.replace(/\s+/g, " ");
+			if (listFlat.includes("pi-factory clear")) {
+				assert.ok(listFrame.replace(/\s+/g, "").includes(clearCompact), `list width=${width} height=${height} clipped clear cmd:\n${listFrame}`);
+				assert.ok(listFlat.includes(CLEAR_SAFETY_REMINDER), `list width=${width} height=${height} dropped safety reminder:\n${listFrame}`);
+			}
+		}
 	}
 });
 

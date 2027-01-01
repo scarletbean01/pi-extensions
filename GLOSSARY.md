@@ -58,6 +58,10 @@ _Avoid_: Run launch, node admission
 An identifier for one intended submission to a factory, reused when checking or retrying that submission.
 _Avoid_: Input ID, run ID
 
+**Queue number**:
+The permanent number a factory input gets within its factory when it is admitted. It does not change as other inputs leave the queue.
+_Avoid_: Queue position, waiting position, acceptance ordinal
+
 **Factory intake**:
 A human-confirmed command that turns an external issue, pull request, or failed CI run into a **Factory input** with a content-addressed **Submission reference**.
 _Avoid_: Import, sync, webhook ingestion
@@ -185,6 +189,10 @@ _Avoid_: Log, transcript, agent message, agent output
 **Attempt status**:
 The outcome an **Agent** reports in its **Attempt output**: `success` when all required assignment criteria are met, `partial` when usable work was delivered with non-mandatory criteria unmet, and `failure` when no usable result was produced or a mandatory criterion failed.
 _Avoid_: Execution state (which also covers non-executed states such as blocked, skipped or cancelled), verdict
+
+**Failure trace**:
+The bounded, scrubbed final message and provider error captured from an **Agent** when its **Attempt** terminates without producing an **Attempt output**.
+_Avoid_: Attempt output, transcript, log
 
 **Edge**:
 A dependency from a source node to a destination node: the destination needs the source's result.

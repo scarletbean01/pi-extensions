@@ -1438,7 +1438,8 @@ test("pi-factory stop, resume, cancel, retry refuse worker sessions, down daemon
 	assert.equal(runCli(["resume"], env).status, 2);
 	assert.equal(runCli(["resume", "x", "--yes"], env).status, 2);
 	assert.equal(runCli(["cancel"], env).status, 2);
-	assert.equal(runCli(["retry", "x", "inp-1"], env).status, 2);
+	assert.equal(runCli(["retry", "x", "inp-1", "--yes"], env).status, 2);
+	assert.equal(runCli(["retry", "x", "inp-1", "att-1", "extra"], env).status, 2);
 
 	// Down daemon exits 3 for all four commands.
 	for (const args of [

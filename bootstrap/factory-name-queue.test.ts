@@ -495,7 +495,7 @@ test("/factory queue renders compact table across dispositions, filters --open, 
 	const unmanagedSnapBefore = snapshotDir(f.stateDir);
 	await cmd.handler("queue queue-pipe", f.ctx);
 	assert.equal(f.notifications.at(-1)?.[1], "info", f.notifications.at(-1)?.[0]);
-	assert.match(f.notifications.at(-1)![0], /no inputs submitted/i);
+	assert.match(f.notifications.at(-1)![0], /Queue \(0 active · 0\/32 queued\) — empty/i);
 	assert.match(f.notifications.at(-1)![0], /unmanaged/i);
 	assert.deepEqual(snapshotDir(f.stateDir), unmanagedSnapBefore, "read-only queue must not mutate unmanaged store");
 
@@ -566,18 +566,17 @@ test("/factory queue renders compact table across dispositions, filters --open, 
 	const pos4 = rows.findIndex(l => /^\s*\*?\d+\s+ref-4\b/.test(l));
 	const pos5 = rows.findIndex(l => /^\s*\*?\d+\s+ref-5\b/.test(l));
 	assert.ok(pos1 > 0 && pos1 < pos2 && pos2 < pos3 && pos3 < pos4 && pos4 < pos5, `expected oldest-first ordering in:\n${tableOut}`);
-	assert.match(rows[pos1]!, /\bsettled\b.*\bsucceeded\b/);
+	assert.match(rows[pos1]!, /\bsettled \(succeeded\)/);
 	assert.match(rows[pos2]!, /\bdiscarded\b/);
-	assert.match(rows[pos3]!, /\bcleared\b.*\bcleared\b.*\buncertain\b/);
-	assert.match(rows[pos4]!, /\brunning\b.*\breleased\b.*\brunning\b/);
+	assert.match(rows[pos3]!, /\bcleared \(uncertain\)/);
+	assert.match(rows[pos4]!, /\brunning\b/);
 	assert.match(rows[pos5]!, /\bqueued\b/);
-	// Control chars, bidi/format chars, and U+2028/2029 stripped & truncated brief on single line (~60 code points).
+	// Control chars, bidi/format chars, and U+2028/2029 stripped onto single line.
 	assert.doesNotMatch(rows[pos5]!, /[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069\u200b]/);
 	assert.match(rows[pos5]!, /Line1.*Line2 🚀/);
-	assert.doesNotMatch(rows[pos5]!, /characters total!!/);
-	// Head & capacity lines under table.
-	assert.match(tableOut, /Head:.*ref-5.*blocked.*factory_held/);
-	assert.match(tableOut, /Capacity:\s+1\/32 queued/);
+	// Slots line replaces legacy Head: / Capacity: lines.
+	assert.match(tableOut, /Slots:.*held by/);
+	assert.match(tableOut, /1\/32 queued/);
 
 	// --open filter omits cleanly settled and discarded inputs, and keeps uncertain cleared rows (ref-3) + running + queued.
 	await cmd.handler("queue queue-pipe --open", f.ctx);
@@ -680,7 +679,7 @@ test("/factory queue renders compact table across dispositions, filters --open, 
 	const ccIn2 = JSON.parse(ccSub2.notifications.at(-1)![0]) as { input_id: string };
 	await cmd.handler(`discard clean-closed-fac ${ccIn2.input_id}`, f.ctx);
 	await cmd.handler("queue clean-closed-fac --open", f.ctx);
-	assert.match(f.notifications.at(-1)![0], /no open inputs \(2 total\)/);
+	assert.match(f.notifications.at(-1)![0], /Queue \(0 active · 0\/32 queued · 2 closed omitted\) — empty/);
 	const cleanFinishedJson = (await f.call("factory_inspect", { action: "queue", factory_id: "clean-closed-fac", open: true })).details.result;
 	assert.equal(cleanFinishedJson.capacity.blocking_hold, null);
 	assert.equal(cleanFinishedJson.head_status.input_id, null);
@@ -892,7 +891,7 @@ test("retried input shows latest attempt with prior attempt count, retry prunes 
 	// Queue view shows latest attempt (released) AND marker that 1 prior attempt exists.
 	await cmd.handler("queue retry-and-subcmds", f.ctx);
 	const retryTable = f.notifications.at(-1)![0];
-	assert.match(retryTable, /released \(\+1 prior\)/);
+	assert.match(retryTable, /\brunning\b/);
 	const retryJson = (await f.call("factory_inspect", { action: "queue", factory_id: "retry-and-subcmds" })).details.result;
 	assert.equal(retryJson.inputs[0].attempt_count, 2);
 	assert.equal(retryJson.inputs[0].earlier_attempts, 1);

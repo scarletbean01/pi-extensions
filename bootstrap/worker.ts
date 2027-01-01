@@ -45,7 +45,7 @@ import {
 	validateArtifactHashes, validateOutputContract, validateUpstreamAdmission,
 	type TaskInputRecord, type UpstreamIndex,
 } from "./contracts.ts";
-import { claimHandoff, claimJoinHandoff, claimNodeSuccessionOffer, evaluateHandoff, evaluateJoinHandoff, evaluateNodeSuccessionOffer, findPendingReleaseOffer, handoffClaimPath, handoffId, handoffNotification, handoffOfferPath, handoffSourceScope, inputDigest, isJoinClaim, isLegacyClaim, latestReviewAttempt, nodeSuccessionNotification, offerMismatch, parseHandoffClaim, parseHandoffOffer, parseJoinHandoffClaim, parseNotification, parsePaneWakeLine, offerHandoff, recordHandoffRejection, recordHandoffTransportOutcome, sendViaUnixComs, validateOfferIdentity, type HandoffOffer, type RejectionKind } from "./handoff.ts";
+import { claimHandoff, claimJoinHandoff, claimNodeSuccessionOffer, evaluateHandoff, evaluateJoinHandoff, evaluateNodeSuccessionOffer, findPendingReleaseOffer, handoffClaimPath, handoffId, handoffNotification, handoffOfferPath, handoffSourceScope, hasAnyHandoffClaim, inputDigest, isJoinClaim, isLegacyClaim, latestReviewAttempt, nodeSuccessionNotification, offerMismatch, parseHandoffClaim, parseHandoffOffer, parseJoinHandoffClaim, parseNotification, parsePaneWakeLine, offerHandoff, recordHandoffRejection, recordHandoffTransportOutcome, sendViaUnixComs, validateOfferIdentity, type HandoffOffer, type RejectionKind } from "./handoff.ts";
 import { resolveComsDeliveryWithFallback, tryPaneWake } from "./pane-wake.ts";
 import {
 	beginVerificationCheck, evaluateNodeVerification, finishVerificationCheck, runVerificationCommand,
@@ -807,11 +807,21 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		return true;
 	};
 
-	const releaseOwnershipForDisposition = (path: string) => {
-		if (!config || (!ownershipAdmitted && (!config.predecessor || !existsSync(ownershipPath(config.session_dir, config.instance_id))))) return;
+	const canReleaseUnstartedNeedsAttention = (cfg: WorkerConfig, options?: { suppressCapacityEscalation?: boolean }): boolean =>
+		cfg === config
+		&& cfg.version !== 1
+		&& !started
+		&& inboundEdgesOf(cfg).length > 0
+		&& !hasAnyHandoffClaim(cfg.session_dir, cfg, activeKey(cfg))
+		&& !existsSync(resultPath(cfg.session_dir, activeKey(cfg)))
+		&& !existsSync(detachedFile(cfg))
+		&& !options?.suppressCapacityEscalation;
+
+	const releaseOwnershipForDisposition = (path: string, cfg = config, options?: { suppressCapacityEscalation?: boolean }) => {
+		if (!cfg || (!ownershipAdmitted && (!cfg.predecessor || !existsSync(ownershipPath(cfg.session_dir, cfg.instance_id))))) return;
 		try {
-			const existing = parseDisposition(readJson<unknown>(path), ownExpectation(config));
-			if (existing.state !== "needs_attention") persistOwnership("released");
+			const existing = parseDisposition(readJson<unknown>(path), ownExpectation(cfg));
+			if (existing.state !== "needs_attention" || canReleaseUnstartedNeedsAttention(cfg, options)) persistOwnership("released");
 		} catch { /* retain ownership if the existing disposition is unusable */ }
 	};
 
@@ -824,7 +834,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		const destPath = cfg.version === 1 ? resultPath(cfg.session_dir, activeKey(cfg)) : dispositionPath(cfg.session_dir, activeKey(cfg));
 		if (cfg.version !== 1 && existsSync(destPath)) {
 			settleReviewDisposition(cfg, destPath, options);
-			releaseOwnershipForDisposition(destPath);
+			releaseOwnershipForDisposition(destPath, cfg, options);
 			completed = true;
 			holdForAttention = true;
 			return;
@@ -856,7 +866,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				}));
 			}
 		} catch { /* ignore escalation update failure on disposition */ }
-		if (state !== "needs_attention" && (ownershipAdmitted || (cfg.predecessor && existsSync(ownershipPath(cfg.session_dir, cfg.instance_id))))) {
+		if ((state !== "needs_attention" || canReleaseUnstartedNeedsAttention(cfg, options)) && (ownershipAdmitted || (cfg.predecessor && existsSync(ownershipPath(cfg.session_dir, cfg.instance_id))))) {
 			try { persistOwnership("released"); } catch { /* retain unusable ownership record */ }
 		}
 		completed = true;

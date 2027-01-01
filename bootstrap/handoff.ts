@@ -23,7 +23,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { canonicalJson, parseTaskInput, sha256Text, taskInputPath } from "./contracts.ts";
-import { atomicJson, checkVersion, dispositionPath, errorMessage, inboundEdgesOf, isRecord, nonEmpty, parseCompletion, publishExclusive, readJson, resultPath, type AgentLaunch, type BootstrapManifest, type WorkerCompletion, type WorkerConfig } from "./session-store.ts";
+import { atomicJson, checkVersion, dispositionPath, errorMessage, inboundEdgesOf, isRecord, nonEmpty, parseCompletion, pathEntryExists, publishExclusive, readJson, resultPath, type AgentLaunch, type BootstrapManifest, type WorkerCompletion, type WorkerConfig } from "./session-store.ts";
 import { validateBoundReviewCompletion } from "./structured-review.ts";
 
 /** The durable handoff protocol version a worker configuration may declare. Absent: the original receipt-only behavior (and version 1 workers). */
@@ -42,6 +42,29 @@ export const handoffRejectionsPath = (dir: string, destinationInstance: string, 
 	join(dir, `${edgePrefix(destinationInstance, sourceInstance)}.handoff-rejections.json`);
 export const handoffRecoveryPath = (dir: string, destinationInstance: string, sourceInstance?: string) =>
 	join(dir, `${edgePrefix(destinationInstance, sourceInstance)}.handoff-recovery.json`);
+
+/**
+ * Return true if any inbound handoff acceptance record exists for `key` (or cannot be safely checked).
+ * Fails closed (`true`) on errors or symlinks so an unstarted check never treats uncertain evidence as unstarted.
+ */
+export function hasAnyHandoffClaim(
+	sessionDir: string,
+	entry: Pick<AgentLaunch, "predecessor" | "inbound_edges">,
+	key: string,
+): boolean {
+	try {
+		const inbound = inboundEdgesOf(entry);
+		if (inbound.length === 0) return false;
+		if (pathEntryExists(handoffClaimPath(sessionDir, key))) return true;
+		for (const src of inbound) {
+			if (pathEntryExists(handoffClaimPath(sessionDir, key, src))) return true;
+		}
+		if (entry.predecessor && pathEntryExists(handoffClaimPath(sessionDir, key, entry.predecessor))) return true;
+		return false;
+	} catch {
+		return true;
+	}
+}
 
 export const handoffSourceScope = (config: Pick<WorkerConfig, "topology" | "predecessor" | "review_plan" | "succession">, sourceInstance?: string): string | undefined =>
 	config.succession ? (sourceInstance ?? config.predecessor ?? config.succession.predecessor_instance_id) : (config.topology === "graph" || config.review_plan ? (sourceInstance ?? config.predecessor) : undefined);

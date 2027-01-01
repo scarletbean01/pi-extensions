@@ -23,7 +23,7 @@ import { assessAttemptRiskLane, evaluateDecisionApprovalRiskLane, captureLaneSna
 import { blockingWriteScopeFailure, captureWriteScopeBefore, persistPreparedWriteScope, prepareWriteScopeCompletion, recordWriteScopeOnAttemptEnd, settleWriteScopeOnAbnormalEnd, writeScopeModeOf, type PreparedWriteScopeCompletion } from "./write-scope.ts";
 import {
 	claimHandoff, claimJoinHandoff, evaluateHandoff, evaluateJoinHandoff, findPendingReleaseOffer, handoffClaimPath, handoffNotification,
-	handoffOfferPath, handoffSourceScope, latestReviewAttempt, offerHandoff, parseHandoffOffer,
+	handoffOfferPath, handoffSourceScope, hasAnyHandoffClaim, latestReviewAttempt, offerHandoff, parseHandoffOffer,
 	parseJoinHandoffClaim, recordHandoffRejection, reviewDeliveryClaimed, tryRecordHandoffTransportOutcome,
 	sendViaUnixComs, type HandoffOffer,
 } from "./handoff.ts";
@@ -386,11 +386,21 @@ export function createNodeRunnerDriver(
 		}
 	};
 
+	const canReleaseUnstartedNeedsAttention = (cfg: WorkerConfig, settleOptions?: { suppressCapacityEscalation?: boolean; writerMaySurvive?: boolean }): boolean =>
+		cfg === config
+		&& cfg.version !== 1
+		&& !started
+		&& inboundEdgesOf(cfg).length > 0
+		&& !hasAnyHandoffClaim(cfg.session_dir, cfg, activeKey(cfg))
+		&& !existsSync(resultPath(cfg.session_dir, activeKey(cfg)))
+		&& !settleOptions?.writerMaySurvive
+		&& !settleOptions?.suppressCapacityEscalation;
+
 	const releaseOwnershipForDisposition = (dispFile: string, cfg = config) => {
 		if (!ownershipAdmitted && (!cfg.predecessor || !existsSync(ownershipPath(cfg.session_dir, cfg.instance_id)))) return;
 		try {
 			const existing = parseDisposition(readJson<unknown>(dispFile), ownExpectation(cfg));
-			if (existing.state !== "needs_attention") persistOwnership("released", cfg);
+			if (existing.state !== "needs_attention" || canReleaseUnstartedNeedsAttention(cfg)) persistOwnership("released", cfg);
 		} catch { /* retain ownership if the existing disposition is unusable */ }
 	};
 
@@ -404,7 +414,7 @@ export function createNodeRunnerDriver(
 		settleOptions?: { suppressCapacityEscalation?: boolean; writerMaySurvive?: boolean; delegateEvidence?: DelegateEvidence },
 	) => {
 		const dispFile = dispositionPath(cfg.session_dir, activeKey(cfg));
-		if (state !== "needs_attention" && (ownershipAdmitted || existsSync(ownershipPath(cfg.session_dir, cfg.instance_id)))) {
+		if ((state !== "needs_attention" || canReleaseUnstartedNeedsAttention(cfg, settleOptions)) && (ownershipAdmitted || existsSync(ownershipPath(cfg.session_dir, cfg.instance_id)))) {
 			try {
 				persistOwnership("released", cfg);
 			} catch (error) {

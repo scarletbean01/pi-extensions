@@ -6,7 +6,17 @@ import {
 } from "../bootstrap/graph-view.ts";
 import { readCancelRecordSafe, readRunCancelRecordSafe } from "../bootstrap/cancellation.ts";
 import type { DirectionRequestView } from "../bootstrap/factory-requests.ts";
-import { resolveFactoryStatePath, type DaemonAdvanceError, type DaemonAdvanceErrorPhase, type DaemonStatusInfo, type DaemonTakeoverFailure } from "./daemon.ts";
+import {
+	resolveFactoryStatePath,
+	type DaemonAdvanceError,
+	type DaemonAdvanceErrorPhase,
+	type DaemonHeldRun,
+	type DaemonHeldRunCancelIntent,
+	type DaemonHeldRunKind,
+	type DaemonHeldRunSettlementState,
+	type DaemonStatusInfo,
+	type DaemonTakeoverFailure,
+} from "./daemon.ts";
 import { type Inspection, type ReleasedFactoryRun } from "./operations.ts";
 import { isManagedByRun } from "./run-manager.ts";
 import { validateToken } from "./storage.ts";
@@ -20,7 +30,44 @@ import { factoryAttention, factorySummary, unavailableSummary, type FactorySumma
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SAFE_COMMAND_TOKEN = /^[A-Za-z0-9._:-]{1,128}$/;
+const SAFE_RETRY_COMMAND = /^pi-factory retry [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12} [A-Za-z0-9._:-]{1,128} [A-Za-z0-9._:-]{1,128}$/i;
 const DIAGNOSTIC_MAX_CHARS = 240;
+export const CLEAR_SAFETY_REMINDER = "Check that nothing from this run is still running before clearing.";
+
+export type StatusActionKind = "respond" | "retry" | "cancel" | "clear" | "wait" | "unknown";
+export type StatusActionDaemonState =
+	| "down"
+	| "starting"
+	| "older_daemon"
+	| "unavailable"
+	| "unmanaged"
+	| "takeover_refused"
+	| "pi_managed";
+
+export interface StatusNextAction {
+	kind: StatusActionKind;
+	/** Single command to type when actionable right now. */
+	command?: string;
+	/** Adjacent reminder for `clear`; must never be separated from the command. */
+	safety_reminder?: string;
+	/** Set when a cancel request is known to exist; always shown before the recommendation. */
+	cancel_requested?: {
+		at?: string;
+	};
+	/** What is awaited or why the next step cannot be judged. */
+	reason: string;
+	/** Exact held run this action applies to, when this factory holds its own capacity. */
+	hold?: {
+		factory_id: string;
+		input_id: string;
+		attempt_id: string;
+		task_id: string;
+		state: string;
+		release_authorized?: boolean;
+	};
+	/** Why the daemon could not judge or run controls for this hold. */
+	daemon_state?: StatusActionDaemonState;
+}
 
 export interface StatusNodeDiagnostic {
 	recorded_error?: {
@@ -122,6 +169,8 @@ export interface StatusFactoryRow {
 	last_run: LastRunValue;
 	/** Set while `pi-factory run` is the factory's manager, so no daemon is needed for it. */
 	managed_by_run?: true;
+	/** One recommended next command or wait reason for a stuck/actionable run. */
+	next_action?: StatusNextAction;
 }
 
 export interface StatusDamagedRow {
@@ -202,6 +251,8 @@ export interface StatusDetailResult {
 	request_errors: string[];
 	node_errors: string[];
 	node_diagnostics?: Record<string, StatusNodeDiagnostic>;
+	/** One recommended next command or wait reason for a stuck/actionable run. */
+	next_action?: StatusNextAction;
 }
 
 export class FactoryStatusNotFoundError extends Error {
@@ -220,6 +271,8 @@ export { resolveFactoryStatePath };
 export function stripTerminalControl(value: string): string {
 	return value
 		.toWellFormed()
+		.replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "")
+		.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
 		.replace(/[\r\n\t\u2028\u2029]+/g, " ")
 		.replace(/[\x00-\x1f\x7f-\x9f]/g, "")
 		.replace(/[\u202a-\u202e\u2066-\u2069\p{Cf}]/gu, "")
@@ -1032,6 +1085,7 @@ export function readFactoryStatusList(reader: ViewerReader, daemon?: DaemonStatu
 	const factories: StatusFactoryRow[] = [];
 	const damaged: StatusDamagedRow[] = [];
 	const deleted: StatusDeletedRow[] = [];
+	const hintModes = new Map<string, TerminalHintMode>();
 
 	for (const entry of all) {
 		if (entry.deletion_error) {
@@ -1063,6 +1117,39 @@ export function readFactoryStatusList(reader: ViewerReader, daemon?: DaemonStatu
 			const controlError = ev.inspection.control_error ?? null;
 			const currentError = ev.inspection.current_error ?? null;
 			const summary = ev.summary ?? unavailableSummary("This factory's summary could not be read.");
+			const gate = evaluateDaemonControlGate({
+				factoryId: ev.inspection.factory.factory_id,
+				management: ev.inspection.factory.management,
+				controlError,
+				managerPid: ev.inspection.manager_pid ?? null,
+				daemon,
+			});
+			hintModes.set(
+				ev.inspection.factory.factory_id,
+				ev.managedByRun || gate.isPiManaged ? "none" : gate.isDaemonManaging ? "daemon" : "non_pi",
+			);
+			const gatedAttention = applyDaemonRetryGate(ev.attention, {
+				factoryId: ev.inspection.factory.factory_id,
+				stopped: ev.inspection.stopped ?? null,
+				managerPid: ev.inspection.manager_pid ?? null,
+				daemon,
+				blockedPaths,
+			});
+			const terminalAttention = rewriteTerminalAttentionHints(gatedAttention, {
+				factoryId: ev.inspection.factory.factory_id,
+				gate,
+				daemon,
+				managedByRun: ev.managedByRun,
+			});
+			const nextAction = resolveNextAction({
+				factoryId: ev.inspection.factory.factory_id,
+				inspection: ev.inspection,
+				pendingRequests: ev.pendingRequests,
+				attention: terminalAttention,
+				daemon,
+				blockedPaths,
+				managedByRun: ev.managedByRun,
+			});
 			const firstNeedsYou = ev.needsYouItems[0];
 			const needsYouText = firstNeedsYou?.question ?? firstNeedsYou?.reason;
 			const needsYouReason = firstNeedsYou && needsYouText
@@ -1084,6 +1171,7 @@ export function readFactoryStatusList(reader: ViewerReader, daemon?: DaemonStatu
 				run_attempt_id: ev.liveRunAttemptId,
 				last_run: ev.lastRun,
 				...(ev.managedByRun ? { managed_by_run: true } : {}),
+				...(nextAction ? { next_action: nextAction } : {}),
 			});
 		} catch (error) {
 			const msg = error instanceof Error ? error.message : String(error);
@@ -1106,7 +1194,7 @@ export function readFactoryStatusList(reader: ViewerReader, daemon?: DaemonStatu
 		}
 	}
 
-	const safeDaemon = sanitizeDaemonInfo(daemon, blockedPaths);
+	const safeDaemon = sanitizeDaemonInfo(daemon, blockedPaths, undefined, id => hintModes.get(id) ?? "none");
 	return { ...(safeDaemon ? { daemon: safeDaemon } : {}), factories, damaged, deleted };
 }
 
@@ -1232,6 +1320,421 @@ function applyDaemonRetryGate(
 	return changed ? { ...attention, items } : attention;
 }
 
+interface DaemonControlGate {
+	takeoverFailure?: DaemonTakeoverFailure;
+	isPiTakeover: boolean;
+	isDaemonManaging: boolean;
+	isPiManaged: boolean;
+}
+
+function evaluateDaemonControlGate(params: {
+	factoryId: string;
+	management: FactoryManagement;
+	controlError: string | null | undefined;
+	managerPid: number | null;
+	daemon?: DaemonStatusInfo;
+}): DaemonControlGate {
+	const { factoryId, management, controlError, managerPid, daemon } = params;
+	const takeoverFailure = (daemon?.takeover_failures ?? []).find(failure => failure.factory_id === factoryId);
+	const isPiTakeover = Boolean(takeoverFailure && /live pi session|managed by.*pi|another session|competing.*pi/i.test(takeoverFailure.reason));
+	const daemonManagerPid = daemon ? (daemon.manager_pid ?? daemon.pid) : undefined;
+	const pidMatches = Boolean(daemon && daemonManagerPid !== undefined && managerPid !== null && managerPid === daemonManagerPid);
+	const isDaemonManaging = Boolean(
+		daemon
+		&& daemon.running
+		&& !daemon.starting
+		&& !takeoverFailure
+		&& !controlError
+		&& management === "managed"
+		&& pidMatches,
+	);
+	const isPiManaged = Boolean(
+		isPiTakeover
+		|| (daemon && daemon.running && !daemon.starting && !takeoverFailure && management === "managed" && !pidMatches),
+	);
+	return { takeoverFailure, isPiTakeover, isDaemonManaging, isPiManaged };
+}
+
+type TerminalHintMode = "none" | "non_pi" | "daemon";
+
+function rewriteTerminalHintText(raw: string, mode: TerminalHintMode): string {
+	if (!raw || mode === "none") return raw;
+	let next = raw
+		.replaceAll("; operator clearance is available (/factory clear)", "")
+		.replaceAll(" (/factory clear)", "");
+	if (mode === "daemon") {
+		next = next
+			.replace(/run \/factory settle ([0-9a-f-]{36}) to prove non-release for \/factory retry ([0-9a-f-]{36} [A-Za-z0-9._:-]+ [A-Za-z0-9._:-]+)/gi, "waiting for the daemon to prove non-release for pi-factory retry $2")
+			.replace(/run \/factory settle ([0-9a-f-]{36}) once nodes exit to prove non-release for \/factory retry/gi, "waiting for the daemon to prove non-release for pi-factory retry")
+			.replace(/run \/factory settle ([0-9a-f-]{36})/gi, "waiting for the daemon to settle $1")
+			.replace(/exit Pi and run \/factory takeover ([0-9a-f-]{36})/gi, "run pi-factory add $1 (after closing any live Pi session)")
+			.replaceAll("/factory retry", "pi-factory retry")
+			.replaceAll("/factory discard", "pi-factory discard")
+			.replaceAll("/factory resume", "pi-factory resume");
+	}
+	return next;
+}
+
+function rewriteTerminalAttentionHints(
+	attention: AttentionSummary | null,
+	params: {
+		factoryId: string;
+		gate: DaemonControlGate;
+		daemon?: DaemonStatusInfo;
+		managedByRun: boolean;
+	},
+): AttentionSummary | null {
+	if (!attention || !params.daemon || attention.deleted || !attention.readable || params.managedByRun) return attention;
+	const { gate } = params;
+	if (gate.isPiManaged) return attention;
+	const mode: TerminalHintMode = gate.isDaemonManaging ? "daemon" : "non_pi";
+	let changed = false;
+	const items = attention.items.map(item => {
+		const raw = item.reason;
+		if (!raw) return item;
+		const next = rewriteTerminalHintText(raw, mode);
+		if (next === raw) return item;
+		changed = true;
+		return { ...item, reason: boundOperatorReason(next) };
+	});
+	return changed ? { ...attention, items } : attention;
+}
+
+function resolveNextAction(params: {
+	factoryId: string;
+	inspection: Inspection;
+	pendingRequests: readonly StatusPendingRequest[];
+	attention: StatusAttentionSummary | null;
+	daemon?: DaemonStatusInfo;
+	blockedPaths: readonly string[];
+	managedByRun: boolean;
+}): StatusNextAction | undefined {
+	const { factoryId, inspection, pendingRequests, attention, daemon, blockedPaths, managedByRun } = params;
+	if (managedByRun) return undefined;
+
+	const rawHold = inspection.capacity.blocking_hold;
+	const hold = rawHold && rawHold.factory_id === factoryId ? rawHold : undefined;
+	const holdRef = hold ? {
+		factory_id: hold.factory_id,
+		input_id: hold.input_id,
+		attempt_id: hold.attempt_id,
+		task_id: hold.task_id,
+		state: hold.state,
+		...(typeof hold.release_authorized === "boolean" ? { release_authorized: hold.release_authorized } : {}),
+	} : undefined;
+	const holdAttempt = hold
+		? inspection.attempts.find(a =>
+			!a.historical
+			&& a.factory_id === hold.factory_id
+			&& a.input_id === hold.input_id
+			&& a.attempt_id === hold.attempt_id
+			&& a.task_id === hold.task_id)
+		: undefined;
+	const daemonHeldRun = hold && daemon?.running && Array.isArray(daemon.held_runs)
+		? daemon.held_runs.find(entry =>
+			entry.factory_id === hold.factory_id
+			&& entry.input_id === hold.input_id
+			&& entry.attempt_id === hold.attempt_id
+			&& entry.task_id === hold.task_id)
+		: undefined;
+
+	let cancelRequested: { at?: string } | undefined;
+	if (daemonHeldRun?.cancellation.intent === "requested") {
+		const at = daemonHeldRun.cancellation.requested_at ? stripTerminalControl(daemonHeldRun.cancellation.requested_at) : undefined;
+		cancelRequested = at ? { at } : {};
+	} else if (daemonHeldRun?.cancellation.intent !== "none" && holdAttempt?.settlement?.cancellation.intent === "requested") {
+		const rawAt = holdAttempt.settlement.cancellation.requested_at;
+		const at = typeof rawAt === "string" && rawAt.trim() ? stripTerminalControl(rawAt) : undefined;
+		cancelRequested = at ? { at } : {};
+	}
+
+	const gate = evaluateDaemonControlGate({
+		factoryId,
+		management: inspection.factory.management,
+		controlError: inspection.control_error,
+		managerPid: inspection.manager_pid ?? null,
+		daemon,
+	});
+	const hintMode: TerminalHintMode = daemon && !gate.isPiManaged ? (gate.isDaemonManaging ? "daemon" : "non_pi") : "none";
+	const cleanActionReason = (raw: string, maxChars = 240): string =>
+		stripTerminalControl(sanitizeOperatorText(rewriteTerminalHintText(raw, hintMode), maxChars, blockedPaths));
+	const pendingIds = new Set(pendingRequests.map(req => req.request_id));
+	const items = attention?.readable && !attention.deleted ? attention.items : [];
+
+	// 1. Runnable pending Direction request (not answered / not awaiting_consumption).
+	const runnableRequest = items.find(
+		item => item.source === "request" && item.requestState === "awaiting_answer" && item.requestId && pendingIds.has(item.requestId),
+	);
+	if (runnableRequest) {
+		if (runnableRequest.respondCommand && gate.isDaemonManaging) {
+			return {
+				kind: "respond",
+				command: runnableRequest.respondCommand,
+				...(cancelRequested ? { cancel_requested: cancelRequested } : {}),
+				reason: cleanActionReason(runnableRequest.question ?? runnableRequest.reason ?? "Direction request awaiting answer"),
+				...(holdRef ? { hold: holdRef } : {}),
+			};
+		}
+		if (!hold) return undefined;
+		// Do not suggest cancel or clear when a runnable Direction request is blocked on daemon/management.
+		if (!daemon) return undefined;
+		if (gate.takeoverFailure) {
+			return {
+				kind: "unknown",
+				daemon_state: gate.isPiTakeover ? "pi_managed" : "takeover_refused",
+				...(cancelRequested ? { cancel_requested: cancelRequested } : {}),
+				reason: gate.isPiTakeover
+					? "Next step cannot be judged from here: managed by a Pi session (daemon takeover refused)"
+					: `Next step cannot be judged: daemon takeover refused (${sanitizeOperatorText(gate.takeoverFailure.reason, 120, blockedPaths)})`,
+				hold: holdRef,
+			};
+		}
+		if (!daemon.running) {
+			return {
+				kind: "unknown",
+				daemon_state: "down",
+				...(cancelRequested ? { cancel_requested: cancelRequested } : {}),
+				reason: "Next step cannot be judged while the daemon is down",
+				hold: holdRef,
+			};
+		}
+		if (daemon.starting) {
+			return {
+				kind: "unknown",
+				daemon_state: "starting",
+				...(cancelRequested ? { cancel_requested: cancelRequested } : {}),
+				reason: "Next step cannot be judged while the daemon is still starting; wait and check status",
+				hold: holdRef,
+			};
+		}
+		if (inspection.control_error) {
+			return {
+				kind: "unknown",
+				daemon_state: "unavailable",
+				...(cancelRequested ? { cancel_requested: cancelRequested } : {}),
+				reason: "Next step cannot be judged while control state is uncertain",
+				hold: holdRef,
+			};
+		}
+		if (inspection.factory.management !== "managed") {
+			return {
+				kind: "unknown",
+				daemon_state: "unmanaged",
+				...(cancelRequested ? { cancel_requested: cancelRequested } : {}),
+				reason: "Factory is unmanaged; run controls are unavailable",
+				hold: holdRef,
+			};
+		}
+		return {
+			kind: "unknown",
+			daemon_state: "pi_managed",
+			...(cancelRequested ? { cancel_requested: cancelRequested } : {}),
+			reason: "Managed by a Pi session; run controls are unavailable from pi-factory",
+			hold: holdRef,
+		};
+	}
+
+	// 2. Eligible retry (non-release / launch that never started), honoring pending Restart fence/replacement rules.
+	const retryItem = items.find(item => Boolean(item.retryCommand && SAFE_RETRY_COMMAND.test(item.retryCommand)));
+	if (retryItem?.retryCommand && gate.isDaemonManaging && !inspection.stopped) {
+		return {
+			kind: "retry",
+			command: retryItem.retryCommand,
+			...(cancelRequested ? { cancel_requested: cancelRequested } : {}),
+			reason: cleanActionReason(retryItem.reason ?? "Launch failed before release and can be retried"),
+			...(holdRef ? { hold: holdRef } : {}),
+		};
+	}
+
+	// If a proven_not_released hold has an automatic restart or stopped fence, wait instead of cancelling/clearing.
+	if (hold && holdAttempt && !holdAttempt.release_authorized && holdAttempt.state === "proven_not_released") {
+		const pendingRestart = inspection.queue.find(entry => entry.input_id === hold.input_id)?.has_pending_restart;
+		if (inspection.stopped && holdAttempt.retry_eligibility?.eligible && gate.isDaemonManaging) {
+			return {
+				kind: "wait",
+				...(cancelRequested ? { cancel_requested: cancelRequested } : {}),
+				reason: `Factory is stopped; run pi-factory resume ${factoryId} before retrying`,
+				hold: holdRef,
+			};
+		}
+		if (pendingRestart && !holdAttempt.retry_eligibility?.replaces_pending_restart) {
+			return {
+				kind: "wait",
+				...(cancelRequested ? { cancel_requested: cancelRequested } : {}),
+				reason: cleanActionReason(holdAttempt.retry_eligibility?.reason ?? "Automatic restart is pending for this attempt"),
+				hold: holdRef,
+			};
+		}
+	}
+
+	// From here on, only act on this factory's own current blocking hold.
+	if (!hold || !daemon) return undefined;
+
+	if (gate.takeoverFailure) {
+		return {
+			kind: "unknown",
+			daemon_state: gate.isPiTakeover ? "pi_managed" : "takeover_refused",
+			...(cancelRequested ? { cancel_requested: cancelRequested } : {}),
+			reason: gate.isPiTakeover
+				? "Next step cannot be judged from here: managed by a Pi session (daemon takeover refused)"
+				: `Next step cannot be judged: daemon takeover refused (${sanitizeOperatorText(gate.takeoverFailure.reason, 120, blockedPaths)})`,
+			hold: holdRef,
+		};
+	}
+	if (!daemon.running) {
+		return {
+			kind: "unknown",
+			daemon_state: "down",
+			...(cancelRequested ? { cancel_requested: cancelRequested } : {}),
+			reason: "Next step cannot be judged while the daemon is down",
+			hold: holdRef,
+		};
+	}
+	if (daemon.starting) {
+		return {
+			kind: "unknown",
+			daemon_state: "starting",
+			...(cancelRequested ? { cancel_requested: cancelRequested } : {}),
+			reason: "Next step cannot be judged while the daemon is still starting; wait and check status",
+			hold: holdRef,
+		};
+	}
+	if (inspection.control_error) {
+		return {
+			kind: "unknown",
+			daemon_state: "unavailable",
+			...(cancelRequested ? { cancel_requested: cancelRequested } : {}),
+			reason: "Next step cannot be judged while control state is uncertain",
+			hold: holdRef,
+		};
+	}
+	if (inspection.factory.management !== "managed") {
+		return {
+			kind: "unknown",
+			daemon_state: "unmanaged",
+			...(cancelRequested ? { cancel_requested: cancelRequested } : {}),
+			reason: "Factory is unmanaged; run controls are unavailable",
+			hold: holdRef,
+		};
+	}
+	if (!gate.isDaemonManaging) {
+		return {
+			kind: "unknown",
+			daemon_state: "pi_managed",
+			...(cancelRequested ? { cancel_requested: cancelRequested } : {}),
+			reason: "Managed by a Pi session; run controls are unavailable from pi-factory",
+			hold: holdRef,
+		};
+	}
+	if (!Array.isArray(daemon.held_runs)) {
+		return {
+			kind: "unknown",
+			daemon_state: "older_daemon",
+			...(cancelRequested ? { cancel_requested: cancelRequested } : {}),
+			reason: "Next step cannot be judged: running daemon does not report held runs; restart the daemon",
+			hold: holdRef,
+		};
+	}
+	if (!daemonHeldRun) {
+		const isUnreportedLaunch = hold.state === "reserved"
+			&& !hold.release_authorized
+			&& !cancelRequested
+			&& (!holdAttempt || (
+				!holdAttempt.release_authorized
+				&& holdAttempt.state === "reserved"
+				&& !holdAttempt.uncertainty?.length
+				&& !holdAttempt.clearance_eligibility?.evidence_problems?.length
+			));
+		return {
+			kind: "unknown",
+			daemon_state: "unavailable",
+			...(cancelRequested ? { cancel_requested: cancelRequested } : {}),
+			reason: isUnreportedLaunch
+				? "Next step cannot be judged yet: launch is in progress and the daemon has not reported this hold yet; wait for the next pass"
+				: "Next step cannot be judged: daemon has not reported this hold yet; wait for the next pass or restart the daemon",
+			hold: holdRef,
+		};
+	}
+
+	// Healthy running run suggests nothing.
+	if (daemonHeldRun.kind === "healthy") {
+		if (!cancelRequested) return undefined;
+		return {
+			kind: "wait",
+			cancel_requested: cancelRequested,
+			reason: cleanActionReason(daemonHeldRun.reason),
+			hold: holdRef,
+		};
+	}
+
+	// Unreleased attempts never suggest `cancel`.
+	if (daemonHeldRun.kind === "proven_non_release") {
+		return {
+			kind: "wait",
+			...(cancelRequested ? { cancel_requested: cancelRequested } : {}),
+			reason: cleanActionReason(daemonHeldRun.retry_reason || daemonHeldRun.reason),
+			hold: holdRef,
+		};
+	}
+	if (daemonHeldRun.kind === "unproven_non_release" && !daemonHeldRun.clearance_eligible) {
+		return {
+			kind: "wait",
+			...(cancelRequested ? { cancel_requested: cancelRequested } : {}),
+			reason: cleanActionReason(`Launch failed before release; waiting to prove non-release (${daemonHeldRun.retry_reason || daemonHeldRun.reason})`),
+			hold: holdRef,
+		};
+	}
+
+	// 3. Cancel a stuck released (and not already settled) run with known no cancel request.
+	if (
+		UUID_PATTERN.test(factoryId)
+		&& daemonHeldRun.kind === "stuck"
+		&& daemonHeldRun.release_authorized === true
+		&& hold.release_authorized !== false
+		&& daemonHeldRun.cancellation.intent === "none"
+		&& daemonHeldRun.execution_settlement !== "settled"
+	) {
+		return {
+			kind: "cancel",
+			command: `pi-factory cancel ${factoryId}`,
+			reason: cleanActionReason(daemonHeldRun.reason),
+			hold: holdRef,
+		};
+	}
+
+	// 4. Clear an eligible hold (bare command, no flags or values, with safety reminder).
+	if (UUID_PATTERN.test(factoryId) && daemonHeldRun.clearance_eligible === true) {
+		return {
+			kind: "clear",
+			command: `pi-factory clear ${factoryId}`,
+			safety_reminder: CLEAR_SAFETY_REMINDER,
+			...(cancelRequested ? { cancel_requested: cancelRequested } : {}),
+			reason: cleanActionReason(daemonHeldRun.clearance_reason || daemonHeldRun.reason),
+			hold: holdRef,
+		};
+	}
+
+	// 5. Otherwise state what is awaited.
+	let waitReason: string;
+	if (daemonHeldRun.kind === "cancelling") {
+		waitReason = `Waiting for cancellation to settle (${daemonHeldRun.reason})`;
+	} else if (daemonHeldRun.kind === "waiting_for_exit") {
+		waitReason = `Waiting for live work to exit (${daemonHeldRun.reason})`;
+	} else if (daemonHeldRun.kind === "unavailable") {
+		waitReason = "Attempt evidence for the current hold is unavailable; inspect before acting";
+	} else if (daemonHeldRun.cancellation.intent === "unknown") {
+		waitReason = `Cancellation state is unknown; waiting for readable evidence (${daemonHeldRun.reason})`;
+	} else {
+		waitReason = daemonHeldRun.clearance_reason || daemonHeldRun.reason;
+	}
+	return {
+		kind: "wait",
+		...(cancelRequested ? { cancel_requested: cancelRequested } : {}),
+		reason: cleanActionReason(waitReason),
+		hold: holdRef,
+	};
+}
+
 /** The status of one factory, with the entries of `uncertainty` that only say a node failed. */
 export function readFactoryRunStatus(reader: ViewerReader, factoryId: string): { detail: StatusDetailResult; nodeFailures: ReadonlySet<string> } {
 	const nodeFailures = new Set<string>();
@@ -1287,11 +1790,42 @@ export function readFactoryStatusDetail(reader: ViewerReader, rawTarget: string,
 	const currentError = ev.inspection.current_error ?? null;
 	const graph = ev.live.graph;
 	const nodes = graph.evidence === "available" ? graph.nodes : [];
-	const safeDaemon = sanitizeDaemonInfo(daemon, blockedPaths, ev.inspection.factory.factory_id);
+	const factoryIdResolved = ev.inspection.factory.factory_id;
+	const gate = evaluateDaemonControlGate({
+		factoryId: factoryIdResolved,
+		management: ev.inspection.factory.management,
+		controlError,
+		managerPid: ev.inspection.manager_pid ?? null,
+		daemon,
+	});
+	const gatedAttention = applyDaemonRetryGate(ev.attention, {
+		factoryId: factoryIdResolved,
+		stopped: ev.inspection.stopped ?? null,
+		managerPid: ev.inspection.manager_pid ?? null,
+		daemon,
+		blockedPaths,
+	});
+	const terminalAttention = rewriteTerminalAttentionHints(gatedAttention, {
+		factoryId: factoryIdResolved,
+		gate,
+		daemon,
+		managedByRun: ev.managedByRun,
+	});
+	const nextAction = resolveNextAction({
+		factoryId: factoryIdResolved,
+		inspection: ev.inspection,
+		pendingRequests: ev.pendingRequests,
+		attention: terminalAttention,
+		daemon,
+		blockedPaths,
+		managedByRun: ev.managedByRun,
+	});
+	const detailHintMode: TerminalHintMode = ev.managedByRun || gate.isPiManaged ? "none" : gate.isDaemonManaging ? "daemon" : "non_pi";
+	const safeDaemon = sanitizeDaemonInfo(daemon, blockedPaths, factoryIdResolved, () => detailHintMode);
 	return {
 		...(safeDaemon ? { daemon: safeDaemon } : {}),
 		factory: {
-			factory_id: ev.inspection.factory.factory_id,
+			factory_id: factoryIdResolved,
 			name: ev.inspection.factory.name,
 			current_version: currentError ? "version uncertain" : ev.inspection.factory.current_version,
 			management: ev.inspection.factory.management,
@@ -1310,13 +1844,7 @@ export function readFactoryStatusDetail(reader: ViewerReader, rawTarget: string,
 		uncertainty: ev.uncertainty,
 		summary: ev.summary,
 		last_run: ev.lastRun,
-		attention: applyDaemonRetryGate(ev.attention, {
-			factoryId: ev.inspection.factory.factory_id,
-			stopped: ev.inspection.stopped ?? null,
-			managerPid: ev.inspection.manager_pid ?? null,
-			daemon,
-			blockedPaths,
-		}),
+		attention: terminalAttention,
 		queue: ev.queue,
 		live: ev.live,
 		graph,
@@ -1325,6 +1853,7 @@ export function readFactoryStatusDetail(reader: ViewerReader, rawTarget: string,
 		request_errors: ev.requestErrors,
 		node_errors: ev.nodeErrors,
 		...(ev.nodeDiagnostics ? { node_diagnostics: ev.nodeDiagnostics } : {}),
+		...(nextAction ? { next_action: nextAction } : {}),
 	};
 }
 
@@ -1532,31 +2061,114 @@ export function takeoverRefusedFactoryIds(daemon: DaemonStatusInfo | undefined):
 	return new Set((daemon?.takeover_failures ?? []).flatMap(failure => failure.factory_id ? [failure.factory_id] : []));
 }
 
+const VALID_HELD_RUN_KINDS = new Set<DaemonHeldRunKind>([
+	"healthy",
+	"cancelling",
+	"waiting_for_exit",
+	"unproven_non_release",
+	"proven_non_release",
+	"stuck",
+	"unavailable",
+]);
+const VALID_SETTLEMENT_STATES = new Set<DaemonHeldRunSettlementState>(["settled", "unsettled", "unknown"]);
+const VALID_CANCEL_INTENTS = new Set<DaemonHeldRunCancelIntent>(["none", "requested", "unknown"]);
+
+function sanitizeHeldRun(
+	entry: DaemonHeldRun,
+	blockedPaths: readonly string[],
+	hintMode: TerminalHintMode = "none",
+): DaemonHeldRun | undefined {
+	if (!VALID_HELD_RUN_KINDS.has(entry.kind)) return undefined;
+	if (!VALID_SETTLEMENT_STATES.has(entry.execution_settlement)) return undefined;
+	if (!entry.cancellation || !VALID_CANCEL_INTENTS.has(entry.cancellation.intent)) return undefined;
+	if (typeof entry.clearance_eligible !== "boolean") return undefined;
+	const factory_id = stripTerminalControl(entry.factory_id);
+	const input_id = stripTerminalControl(entry.input_id);
+	const attempt_id = stripTerminalControl(entry.attempt_id);
+	const task_id = stripTerminalControl(entry.task_id);
+	const state = stripTerminalControl(entry.state);
+	if (!factory_id || !input_id || !attempt_id || !task_id || !state) return undefined;
+	const factory_name = entry.factory_name ? stripTerminalControl(sanitizeOperatorText(entry.factory_name, 128, blockedPaths)) : undefined;
+	const reason = stripTerminalControl(sanitizeOperatorText(rewriteTerminalHintText(entry.reason, hintMode), 512, blockedPaths)) || "capacity is held";
+	const requested_at = entry.cancellation.intent === "requested" && typeof entry.cancellation.requested_at === "string" && entry.cancellation.requested_at.trim()
+		? stripTerminalControl(entry.cancellation.requested_at).slice(0, 64)
+		: undefined;
+	const clearance_reason = entry.clearance_reason
+		? stripTerminalControl(sanitizeOperatorText(rewriteTerminalHintText(entry.clearance_reason, hintMode), 512, blockedPaths))
+		: undefined;
+	const retry_reason = entry.retry_reason
+		? stripTerminalControl(sanitizeOperatorText(rewriteTerminalHintText(entry.retry_reason, hintMode), 512, blockedPaths))
+		: undefined;
+	return {
+		factory_id,
+		...(factory_name ? { factory_name } : {}),
+		input_id,
+		attempt_id,
+		task_id,
+		state,
+		...(typeof entry.release_authorized === "boolean" ? { release_authorized: entry.release_authorized } : {}),
+		kind: entry.kind,
+		execution_settlement: entry.execution_settlement,
+		reason,
+		cancellation: {
+			intent: entry.cancellation.intent,
+			...(requested_at ? { requested_at } : {}),
+		},
+		clearance_eligible: entry.clearance_eligible,
+		...(clearance_reason ? { clearance_reason } : {}),
+		...(typeof entry.retry_eligible === "boolean" ? { retry_eligible: entry.retry_eligible } : {}),
+		...(retry_reason ? { retry_reason } : {}),
+		...(entry.replaces_pending_restart === true ? { replaces_pending_restart: true } : {}),
+	};
+}
+
 function sanitizeDaemonInfo(
 	daemon: DaemonStatusInfo | undefined,
 	blockedPaths: readonly string[],
 	factoryId?: string,
+	hintModeFor?: (id: string) => TerminalHintMode,
 ): DaemonStatusInfo | undefined {
 	if (!daemon) return undefined;
-	if (!daemon.advance_errors?.length) return daemon;
+	const hasAdvance = Boolean(daemon.advance_errors?.length);
+	const hasHeld = Array.isArray(daemon.held_runs);
+	if (!hasAdvance && !hasHeld) return daemon;
 	if (!daemon.running) {
-		const { advance_errors: _drop, ...rest } = daemon;
+		const { advance_errors: _dropAdv, held_runs: _dropHeld, ...rest } = daemon;
 		return rest;
 	}
-	const filtered = factoryId === undefined
-		? daemon.advance_errors
-		: daemon.advance_errors.filter(entry => entry.factory_id === factoryId);
-	if (filtered.length === 0) {
-		const { advance_errors: _drop, ...rest } = daemon;
-		return rest;
+	const { advance_errors: _rawAdv, held_runs: _rawHeld, ...base } = daemon;
+	let advance_errors: DaemonAdvanceError[] | undefined;
+	if (hasAdvance) {
+		const filtered = factoryId === undefined
+			? daemon.advance_errors!
+			: daemon.advance_errors!.filter(entry => entry.factory_id === factoryId);
+		if (filtered.length > 0) {
+			advance_errors = filtered.map(entry => ({
+				factory_id: entry.factory_id,
+				...(entry.factory_name ? { factory_name: sanitizeOperatorText(entry.factory_name, 128, blockedPaths) } : {}),
+				phase: entry.phase === "launch" ? "launch" : "advance",
+				reason: sanitizeOperatorText(entry.reason, 512, blockedPaths) || "advance failed",
+			}));
+		}
 	}
-	const advance_errors: DaemonAdvanceError[] = filtered.map(entry => ({
-		factory_id: entry.factory_id,
-		...(entry.factory_name ? { factory_name: sanitizeOperatorText(entry.factory_name, 128, blockedPaths) } : {}),
-		phase: entry.phase === "launch" ? "launch" : "advance",
-		reason: sanitizeOperatorText(entry.reason, 512, blockedPaths) || "advance failed",
-	}));
-	return { ...daemon, advance_errors };
+	let held_runs: DaemonHeldRun[] | undefined;
+	if (hasHeld) {
+		const filtered = factoryId === undefined
+			? daemon.held_runs!
+			: daemon.held_runs!.filter(entry => entry.factory_id === factoryId);
+		const sanitized = filtered.flatMap(entry => {
+			const clean = sanitizeHeldRun(entry, blockedPaths, hintModeFor?.(entry.factory_id) ?? "none");
+			return clean ? [clean] : [];
+		});
+		if (sanitized.length > 0) {
+			held_runs = sanitized;
+		}
+	}
+	return {
+		...base,
+		...(advance_errors ? { advance_errors } : {}),
+		...(held_runs ? { held_runs } : {}),
+	};
 }
 
 export function formatAdvanceErrorMarker(phase: DaemonAdvanceErrorPhase): string {

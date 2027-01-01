@@ -1,9 +1,9 @@
 import { renderGraphWithLines } from "../bootstrap/graph-view.ts";
-import { isInputFinal } from "../bootstrap/factory-records.ts";
 import type { DaemonAdvanceErrorPhase, DaemonStatusInfo } from "./daemon.ts";
-import { formatQueueTable } from "./queue.ts";
+import { formatQueueSection } from "./queue.ts";
 import {
 	advanceErrorPhasesByFactoryId,
+	CLEAR_SAFETY_REMINDER,
 	diagnosticContains,
 	formatAdvanceErrorLines,
 	formatAdvanceErrorMarker,
@@ -22,6 +22,7 @@ import {
 	type StatusDetailResult,
 	type StatusFactoryRow,
 	type StatusListResult,
+	type StatusNextAction,
 	type StatusNodeDiagnostic,
 	type StatusPendingRequest,
 	stripTerminalControl as clean,
@@ -47,6 +48,27 @@ interface Block {
 	minimum: number;
 	/** A cut inside this block is marked on its last visible row. */
 	prose: boolean;
+	/** Never emit only part of this block (used for `clear` + its adjacent safety reminder). */
+	atomic?: boolean;
+}
+
+type ListRow = Row & { keepWithNext?: boolean };
+
+function cancelRequestedLine(action: StatusNextAction): string | undefined {
+	if (!action.cancel_requested) return undefined;
+	return action.cancel_requested.at
+		? `Cancel requested at ${clean(action.cancel_requested.at)} (run has not settled)`
+		: "Cancel requested (run has not settled)";
+}
+
+function actionCommandLabel(kind: StatusNextAction["kind"]): string {
+	switch (kind) {
+		case "respond": return "Respond";
+		case "retry": return "Retry";
+		case "cancel": return "Cancel";
+		case "clear": return "Clear";
+		default: return "Action";
+	}
 }
 
 const COLLAPSED_ROWS = 3;
@@ -88,6 +110,9 @@ function daemonRow(daemon: DaemonStatusInfo): Row {
 
 function lastRunRow(detail: StatusDetailResult, verbose: boolean): Row {
 	const value = detail.last_run;
+	if (!value && detail.state === "running") {
+		return { text: "Last run: none finished yet", tone: "dim" };
+	}
 	const text = formatLastRunLine(value && value.state !== "unknown" && !verbose ? { ...value, reference: shortId(value.reference) } : value);
 	const word = /^Last run: ([A-Z_]+)/u.exec(text)?.[1];
 	return word ? { text, marks: [[word, outcomeTone(word)]] } : { text, tone: "dim" };
@@ -214,32 +239,29 @@ function failureHint(detail: StatusDetailResult, items: StatusAttentionItem[]): 
 	return `More: /factory receipt ${detail.factory.factory_id} ${ref} in Pi, or pi-factory viewer`;
 }
 
-function waitingNote(detail: StatusDetailResult, waiting: number): string {
-	const head = detail.queue!.head_status;
-	if (head.eligible) return "next input is ready to launch";
-	const kind = head.blocking_kind;
-	if (!kind || kind === "empty") return "";
-	if (kind === "factory_held") return waiting > 0 ? "waiting for this run to finish" : "";
-	if (waiting === 0) return "";
-	if (kind === "checkout_held") return "checkout is in use by another factory";
-	if (kind === "stopped") return "launches are paused until resume";
-	return `blocked (${kind})`;
-}
-
-function queueRows(detail: StatusDetailResult, verbose: boolean): Row[] {
+function queueRows(detail: StatusDetailResult, verbose: boolean, width: number): Array<{ row: Row; priority: number }> {
 	const queue = detail.queue;
-	if (!queue) return [{ text: "Queue: unavailable", tone: "warning" }];
-	if (verbose) return ["Queue:", ...formatQueueTable(queue).split("\n")].map(text => ({ text }));
-	const waiting = queue.inputs.filter(row => !isInputFinal(row) && row.disposition !== "running");
-	const note = waitingNote(detail, waiting.length);
-	const count = waiting.length === 0 ? "nothing waiting" : `${waiting.length} waiting`;
-	const rows: Row[] = [{
-		text: `Queue: ${count} (room ${queue.capacity.queue_used}/${queue.capacity.queue_limit})${note ? ` · ${note}` : ""}`,
-		marks: [["Queue:", "bold"]],
-	}];
-	for (const row of waiting.slice(0, 3)) rows.push({ text: `  #${row.queue_position} ${clean(shortId(row.reference))}`, tone: "dim" });
-	if (waiting.length > 3) rows.push({ text: `  +${waiting.length - 3} more waiting`, tone: "dim" });
-	return rows;
+	if (!queue) return [{ row: { text: "Queue: unavailable", tone: "warning" }, priority: 5 }];
+	const section = formatQueueSection(queue, {
+		width,
+		maxWaiting: verbose ? Infinity : 3,
+		includeClosed: false,
+		showFactoryHeader: false,
+		shortRef: verbose ? undefined : shortId,
+	});
+	const out: Array<{ row: Row; priority: number }> = [
+		{ row: { text: section.heading, marks: [["Queue", "bold"]] }, priority: 5 },
+	];
+	for (const [idx, line] of section.tableLines.entries()) {
+		out.push({
+			row: { text: line, ...(idx === 0 ? { tone: "dim" as Tone } : {}), raw: true },
+			priority: 12,
+		});
+	}
+	if (section.moreLine) out.push({ row: { text: section.moreLine, tone: "dim" }, priority: 12 });
+	// Keep the Slots: holder line alongside the queue heading when monitor height is short.
+	out.push({ row: { text: `  ${section.slotsLine}`, tone: "dim" }, priority: 5 });
+	return out;
 }
 
 function graphBlock(detail: StatusDetailResult, options: Required<Pick<ViewOptions, "width" | "color" | "verbose">>): Row[] {
@@ -436,9 +458,25 @@ function detailSections(detail: StatusDetailResult, options: Required<Pick<ViewO
 	const header = wrapRows([headerRow(detail)], options.width);
 	add(header, 1, header.length, false);
 	if (verbose) add([{ text: `Factory ID: ${f.factory_id}`, tone: "dim" }], 30);
+	const nextAction = detail.next_action;
+	const cancelLine = nextAction ? cancelRequestedLine(nextAction) : undefined;
+	const unknownInHeader = Boolean(nextAction && nextAction.kind === "unknown");
 	if (detail.daemon) {
 		add([daemonRow(detail.daemon)], 0);
-		if (!detail.daemon.running && !f.managed_by_run && options.daemonStartAdvice) add(options.daemonStartAdvice.split("\n").map(text => ({ text })), 25);
+		if (unknownInHeader && nextAction) {
+			if (cancelLine) {
+				add([{ text: cancelLine, tone: "warning" }], 10, 0, false);
+			}
+			add([{ text: clean(nextAction.reason), tone: "warning" }], 10, 0, false);
+		}
+		if (!detail.daemon.running && !f.managed_by_run && options.daemonStartAdvice) {
+			add(options.daemonStartAdvice.split("\n").map(text => ({ text })), 25);
+		} else if (unknownInHeader && nextAction?.daemon_state === "down" && !f.managed_by_run) {
+			add([{ text: "To start it: pi-factory serve" }], 25, 0, false);
+		}
+	} else if (unknownInHeader && nextAction) {
+		if (cancelLine) add([{ text: cancelLine, tone: "warning" }], 10, 0, false);
+		add([{ text: clean(nextAction.reason), tone: "warning" }], 10, 0, false);
 	}
 	for (const text of [...formatTakeoverFailureLines(detail.daemon, f.factory_id), ...formatAdvanceErrorLines(detail.daemon, f.factory_id)]) {
 		add([{ text: text.trim(), tone: "error" }], 7);
@@ -502,18 +540,44 @@ function detailSections(detail: StatusDetailResult, options: Required<Pick<ViewO
 
 	const attention = detail.attention && detail.attention.readable && !detail.attention.deleted ? detail.attention : undefined;
 	const items = attention?.items ?? [];
+	const suppressedRetryCommand = nextAction?.kind === "retry" ? nextAction.command : undefined;
 	const addItem = (item: StatusAttentionItem) => {
 		const view = attentionText(item, verbose);
+		const suppressCommand = Boolean(suppressedRetryCommand && item.retryCommand === suppressedRetryCommand);
 		add([{ text: `  ${view.glyph} ${view.text}`, marks: [[view.glyph, view.tone]] }], view.priority);
-		if (view.command) add([{ text: `      ${view.command}`, tone: "accent" }], view.commandPriority, 1, false);
+		if (view.command && !suppressCommand) add([{ text: `      ${view.command}`, tone: "accent" }], view.commandPriority, 1, false);
 		if (view.cause) add([{ text: `      ${view.cause}` }], view.priority);
 	};
 
 	const asked = new Set(detail.pending_requests.map(request => request.request_id));
 	const act = items.filter(item => isActNow(item) && !(item.requestId && asked.has(item.requestId)));
-	const actions = detail.pending_requests.length + act.length;
+	const retryAlreadyInAct = Boolean(suppressedRetryCommand && act.some(item => item.retryCommand === suppressedRetryCommand));
+	const hasSeparateNextAction = Boolean(nextAction && nextAction.kind !== "respond" && nextAction.kind !== "unknown" && !retryAlreadyInAct);
+	const actions = detail.pending_requests.length + act.length + (hasSeparateNextAction ? 1 : 0);
 	if (actions > 0) {
-		add([{ text: `Action needed (${actions})`, marks: [[`Action needed (${actions})`, "warning"]] }], 8);
+		add([{ text: `Action needed (${actions})`, marks: [[`Action needed (${actions})`, "warning"]] }], 6);
+		// Always show a known cancel request and its time before any recommendation.
+		if (cancelLine && !unknownInHeader) {
+			add([{ text: `  ! ${cancelLine}`, marks: [["!", "warning"]] }], 6, 1, false);
+		}
+		if (nextAction && nextAction.kind !== "respond" && nextAction.kind !== "unknown") {
+			if (nextAction.kind === "clear" && nextAction.command) {
+				const reminder = clean(nextAction.safety_reminder ?? CLEAR_SAFETY_REMINDER);
+				if (nextAction.reason) add([{ text: `  ! ${clean(nextAction.reason)}`, marks: [["!", "warning"]] }], 8);
+				const clearRows = wrapRows([
+					{ text: `      Clear: ${clean(nextAction.command)}`, tone: "accent" },
+					{ text: `      ${reminder}`, tone: "warning" },
+				], options.width);
+				blocks.push({ rows: clearRows, priority: 6, minimum: clearRows.length, prose: false, atomic: true });
+			} else if (nextAction.command) {
+				const label = actionCommandLabel(nextAction.kind);
+				if (nextAction.reason) add([{ text: `  ! ${clean(nextAction.reason)}`, marks: [["!", "warning"]] }], 8);
+				const cmdRows = wrapRows([{ text: `      ${label}: ${clean(nextAction.command)}`, tone: "accent" }], options.width);
+				add(cmdRows, 6, cmdRows.length, false);
+			} else {
+				add([{ text: `  ! Waiting: ${clean(nextAction.reason)}`, marks: [["!", "warning"]] }], 8);
+			}
+		}
 		for (const request of detail.pending_requests) {
 			addRequest(detail, request, items.find(item => item.source === "request" && item.requestId === request.request_id), verbose, add);
 		}
@@ -530,7 +594,10 @@ function detailSections(detail: StatusDetailResult, options: Required<Pick<ViewO
 	if (held.row) add([held.row], 14);
 	section();
 
-	for (const [index, row] of queueRows(detail, verbose).entries()) add([row], index === 0 ? 5 : 12);
+	for (const entry of queueRows(detail, verbose, options.width)) {
+		if (entry.priority === 5) add([entry.row], 5, 1, false);
+		else add([entry.row], entry.priority, 0, false);
+	}
 	section();
 
 	const later = items.filter(item => !isActNow(item));
@@ -544,7 +611,7 @@ function detailSections(detail: StatusDetailResult, options: Required<Pick<ViewO
 	if (hint) add([{ text: `  ${hint}`, tone: "dim" }], 20);
 	if (!attention && !detail.attention?.deleted) add([{ text: "Attention: unknown", tone: "warning" }], 8);
 	// Say all is well only when the evidence can support it.
-	else if (attention && attention.total === 0 && !damaged && !detail.needs_you) add([{ text: "✓ Nothing needs attention", marks: [["✓", "success"]] }], 23);
+	else if (attention && attention.total === 0 && !damaged && !detail.needs_you && !detail.next_action) add([{ text: "✓ Nothing needs attention", marks: [["✓", "success"]] }], 23);
 	section();
 	return sections;
 }
@@ -578,9 +645,20 @@ export function monitorDetail(detail: StatusDetailResult, options: ViewOptions &
 	const sections = detailSections(detail, view).map(blocks => blocks.map(block => ({ ...block, rows: wrapRows(block.rows, width), shown: 0 })));
 	const blocks = sections.flat();
 	const full = sections.flatMap((section, index) => [...(index > 0 ? [{ text: "" }] : []), ...section.flatMap(block => block.rows)]);
-	// In a collapsed pane, liveness comes first.
+	// In a collapsed pane, liveness comes first; never slice an atomic block (clear + safety reminder).
 	if (height <= COLLAPSED_ROWS) {
-		return [...blocks].sort((a, b) => a.priority - b.priority).slice(0, 2).flatMap(block => block.rows).slice(0, height).map(row => paintRow({ ...row, text: fitLine(row.text, width) }, color));
+		const picked: Row[] = [];
+		for (const block of [...blocks].sort((a, b) => a.priority - b.priority)) {
+			if (picked.length >= height) break;
+			if (block.atomic) {
+				if (block.rows.length <= height - picked.length) picked.push(...block.rows);
+				continue;
+			}
+			const take = Math.min(block.rows.length, height - picked.length);
+			picked.push(...block.rows.slice(0, take));
+			if (picked.length >= height) break;
+		}
+		return picked.map(row => paintRow({ ...row, text: fitLine(row.text, width) }, color));
 	}
 	// One row of the pane belongs to the monitor banner.
 	const budget = height - 1;
@@ -599,6 +677,11 @@ export function monitorDetail(detail: StatusDetailResult, options: ViewOptions &
 		const extra = Math.min(remaining, block.rows.length - block.shown);
 		block.shown += extra;
 		remaining -= extra;
+	}
+	for (const block of ordered) {
+		if (block.minimum !== 0 || block.shown || block.rows.length > remaining) continue;
+		block.shown = block.rows.length;
+		remaining -= block.rows.length;
 	}
 	const visible = blocks.flatMap(({ rows, shown, prose }) => {
 		const selected = rows.slice(0, shown);
@@ -620,6 +703,7 @@ interface ListEntry {
 	/** Facts after the name, in reading order. */
 	facts: string[];
 	note: string;
+	nextAction?: StatusNextAction;
 	priority: number;
 }
 
@@ -637,11 +721,12 @@ function factoryEntry(row: StatusFactoryRow, refused: boolean, advancePhase: Dae
 	const uncertain = row.uncertain || Boolean(row.control_error) || !summary;
 	const failed = summary?.state === "ended" && summary.outcome === "failed";
 	const attention = summary?.attention_count ?? 0;
-	const problem = uncertain || refused || Boolean(advancePhase) || row.needs_you || attention > 0 || failed;
+	const action = row.next_action;
+	const problem = uncertain || refused || Boolean(advancePhase) || row.needs_you || Boolean(action) || attention > 0 || failed;
 	const label = formatFactoryStateLabel({ ...row, needs_you: false, uncertain: false });
 	const marker = refused ? "[takeover refused]" : advancePhase ? formatAdvanceErrorMarker(advancePhase) : "";
 	const [glyph, tone]: [string, Tone] = uncertain ? ["!", "error"]
-		: row.needs_you || marker ? ["!", "warning"]
+		: row.needs_you || marker || action ? ["!", "warning"]
 			: stateMark(summary.state, summary.state === "ended" ? summary.outcome : undefined);
 	const facts = [
 		label,
@@ -661,25 +746,59 @@ function factoryEntry(row: StatusFactoryRow, refused: boolean, advancePhase: Dae
 			: row.needs_you_reason ?? summary?.reason ?? "";
 	const target = /^[A-Za-z0-9._:-]{1,128}$/u.test(row.name) ? row.name : row.factory_id;
 	const next = attention > 0 ? `see pi-factory status ${target}` : "";
-	const note = problem ? clean(reason || next) : "";
+	const note = action ? "" : (problem ? clean(reason || next) : "");
 	// A narrow pane keeps as much of the name as it can, so the state there is the shortest form.
 	const ended = summary?.state === "ended" ? formatFactoryEndedWord(row) : null;
 	const state = marker || (uncertain ? "uncertain" : row.needs_you ? "needs you" : ended ? `ended/${ended}` : label);
 	return {
 		glyph, tone, name: clean(row.name), id: row.factory_id, version: clean(row.current_version), state, facts, note,
-		priority: uncertain ? 0 : problem ? 1 : 2,
+		...(action ? { nextAction: action } : {}),
+		priority: uncertain || (action?.command) ? 0 : problem ? 1 : 2,
 	};
 }
 
-/** One line for a healthy factory, a second one only when it has a problem to explain. */
-function entryRows(entry: ListEntry, width: number, showId: boolean): Row[] {
+function actionListRows(action: StatusNextAction, width: number, hasHeaderStartAdvice: boolean): ListRow[] {
+	const rows: ListRow[] = [];
+	const cancelLine = cancelRequestedLine(action);
+	if (cancelLine) {
+		rows.push(...wrapRows([{ text: `    ${cancelLine}`, tone: "warning" }], width));
+	}
+	if (action.kind === "clear" && action.command) {
+		const reminder = clean(action.safety_reminder ?? CLEAR_SAFETY_REMINDER);
+		const pair = wrapRows([
+			{ text: `    Clear: ${clean(action.command)}`, tone: "accent" },
+			{ text: `    ${reminder}`, tone: "warning" },
+		], width);
+		for (let i = 0; i < pair.length; i++) {
+			rows.push({ ...pair[i]!, ...(i < pair.length - 1 ? { keepWithNext: true } : {}) });
+		}
+	} else if (action.command) {
+		const label = actionCommandLabel(action.kind);
+		const extra = action.kind === "respond" ? " <choice>" : "";
+		rows.push(...wrapRows([{ text: `    ${label}: ${clean(action.command)}${extra}`, tone: "accent" }], width));
+	} else if (action.kind === "wait") {
+		rows.push(...wrapRows([{ text: `    Waiting: ${clean(action.reason)}`, tone: "dim" }], width));
+	} else {
+		const suffix = action.daemon_state === "down" && !hasHeaderStartAdvice ? " (start it with pi-factory serve)" : "";
+		rows.push(...wrapRows([{ text: `    ${clean(action.reason)}${suffix}`, tone: "dim" }], width));
+	}
+	return rows;
+}
+
+/** One line for a healthy factory, a second one only when it has a problem or next action to explain. */
+function entryRows(entry: ListEntry, width: number, showId: boolean, hasHeaderStartAdvice: boolean): ListRow[] {
 	const id = showId ? ` (${entry.id})` : "";
 	const marks: Array<[string, Tone]> = [[entry.glyph, entry.tone], [entry.name, "bold"]];
 	const oneLine = `${entry.glyph} ${entry.name}${id} ${entry.version}  ${entry.facts.join(" · ")}`;
-	const note = (rows: Row[]) => entry.note
-		? [...rows, { text: fitLine(`    ${entry.note}`, width), tone: "dim" as Tone }]
-		: rows;
-	if (fits(oneLine, width)) return note([{ text: oneLine, marks }]);
+	const appendExtras = (rows: ListRow[]): ListRow[] => {
+		if (entry.nextAction) {
+			return [...rows, ...actionListRows(entry.nextAction, width, hasHeaderStartAdvice)];
+		}
+		return entry.note
+			? [...rows, { text: fitLine(`    ${entry.note}`, width), tone: "dim" as Tone }]
+			: rows;
+	};
+	if (fits(oneLine, width)) return appendExtras([{ text: oneLine, marks }]);
 	const suffix = ` · ${entry.state}`;
 	const nameWidth = width - 2 - cellWidth(suffix);
 	const identity = nameWidth < Math.min(8, Math.floor(width / 3))
@@ -693,30 +812,36 @@ function entryRows(entry: ListEntry, width: number, showId: boolean): Row[] {
 		if (last && fits(`${last} · ${fact}`, width)) packed[packed.length - 1] = `${last} · ${fact}`;
 		else packed.push(fitLine(`    ${fact}`, width));
 	}
-	return note([{ text: identity, marks: [[entry.glyph, entry.tone]] }, ...packed.map(text => ({ text, tone: "dim" as Tone }))]);
+	return appendExtras([{ text: identity, marks: [[entry.glyph, entry.tone]] }, ...packed.map(text => ({ text, tone: "dim" as Tone }))]);
 }
 
 function listParts(result: StatusListResult, options: ViewOptions & { all?: boolean }) {
 	const view = resolved(options);
 	const refused = takeoverRefusedFactoryIds(result.daemon);
 	const phases = advanceErrorPhasesByFactoryId(result.daemon);
+	const hasHeaderStartAdvice = Boolean(result.daemon && !result.daemon.running && options.daemonStartAdvice);
 	const entries = [
 		...result.damaged.map(damagedEntry),
 		...result.factories.map(row => factoryEntry(row, refused.has(row.factory_id), phases.get(row.factory_id))),
 		...(options.all ? result.deleted.map(deletedEntry) : []),
 	].sort((left, right) => left.priority - right.priority);
 	const names = entries.map(entry => entry.name);
-	const groups = entries.map(entry => entryRows(entry, view.width, view.verbose || names.indexOf(entry.name) !== names.lastIndexOf(entry.name)));
+	const isDuplicate = (entry: ListEntry) => view.verbose || names.indexOf(entry.name) !== names.lastIndexOf(entry.name);
+	const actionEntries = entries.filter(entry => Boolean(entry.nextAction && entry.nextAction.kind !== "unknown"));
+	const otherEntries = entries.filter(entry => !entry.nextAction || entry.nextAction.kind === "unknown");
+	const actionGroups = actionEntries.map(entry => entryRows(entry, view.width, isDuplicate(entry), hasHeaderStartAdvice));
+	const otherGroups = otherEntries.map(entry => entryRows(entry, view.width, isDuplicate(entry), hasHeaderStartAdvice));
+	const groups = [...actionGroups, ...otherGroups];
 	const notices: Row[] = [...formatTakeoverFailureLines(result.daemon), ...formatAdvanceErrorLines(result.daemon)]
 		.map(text => ({ text: text.trim(), tone: "error" }));
 	const empty = result.deleted.length > 0
 		? `No active factories published (${result.deleted.length} deleted; pass --all to show).`
 		: "No factories published.";
-	return { view, groups, notices, empty };
+	return { view, groups, actionGroups, otherGroups, notices, empty };
 }
 
 export function formatStatusList(result: StatusListResult, options: ViewOptions & { all?: boolean } = {}): string {
-	const { view, groups, notices, empty } = listParts(result, options);
+	const { view, actionGroups, otherGroups, notices, empty } = listParts(result, options);
 	// A run needs no daemon. Keep the advice only while some other managed factory could still use one.
 	const daemonUnneeded = result.factories.some(row => row.managed_by_run)
 		&& result.factories.every(row => row.managed_by_run || row.management !== "managed");
@@ -727,7 +852,18 @@ export function formatStatusList(result: StatusListResult, options: ViewOptions 
 			...notices,
 		]
 		: [];
-	const body = groups.length ? groups.flat() : [{ text: empty }];
+	const body: Row[] = actionGroups.length + otherGroups.length > 0
+		? [
+			...(actionGroups.length > 0
+				? [
+					{ text: `Action needed (${actionGroups.length})`, marks: [[`Action needed (${actionGroups.length})`, "warning" as Tone]] },
+					...actionGroups.flat(),
+					...(otherGroups.length > 0 ? [{ text: "" }] : []),
+				]
+				: []),
+			...otherGroups.flat(),
+		]
+		: [{ text: empty }];
 	return paintRows([...wrapRows(header, view.width), ...(header.length ? [{ text: "" }] : []), ...body], view.color);
 }
 
@@ -740,20 +876,46 @@ export function monitorDaemonLine(daemon: DaemonStatusInfo | undefined, width: n
 	return daemon.running ? "Running" : "Down";
 }
 
+function takeSafeListRows(group: readonly ListRow[], maxRows: number): ListRow[] {
+	const out: ListRow[] = [];
+	for (let i = 0; i < group.length; i++) {
+		const row = group[i]!;
+		if (row.keepWithNext) {
+			let spanEnd = i + 1;
+			while (spanEnd < group.length && group[spanEnd - 1]!.keepWithNext) spanEnd++;
+			if (spanEnd - i > maxRows - out.length) break;
+			out.push(...group.slice(i, spanEnd));
+			i = spanEnd - 1;
+		} else {
+			if (out.length >= maxRows) break;
+			out.push(row);
+		}
+	}
+	return out;
+}
+
 export function monitorList(result: StatusListResult, options: ViewOptions & { width: number; all?: boolean }, height: number): string[] {
-	const { view, groups, notices, empty } = listParts(result, { ...options, verbose: false });
+	const { view, groups, actionGroups, otherGroups, notices, empty } = listParts(result, { ...options, verbose: false });
 	const { width, color } = view;
 	const daemon: Row = { text: monitorDaemonLine(result.daemon, width), tone: result.daemon?.running ? "dim" : "warning" };
 	const paintAll = (rows: Row[]) => rows.map(row => paintRow({ ...row, text: row.raw ? row.text : fitLine(row.text, width) }, color));
 	const wrapped = wrapRows(notices, width);
 	if (height <= COLLAPSED_ROWS) {
 		const summary = groups.length > 1 ? { text: `${groups.length} factories; use status` } : groups[0]?.[0] ?? { text: empty };
-		const extra = groups.length > 1 ? groups[0]?.[0] : wrapped[0] ?? groups[0]?.[1];
-		return paintAll([daemon, summary, ...(extra ? [extra] : [])].slice(0, height));
+		const extraCandidates = groups.length > 1 ? (groups[0]?.[0] ? [groups[0][0]] : []) : [...wrapped.slice(0, 1), ...(groups[0] ? takeSafeListRows(groups[0].slice(1), 1) : [])];
+		return paintAll([daemon, summary, ...extraCandidates].slice(0, height));
 	}
 	if (!groups.length) return paintAll([daemon, ...wrapped, { text: empty }]);
 	const budget = height - 2;
-	const factoryRows = groups.flat();
+	const actionHeader: Row[] = actionGroups.length > 0
+		? [{ text: `Action needed (${actionGroups.length})`, marks: [[`Action needed (${actionGroups.length})`, "warning"]] }]
+		: [];
+	const factoryRows: ListRow[] = [
+		...actionHeader,
+		...actionGroups.flat(),
+		...(actionGroups.length > 0 && otherGroups.length > 0 ? [{ text: "" }] : []),
+		...otherGroups.flat(),
+	];
 	if (wrapped.length + factoryRows.length <= budget) {
 		const spacer = wrapped.length + factoryRows.length < budget ? [{ text: "" }] : [];
 		return paintAll([daemon, ...wrapped, ...spacer, ...factoryRows]);
@@ -761,14 +923,21 @@ export function monitorList(result: StatusListResult, options: ViewOptions & { w
 	// Keep at least one factory identity visible; give notice details space before other fields.
 	const room = budget - 1; // Reserve the truncation notice.
 	const noticeMinimum = wrapped.length && room > 1 ? 1 : 0;
-	const shown = groups.slice(0, room - noticeMinimum);
-	const noticeCount = Math.min(wrapped.length, room - shown.length);
+	const headerRoom = actionGroups.length > 0 && room > noticeMinimum + 1 ? 1 : 0;
+	const shown = groups.slice(0, Math.max(0, room - noticeMinimum - headerRoom));
+	const noticeCount = Math.min(wrapped.length, Math.max(0, room - shown.length - headerRoom));
 	const rows: Row[] = [daemon, ...wrapped.slice(0, noticeCount)];
-	let extra = room - shown.length - noticeCount;
-	for (const group of shown) {
-		const count = Math.min(extra, group.length - 1);
-		rows.push(...group.slice(0, 1 + count));
-		extra -= count;
+	let extra = Math.max(0, room - shown.length - noticeCount - headerRoom);
+	let emittedActionHeader = false;
+	for (let idx = 0; idx < shown.length; idx++) {
+		if (headerRoom && !emittedActionHeader && idx < actionGroups.length) {
+			rows.push(...actionHeader);
+			emittedActionHeader = true;
+		}
+		const group = shown[idx]!;
+		const tail = takeSafeListRows(group.slice(1), extra);
+		rows.push(group[0]!, ...tail);
+		extra -= tail.length;
 	}
 	rows.push({ text: shown.length < groups.length ? `+${groups.length - shown.length} more factories; use status` : "… more details in status …", tone: "dim" });
 	return paintAll(rows);

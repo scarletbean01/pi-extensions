@@ -591,7 +591,7 @@ test("pi-factory submit accepts file or stdin unchanged, handles references idem
 	assert.match(fileSubmit.stdout, /Reference:\s*ref-file-1/);
 	assert.match(fileSubmit.stdout, /Input ID:\s*[0-9a-f-]{36}/);
 	assert.match(fileSubmit.stdout, /Bound version:\s*v1/);
-	assert.match(fileSubmit.stdout, /Queue position:\s*1/);
+	assert.match(fileSubmit.stdout, /Queue number:\s*1/);
 
 	// Verify exact receipt stored in DB via receipt control request.
 	const receipt1 = await sendDaemonRequest(daemon.socketPath, { action: "receipt", args: ["submit-fac", "ref-file-1"] });
@@ -623,7 +623,7 @@ test("pi-factory submit accepts file or stdin unchanged, handles references idem
 	assert.equal(stdinRes.status, 0, stdinRes.stderr);
 	assert.match(stdinRes.stdout, /Reference:\s*ref-stdin-2/);
 	assert.match(stdinRes.stdout, /Bound version:\s*v1/);
-	assert.match(stdinRes.stdout, /Queue position:\s*2/);
+	assert.match(stdinRes.stdout, /Queue number:\s*2/);
 	const receipt2 = await sendDaemonRequest(daemon.socketPath, { action: "receipt", args: ["submit-fac", "ref-stdin-2"] });
 	assert.equal(receipt2.ok, true);
 	assert.equal((receipt2.data as { brief: string }).brief, stdinBrief, "brief from stdin must survive unchanged");
@@ -753,7 +753,7 @@ test("service-mode daemon launches and settles through fake hc despite inherited
 	// Step 2: while run-1 holds the factory slot, submit run-2 and verify exact `queued` disposition in status JSON (no watcher race).
 	const submit2Res = runCli(["submit", "unattended-cmd", "run-2"], setup.env, { input: "Queued behind run-1\n" });
 	assert.equal(submit2Res.status, 0, submit2Res.stderr);
-	assert.match(submit2Res.stdout, /Queue position:\s*2/);
+	assert.match(submit2Res.stdout, /Queue number:\s*2/);
 	const heldStatus = JSON.parse(runCli(["status", "unattended-cmd", "--json"], setup.env).stdout) as {
 		state: string;
 		queue: { inputs: Array<{ reference: string; disposition: string }> } | null;
@@ -785,9 +785,9 @@ test("service-mode daemon launches and settles through fake hc despite inherited
 	const settledText = runCli(["status", "unattended-cmd", "--verbose"], setup.env);
 	assert.equal(settledText.status, 0, settledText.stderr);
 	assert.match(settledText.stdout, /unattended-cmd v1 +ENDED/);
-	assert.match(settledText.stdout, /run-1/);
+	assert.match(settledText.stdout, /Queue \(0 active · 0\/32 queued · 2 closed omitted\) — empty/);
 	assert.match(settledText.stdout, /run-2/);
-	assert.match(settledText.stdout, /settled/i);
+	assert.match(settledText.stdout, /Slots: open/);
 
 	// Launch notice arrived in daemon stderr log (proving short-lived `resume` control context did NOT replace watcher).
 	assert.match(

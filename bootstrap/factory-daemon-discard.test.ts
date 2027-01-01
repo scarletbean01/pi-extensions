@@ -198,7 +198,7 @@ async function runningFactory(t: TestContext, name: string, queued: string[] = [
 	return { ...s, published, daemon, ids };
 }
 
-const LIST_PROMPT = "Number (Enter to cancel): ";
+const LIST_PROMPT = "Filter:";
 const CONFIRM_PROMPT = "Proceed? [y/N]";
 
 test("pi-factory discard <factory> <input-id> discards a queued input after confirmation", { timeout: 120_000 }, async t => {
@@ -248,36 +248,38 @@ test("pi-factory discard cancels the running input, saying it is a cancellation"
 	assert.notEqual(s.input("disc-running", "run-ref").disposition, "discarded");
 });
 
-test("pi-factory discard <factory> shows a numbered list; one entry is chosen per command", { timeout: 180_000 }, async t => {
+test("pi-factory discard <factory> shows an arrow-key chooser; one entry is chosen per command", { timeout: 180_000 }, async t => {
 	const s = await runningFactory(t, "disc-list", ["q-one", "q-two"]);
 	if (!s) return;
 
-	for (const send of ["\n", "\x04", "9\n", "q\n"]) {
+	for (const send of ["\x1b", "\x03", "\x04"]) {
 		const cancelled = s.terminal(["discard", "disc-list"], [{ expect: LIST_PROMPT, send }]);
 		assert.equal(cancelled.status, 1, `${JSON.stringify(send)}: ${cancelled.output}`);
 		assert.match(cancelled.output, /nothing changed/i);
 		assert.doesNotMatch(cancelled.output, /Proceed\?/);
 	}
 
-	const declined = s.terminal(["discard", "disc-list"], [{ expect: LIST_PROMPT, send: "2\n" }, { expect: CONFIRM_PROMPT, send: "n\n" }]);
+	// Arrow Down selects #2 (q-one), Enter picks, then decline confirmation.
+	const declined = s.terminal(["discard", "disc-list"], [{ expect: LIST_PROMPT, send: "\x1b[B\r" }, { expect: CONFIRM_PROMPT, send: "n\n" }]);
 	assert.equal(declined.status, 1, declined.output);
 	assert.match(declined.output, /Select work to discard or cancel in disc-list \(/);
-	assert.match(declined.output, /1\) run-ref — brief of run-ref \[running — cancels run\]/);
-	assert.match(declined.output, /2\) q-one — brief of q-one \[queued\]/);
-	assert.match(declined.output, /3\) q-two — brief of q-two \[queued\]/);
+	assert.match(declined.output, /#1 run-ref — brief of run-ref \[running — cancels run\]/);
+	assert.match(declined.output, /#2 q-one — brief of q-one \[queued\]/);
+	assert.match(declined.output, /#3 q-two — brief of q-two \[queued\]/);
 	assert.match(declined.output, /reference q-one/);
 	assert.deepEqual(s.inputs("disc-list").map(row => row.disposition), ["running", "queued", "queued"]);
 
-	const picked = s.terminal(["discard", "disc-list"], [{ expect: LIST_PROMPT, send: "3\n" }, { expect: CONFIRM_PROMPT, send: "y\n" }]);
+	// Typing filters on the whole label (pick q-two by typing its reference).
+	const picked = s.terminal(["discard", "disc-list"], [{ expect: LIST_PROMPT, send: "q-two\r" }, { expect: CONFIRM_PROMPT, send: "y\n" }]);
 	assert.equal(picked.status, 0, picked.output);
 	assert.deepEqual(s.inputs("disc-list").map(row => row.disposition), ["running", "queued", "discarded"]);
 
-	const yes = s.terminal(["discard", "disc-list", "--yes"], [{ expect: LIST_PROMPT, send: "2\n" }]);
+	const yes = s.terminal(["discard", "disc-list", "--yes"], [{ expect: LIST_PROMPT, send: "\x1b[B\r" }]);
 	assert.equal(yes.status, 0, yes.output);
 	assert.doesNotMatch(yes.output, /Proceed\?/);
 	assert.deepEqual(s.inputs("disc-list").map(row => row.disposition), ["running", "discarded", "discarded"]);
 
-	const running = s.terminal(["discard", "disc-list"], [{ expect: LIST_PROMPT, send: "1\n" }, { expect: CONFIRM_PROMPT, send: "y\n" }]);
+	const running = s.terminal(["discard", "disc-list"], [{ expect: LIST_PROMPT, send: "\r" }, { expect: CONFIRM_PROMPT, send: "y\n" }]);
 	assert.equal(running.status, 0, running.output);
 	assert.match(running.output, /This is a cancellation, not a discard/);
 	await waitFor(() => s.input("disc-list", "run-ref").run_outcome === "cancelled", `run not cancelled\n${s.daemon.stderr()}`);
@@ -302,7 +304,7 @@ for (let i = 0; i < 300; i++) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
 }
 process.exit(1);`];
-	const raced = s.terminal(["discard", "disc-race", "--yes"], [{ expect: LIST_PROMPT, send: "2\n", before: waitForNext }]);
+	const raced = s.terminal(["discard", "disc-race", "--yes"], [{ expect: LIST_PROMPT, send: "\x1b[B\r", before: waitForNext }]);
 	assert.equal(raced.status, 1, raced.output);
 	assert.match(raced.output, /Discard refused: input is running/);
 	assert.equal(s.input("disc-race", "q-one").attempt_state, "released");
@@ -317,7 +319,7 @@ for (let i = 0; i < 300; i++) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
 }
 process.exit(1);`];
-	const ended = s.terminal(["discard", "disc-race", "--yes"], [{ expect: LIST_PROMPT, send: "1\n", before: endRun }]);
+	const ended = s.terminal(["discard", "disc-race", "--yes"], [{ expect: LIST_PROMPT, send: "\r", before: endRun }]);
 	assert.equal(ended.status, 1, ended.output);
 	assert.match(ended.output, /no longer running; nothing changed/);
 });
@@ -328,25 +330,24 @@ test("pi-factory discard without a factory asks for one only when more than one 
 	s.publish("disc-second");
 	s.add("disc-second");
 
-	const one = s.terminal(["discard"], [{ expect: LIST_PROMPT, send: "\n" }]);
+	const one = s.terminal(["discard"], [{ expect: LIST_PROMPT, send: "\x1b" }]);
 	assert.equal(one.status, 1, one.output);
 	assert.doesNotMatch(one.output, /Select a factory/);
+	assert.match(one.output, /Selected factory: disc-first \(/);
 	assert.match(one.output, /Select work to discard or cancel in disc-first \(/);
 
 	// Same checkout, so this input waits behind the first factory's run.
 	s.submit("disc-second", "other-ref");
-	const cancelled = s.terminal(["discard"], [{ expect: LIST_PROMPT, send: "\n" }]);
+	const cancelled = s.terminal(["discard"], [{ expect: LIST_PROMPT, send: "\x1b" }]);
 	assert.equal(cancelled.status, 1, cancelled.output);
 	assert.match(cancelled.output, /Select a factory to discard or cancel work from/);
 	assert.match(cancelled.output, /disc-first \([^)]+\) — 1 discardable, 1 running/);
 	assert.match(cancelled.output, /disc-second \([^)]+\) — 1 discardable/);
 	assert.doesNotMatch(cancelled.output, /Select work/);
 
-	const choice = /(\d+)\) disc-second /.exec(cancelled.output)?.[1];
-	assert.ok(choice, cancelled.output);
 	const done = s.terminal(["discard"], [
-		{ expect: LIST_PROMPT, send: `${choice}\n` },
-		{ expect: LIST_PROMPT, send: "1\n" },
+		{ expect: LIST_PROMPT, send: "disc-second\r" },
+		{ expect: LIST_PROMPT, send: "\r" },
 		{ expect: CONFIRM_PROMPT, send: "y\n" },
 	]);
 	assert.equal(done.status, 0, done.output);
@@ -368,8 +369,8 @@ test("pi-factory discard removes a failed launch and a pending restart", { timeo
 	await waitFor(() => s.input("disc-failed", "boom-ref").attempt_state === "proven_not_released", `launch did not fail\n${daemon.stderr()}`);
 	rmSync(s.failHc);
 
-	const listed = s.terminal(["discard", "disc-failed"], [{ expect: LIST_PROMPT, send: "\n" }]);
-	assert.match(listed.output, /1\) boom-ref — brief of boom-ref \[failed launch, not released\]/);
+	const listed = s.terminal(["discard", "disc-failed"], [{ expect: LIST_PROMPT, send: "\x1b" }]);
+	assert.match(listed.output, /#1 boom-ref — brief of boom-ref \[failed launch, not released\]/);
 	const failed = s.cli(["discard", "disc-failed", failedId, "--yes"]);
 	assert.equal(failed.status, 0, failed.stderr);
 	assert.equal(s.input("disc-failed", "boom-ref").disposition, "discarded");
@@ -384,7 +385,7 @@ test("pi-factory discard removes a failed launch and a pending restart", { timeo
 	const noYes = s.cli(["discard", "disc-restart", restartId]);
 	assert.equal(noYes.status, 2, noYes.stderr);
 	assert.match(noYes.stderr, /Call off pending factory restart\?/);
-	const calledOff = s.terminal(["discard", "disc-restart"], [{ expect: LIST_PROMPT, send: "1\n" }, { expect: CONFIRM_PROMPT, send: "y\n" }]);
+	const calledOff = s.terminal(["discard", "disc-restart"], [{ expect: LIST_PROMPT, send: "\r" }, { expect: CONFIRM_PROMPT, send: "y\n" }]);
 	assert.equal(calledOff.status, 0, calledOff.output);
 	assert.match(calledOff.output, /again-ref — brief of again-ref \[pending restart 1\/2\]/);
 	assert.notEqual(s.input("disc-restart", "again-ref").has_pending_restart, true);
@@ -397,7 +398,7 @@ test("pi-factory discard without a terminal and without an input ID fails with t
 	for (const args of [["discard"], ["discard", "disc-notty"], ["discard", "--yes"], ["discard", "disc-notty", "--yes"]]) {
 		const res = s.cli(args, { input: "1\ny\n" });
 		assert.equal(res.status, 2, `${args.join(" ")}: ${res.stderr}`);
-		assert.match(res.stderr, /pi-factory discard \[<factory> \[<input-id>\]\] \[--yes\]/);
+		assert.match(res.stderr, /pi-factory discard \[<factory> \[<input>\]\] \[--yes\]/);
 		assert.equal(res.stdout, "");
 	}
 	assert.deepEqual(s.inputs("disc-notty").map(row => row.disposition), ["running", "queued"]);
@@ -409,7 +410,7 @@ test("pi-factory discard refuses a down daemon, unmanaged factories and worker s
 	s.publish("disc-unmanaged");
 
 	const usage = s.cli(["discard", "--help"]);
-	assert.match(usage.stdout, /pi-factory discard \[<factory> \[<input-id>\]\] \[--yes\]/);
+	assert.match(usage.stdout, /pi-factory discard \[<factory> \[<input>\]\] \[--yes\]/);
 	const extra = s.cli(["discard", "a", "b", "c"]);
 	assert.equal(extra.status, 2, extra.stderr);
 
@@ -457,7 +458,7 @@ test("pi-factory discard without a factory offers only daemon-managed work and s
 	s.submit("disc-released", "left-ref");
 	assert.equal(s.cli(["remove", "disc-released", "--yes"]).status, 0);
 
-	const mixed = s.terminal(["discard"], [{ expect: LIST_PROMPT, send: "\n" }]);
+	const mixed = s.terminal(["discard"], [{ expect: LIST_PROMPT, send: "\x1b" }]);
 	assert.match(mixed.output, /Select work to discard or cancel in disc-holder \(/);
 	assert.match(mixed.output, new RegExp(`"disc-released" \\(${published.factory_id}\\) is not managed by this daemon.*pi-factory add`));
 
@@ -479,7 +480,7 @@ test("pi-factory discard reports a run that cannot settle as needing operator cl
 	const inputId = s.submit("disc-stuck", "stuck-ref");
 	await waitFor(() => existsSync(s.started), `command did not start\n${daemon.stderr()}`);
 	await waitFor(
-		() => s.terminal(["discard", "disc-stuck"], [{ expect: LIST_PROMPT, send: "\n" }]).output.includes("needs operator clearance"),
+		() => s.terminal(["discard", "disc-stuck"], [{ expect: LIST_PROMPT, send: "\x1b" }]).output.includes("needs operator clearance"),
 		`run never needed clearance\n${s.cli(["status", "disc-stuck"]).stdout}\n${daemon.stderr()}`,
 	);
 

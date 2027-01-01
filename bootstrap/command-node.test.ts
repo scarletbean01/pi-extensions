@@ -4430,7 +4430,7 @@ test("Slice T4b: factory settlement, inspect, queue, and readOnlyReport show nee
 	const qView = buildQueueView(inspected);
 	assert.equal(qView.inputs[0].run_outcome, "needs_attention");
 	const qTable = formatQueueTable(qView);
-	assert.match(qTable, /\bt4b-1\b[^\n]*\bneeds_attention\b/);
+	assert.match(qTable, /\bt4b-1\b[^\n]*\bneeds[ _]attention\b/);
 
 	// Factory-managed reason text must NOT recommend bootstrap_cleanup and MUST tell operator to kill pgid by hand, verify exited, then /factory clear
 	const facDisp = parseDisposition(readJson(dispositionPath(launched.manifest.session_dir, cmdEntry.instance_id)), {
