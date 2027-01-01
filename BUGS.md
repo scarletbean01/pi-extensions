@@ -795,6 +795,31 @@ Priorities:
 - **What happens:** factories whose inspection throws are counted and mentioned only when zero factories have removable work; if at least one other factory has work, skipped factories are omitted silently.
 - **Fix:** mention skipped uninspectable factories in a warning or picker note even when other candidates exist.
 
+### BUG-236: A failed inspection skips releasing the factory after `run`
+- **Where:** `bootstrap.ts` (`finish_run`), `factory/run.ts`. **Found:** one-shot run ticket 11 review 1. **Owner:** none yet.
+- **What happens:** the optional closing passes are guarded by an `inspect` that can throw; a throw skips `release`. `run` prints "Could not release the factory", still exits 0 or 5, and the factory stays recorded under a dead process, which the next `run` refuses. Found by reading, not reproduced.
+- **Fix:** attempt the release even if the inspection fails.
+
+### BUG-237: `PI_FACTORY_RUN_MANAGER` is not stripped like the daemon variables
+- **Where:** `bootstrap/launch.ts` (three strip lists), `factory/daemon.ts` (`runDaemonServe`). **Found:** one-shot run ticket 11 review 1. **Owner:** none yet.
+- **What happens:** `serve` started with the variable set reports ready but attempts no member takeover and says nothing. Reach is small: Command nodes did not receive it.
+- **Fix:** add it to the three lists and delete it in `serve`.
+
+### BUG-238: The `run` refusal does not name an unresponsive daemon
+- **Where:** `factory/run-manager.ts`. **Found:** one-shot run ticket 11 review 1. **Owner:** none yet.
+- **What happens:** if the daemon manages the factory but misses the probe, or listens on another socket, the refusal says "a Pi session or another run".
+- **Fix:** name the daemon in the text.
+
+### BUG-239: The killed-run test leaves a temporary directory
+- **Where:** `bootstrap/factory-run.test.ts`. **Found:** one-shot run ticket 11 review 1. **Owner:** none yet.
+- **What happens:** each run leaves an empty `/tmp/pi-run-*` directory.
+- **Fix:** set `TMPDIR` inside the fixture, or remove the directory.
+
+### BUG-240: The guide does not say that `hc` may keep running after `run`
+- **Where:** `docs/factory-guide.md`. **Found:** one-shot run ticket 11 review 1. **Owner:** none yet.
+- **What happens:** with no `hc` core running, `hc` starts one during preflight and it stays up after `run` exits (seen with a real `hc`).
+- **Fix:** say so, for CI users.
+
 ## Known limits (no fix requested)
 
 - A model with no credential configured at all is rejected before the run starts, so no cause is recorded. The README says so. (03 review 1)
