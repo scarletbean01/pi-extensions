@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildMarkdownReport, formatAgentStates, formatReportDigest } from "./reporting.ts";
+import { writeCancelRecord } from "./cancellation.ts";
 import { atomicJson, readJson, resultPath, type WorkerCompletion } from "./session-store.ts";
 import { chain, notification, runFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
 
@@ -82,6 +83,23 @@ for (const [label, evidence, aborted] of [
 		}
 	});
 }
+
+test("cancelling after an assistant message keeps the trace without reporting a worker failure", async t => {
+	const f = await begin(t);
+	const cfg = f.worker.config;
+	await f.worker.hooks.get("message_end")!({ message: { role: "assistant", content: [{ type: "text", text: "Work so far" }] } });
+	writeCancelRecord(f.run.session_dir, {
+		identity: { run_id: cfg.task_id, node_id: cfg.node_id, persona_name: cfg.persona_name, attempt_id: cfg.attempt_id, instance_id: cfg.instance_id },
+		scope: "node", reason: "Cancelled", requestedAt: new Date().toISOString(), graceMs: 0,
+	});
+	await f.worker.hooks.get("agent_settled")!({ aborted: true });
+	const record = readJson<{ last_response: string }>(f.failurePath);
+	assert.equal(record.last_response, "Work so far");
+	const status = f.status();
+	assert.equal(status.agents[0].execution, "cancelled");
+	assert.equal(status.agents[0].last_response, "Work so far");
+	assert.deepEqual(status.worker_errors, []);
+});
 
 test("an explicit report keeps the operator's success result after a model failure", async t => {
 	const f = await begin(t);

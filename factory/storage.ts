@@ -192,7 +192,7 @@ export type Identities = { action: "identities" };
 export type Inspect = { action: "inspect"; factory_id: string; version?: string; assessCheckout?: boolean };
 export type PublicationTarget = { action: "publication_target"; factory_id: string };
 export type ReceiptLookup =
-	| { action: "receipt"; factory_id: string; reference: string; input_id?: never; input?: never }
+	| { action: "receipt"; factory_id: string; reference: string; input_id?: never; input?: never; includeRunDetails?: boolean }
 	| { action: "receipt"; factory_id: string; input_id: string; reference?: never; input?: never }
 	| { action: "receipt"; factory_id: string; input: string; reference?: never; input_id?: never };
 export type VerifyManager = { action: "verify_manager"; factory_id: string; authority: ManagerAuthority; subject?: string };

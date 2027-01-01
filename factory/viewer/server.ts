@@ -392,13 +392,13 @@ export async function startViewer(
             if (filter !== "open" && filter !== "all") { json(res, 400, { error: "Invalid queue filter" }); return; }
             const result = op({ action: "inspect", factory_id: id });
             json(res, 200, queueSnapshot(result, id, filter, blockedPaths,
-              reference => op({ action: "receipt", factory_id: id, reference }))); return;
+              reference => op({ action: "receipt", factory_id: id, reference, includeRunDetails: true }))); return;
           }
           if (view === "receipts") {
             let reference: string;
             try { reference = validateSubmissionReference(url.searchParams.get("reference")); }
             catch { json(res, 400, { error: "A valid submission reference is required" }); return; }
-            const receipt = op({ action: "receipt", factory_id: id, reference });
+            const receipt = op({ action: "receipt", factory_id: id, reference, includeRunDetails: true });
             let inspectedAttempt: NonNullable<Inspection["attempts"]>[number] | undefined;
             if (receipt.attempt) {
               try {

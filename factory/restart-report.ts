@@ -42,7 +42,7 @@ import {
 	type ArtifactRedactionMatcher,
 } from "./viewer/sanitize.ts";
 
-import { nodeFailureSummary } from "./failure-summary.ts";
+import { nodeFailureSummary, projectRunnerFailure } from "./failure-summary.ts";
 
 export interface BuildPreviousRunReportParams {
 	factoryId: string;
@@ -296,7 +296,9 @@ function renderNodeBlock(
 	}
 	const failure = nodeFailureSummary(obs, blockedPaths, matcher);
 	if (failure) {
-		for (const [label, value] of [["Provider error", failure.provider_error], ["Last response", failure.last_response], ["Delegate error", failure.error_class]] as const) {
+		const command = obs.result_record?.result.command_evidence ?? obs.disposition_record?.command_evidence;
+		const { commandDetail } = projectRunnerFailure(command, undefined, blockedPaths, matcher);
+		for (const [label, value] of [["Command failure", commandDetail], ["Provider error", failure.provider_error], ["Last response", failure.last_response], ["Delegate error", failure.error_class]] as const) {
 			if (!value) continue;
 			const excerpt = sanitizeSingleLine(value, budgets.causeMaxChars, blockedPaths, matcher);
 			lines.push(`  ${label}: ${excerpt.text}`);

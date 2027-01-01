@@ -186,11 +186,11 @@ test("A failed run is a failure item and a failed or partial result among the la
 		const queue = queueWith({
 			entries: [
 				row(1, "ref-bad", { disposition: "settled", run_outcome: "failed", finished_at: "2026-12-21T11:00:00Z" }),
-				row(2, "ref-half", { disposition: "settled", run_outcome: "partial", finished_at: "2026-12-21T11:30:00Z" }),
+				row(2, "ref-half", { disposition: "settled", run_outcome: "partial", finished_at: "2026-12-21T11:30:00Z", failure_cause: "verify: Checks unfinished" }),
 				row(3, "ref-fine", { disposition: "settled", run_outcome: "succeeded", finished_at: "2026-12-21T11:45:00Z" }),
 				row(4, "ref-cleared", { disposition: "cleared", run_outcome: "failed", finished_at: "2026-12-21T11:50:00Z" }),
 			],
-			attention: attentionOf(attentionItem("failed_run", { attempt_id: "att-9", input_id: "in-9" })),
+			attention: attentionOf(attentionItem("failed_run", { attempt_id: "att-9", input_id: "in-9", reason: "Launch could not reach the host" })),
 		});
 		const app = await boot("?factory=fac_1", { [LIVE]: idleLive, [QUEUE]: queue });
 		const found = cards(app).map((c) => [c.querySelector("h4")?.textContent, commandOf(c)]);
@@ -201,6 +201,8 @@ test("A failed run is a failure item and a failed or partial result among the la
 		], "failures newest result first; a cleared input and a clean result raise nothing");
 		assert.match(text(cards(app)[0]), /Who must act: You: look at it in the managing Pi session/);
 		assert.match(text(cards(app)[0]), /Failed/);
+		assert.match(text(cards(app)[0]), /Launch could not reach the host/);
+		assert.match(text(cards(app)[1]), /verify: Checks unfinished/);
 		app.dispose();
 	});
 });

@@ -358,7 +358,7 @@ function nodeRow(node: LiveGraphNode, needsYou: ReadonlySet<string>, verbose: bo
 	if (failure?.summary && ![diag?.recorded_error?.message, diag?.disposition_reason, diag?.provider_error, diag?.last_response].some(value => value && (diagnosticContains(value, failure.summary) || diagnosticContains(failure.summary, value)))) {
 		diagParts.push(excerpt(failure.summary));
 	}
-	for (const [label, value] of [["Detail", failure?.detail], ["Delegate error", failure?.error_class], ["Provider error", diag?.provider_error], ["Last response", diag?.last_response]] as const) {
+	for (const [label, value] of [["Detail", failure?.detail], ["Delegate error", failure?.error_class], ["Provider error", diag?.provider_error ?? failure?.provider_error], ["Last response", diag?.last_response ?? failure?.last_response]] as const) {
 		if (value) diagParts.push(`${label}: ${excerpt(value)}`);
 	}
 	const diagText = diagParts.join("; ");
@@ -804,9 +804,7 @@ function entryRows(entry: ListEntry, width: number, showId: boolean, hasHeaderSt
 	const marks: Array<[string, Tone]> = [[entry.glyph, entry.tone], [entry.name, "bold"]];
 	const oneLine = `${entry.glyph} ${entry.name}${id} ${entry.version}  ${entry.facts.join(" · ")}`;
 	const appendExtras = (rows: ListRow[]): ListRow[] => {
-		if (entry.nextAction) {
-			return [...rows, ...actionListRows(entry.nextAction, width, hasHeaderStartAdvice)];
-		}
+		if (entry.nextAction) rows = [...rows, ...actionListRows(entry.nextAction, width, hasHeaderStartAdvice)];
 		return entry.note
 			? [...rows, { text: fitLine(`    ${entry.note}`, width), tone: "dim" as Tone }]
 			: rows;

@@ -2707,7 +2707,7 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 						...(outcome ? { outcome } : {}),
 						created_at: att.created_at,
 						updated_at: att.updated_at,
-						...(selector !== undefined ? receiptRunDetails(ctx, row, att,
+						...(selector !== undefined || ("includeRunDetails" in request && request.includeRunDetails) ? receiptRunDetails(ctx, row, att,
 							attemptRows[idx]!.release_token_digest, attemptRows[idx]!.checkout_key,
 							maybeCatalog?.definitionsByVersion.get(att.bound_version)) : {}),
 						...(launchedBy ? {

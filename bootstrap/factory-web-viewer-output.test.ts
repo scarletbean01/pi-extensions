@@ -3257,11 +3257,12 @@ test("Ticket 03: Deleted factory retained multi-attempt output stays readable, d
 	await verifyReadOnlyViewer(
 		{ stateDirs: f.root, viewerOptions: { statePath, coordinationPath, env: viewerEnv, home: f.home } },
 		async viewer => {
-			// /live remains state: "deleted", run: null, graph.absence: "not applicable"
+			// The historical graph is inspectable without hiding the factory's deletion.
 			const live = await (await fetch(`${viewer.url}/api/factories/${fac.factory_id}/live`)).json() as any;
-			assert.equal(live.state, "deleted");
-			assert.equal(live.run, null);
-			assert.equal(live.graph.absence, "not applicable");
+			assert.equal(live.state, "ended");
+			assert.equal(live.deleted, true);
+			assert.equal(live.run.run_id, launched.task_id);
+			assert.equal(live.graph.evidence, "available");
 
 			// /output for deleted factory keeps retained multi-attempt output readable with deletion metadata
 			const outRes = await fetch(`${viewer.url}/api/factories/${fac.factory_id}/output?node=build`);

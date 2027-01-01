@@ -1568,18 +1568,22 @@ export function observeRunStatus(
 		const scopedFailure = join(manifest.session_dir, `${key}.error.json`);
 		const failure = manifest.review_plan && !existsSync(scopedFailure) && reviewAttempts.get(entry.instance_id)?.number === 1
 			? join(manifest.session_dir, `${entry.instance_id}.error.json`) : scopedFailure;
+		let supplementalCancelError: string | undefined;
 		if (available && existsSync(failure)) {
 			// A torn or foreign file must not hide every other agent's status.
 			let message: string;
 			try {
-				const record = readJson<{ error: string; model_failure_cause?: unknown }>(failure);
+				const record = readJson<{ error: string; model_failure_cause?: unknown; supplemental_cancellation?: unknown }>(failure);
 				const cause = !entry.kind || entry.kind === "agent" ? readModelFailureCause(record.model_failure_cause) : undefined;
 				if (cause) state.model_failure_cause = cause;
 				if (!entry.kind || entry.kind === "agent") Object.assign(state, projectFailureTrace(record, [manifest.project_cwd, manifest.session_dir]));
 				message = cause ? modelFailureLabel(cause) : String(record.error);
+				if (!cause && record.supplemental_cancellation === true) supplementalCancelError = message;
 			} catch (error) { message = `unreadable error record (${errorMessage(error)})`; }
-			workerErrors.push(`${label}: ${message}`);
-			state.error = message;
+			if (supplementalCancelError === undefined) {
+				workerErrors.push(`${label}: ${message}`);
+				state.error = message;
+			}
 		} else if (entry.error) {
 			workerErrors.push(`${label}: ${entry.error}`);
 			state.error = entry.error;
@@ -1649,6 +1653,10 @@ export function observeRunStatus(
 		if (available && !completion && existsSync(dispositionFile)) {
 			try { disposition = parseDisposition(readJson<unknown>(dispositionFile), expected); }
 			catch (error) { state.error = `unusable disposition file: ${errorMessage(error)}`; workerErrors.push(`${label}: ${state.error}`); }
+		}
+		if (supplementalCancelError !== undefined && !completion && disposition?.state !== "cancelled") {
+			workerErrors.push(`${label}: ${supplementalCancelError}`);
+			state.error ??= supplementalCancelError;
 		}
 		if (available && entry.kind === "command" && !completion && !disposition) {
 			const pgFile = commandProcessGroupPath(manifest.session_dir, key);

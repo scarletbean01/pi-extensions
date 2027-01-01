@@ -234,20 +234,22 @@ export function liveSnapshot(
     if (anyActiveAuthorized.length || releases.length || hasUncertainty || capacity.factory_slot === "held") {
       return uncertain("Deleted factory has contradictory release or launch evidence.");
     }
-    const deletedAt = "deletion" in deletionFields ? deletionFields.deletion?.deleted_at : undefined;
-    return {
-      ...base,
-      state: "deleted",
-      reason: deletedAt
-        ? `Factory was permanently deleted at ${deletedAt}.`
-        : "Factory is permanently deleted.",
-      run: null,
-      graph: {
-        evidence: "not applicable" as const,
-        absence: "not applicable" as const,
-        explanation: "This factory is deleted; no live run graph is active.",
-      },
-    };
+    if (!retained || retained.kind === "none") {
+      const deletedAt = "deletion" in deletionFields ? deletionFields.deletion?.deleted_at : undefined;
+      return {
+        ...base,
+        state: "deleted",
+        reason: deletedAt
+          ? `Factory was permanently deleted at ${deletedAt}.`
+          : "Factory is permanently deleted.",
+        run: null,
+        graph: {
+          evidence: "not applicable" as const,
+          absence: "not applicable" as const,
+          explanation: "This factory is deleted; no live run graph is active.",
+        },
+      };
+    }
   }
   if (anyActiveAuthorized.length || releases.length) {
     if (

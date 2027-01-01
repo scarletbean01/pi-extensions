@@ -623,7 +623,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		if (traceOnly && !Object.keys(fields).length) return;
 		try {
 			if (!existsSync(errorFile(cfg)) && !existsSync(resultPath(cfg.session_dir, key))) {
-				atomicJson(errorFile(cfg), { error: message, ...(cause ? { model_failure_cause: cause } : {}), ...fields });
+				atomicJson(errorFile(cfg), { error: message, ...(cause ? { model_failure_cause: cause } : {}), ...(traceOnly ? { supplemental_cancellation: true } : {}), ...fields });
 			}
 		} catch { /* cleanup may have removed session files */ }
 	};

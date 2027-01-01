@@ -9,6 +9,8 @@ import { formatWriteScopeSummary } from "./write-scope.ts";
 import { aggregateRun, executionFromResult, type CauseRef, type ExecutionState, type RunOutcome } from "./outcomes.ts";
 import { renderGraph } from "./graph-view.ts";
 import type { NonConvergenceSuspicion } from "./non-convergence.ts";
+import { projectRunnerFailure } from "../factory/failure-summary.ts";
+import { collectArtifactPathTokens } from "../factory/viewer/sanitize.ts";
 import { nodeIdentity, nodeLabel, type BootstrapManifest, type CommandEvidence, type ReportEntry, type ReportEscalationSummary } from "./session-store.ts";
 import type { AgentState, CancelResult, PlanPreview, SteeringProjection } from "./lifecycle.ts";
 import type { HandoffView } from "./handoff.ts";
@@ -295,7 +297,10 @@ export function formatAgentStates(agents: AgentState[], topology?: BootstrapMani
 			const detail = holderIdx >= 0 ? agent.checkout_wait_reason.slice(holderIdx).split("; registry:")[0]! : agent.checkout_wait_reason;
 			return ` [checkout wait: ${clip(detail, 240)}]`;
 		})();
-		return `- ${agent.instance_id} (${nodeIdentity(agent)}): ${agent.state}${heartbeat}${liveness}${wait}${duration}${cancelling}${outcome}${delivery}${handoffs}${edgeStates}${joinSummary}${checks}${agent.error ? ` — ${clip(agent.error)}` : ""}${traceLabel(agent)}${reason} [execution ${agent.execution}${why}]${cmdBadge}${delegateBadge}${ladderBadge}${evidence}${ownership}${attempt}${unreviewed}${agent.last_verdict ? ` [last verdict: ${clip(agent.last_verdict)}]` : ""}${laneBadge}${writeScopeBadge}${checkoutWaitText}${steeringBadge}`;
+		const runnerFailure = ["failed", "partial", "blocked", "needs_attention"].includes(agent.execution)
+			? projectRunnerFailure(agent.command_evidence, agent.delegate_evidence) : undefined;
+		const runnerDetail = runnerFailure?.commandDetail ? ` — ${clip(runnerFailure.commandDetail)}` : "";
+		return `- ${agent.instance_id} (${nodeIdentity(agent)}): ${agent.state}${heartbeat}${liveness}${wait}${duration}${cancelling}${outcome}${delivery}${handoffs}${edgeStates}${joinSummary}${checks}${agent.error ? ` — ${clip(agent.error)}` : ""}${traceLabel({ ...runnerFailure, ...agent })}${runnerDetail}${reason} [execution ${agent.execution}${why}]${cmdBadge}${delegateBadge}${ladderBadge}${evidence}${ownership}${attempt}${unreviewed}${agent.last_verdict ? ` [last verdict: ${clip(agent.last_verdict)}]` : ""}${laneBadge}${writeScopeBadge}${checkoutWaitText}${steeringBadge}`;
 	});
 	const sharedWriteScopeNotes = [...unknownWriteScopeGroups.values()]
 		.filter(entry => entry.nodeIds.length > 1)
@@ -509,7 +514,9 @@ export function formatReportDigest(results: ReportEntry[], options: { runOutcome
 			const writeScopeBadge = result.write_scope ? ` [write_scope: ${formatWriteScopeSummary(result.write_scope)}]` : "";
 			const skippedLadderNote = formatSkippedLadderRungs(result.skipped_ladder_rungs, true);
 			const skippedLadderBadge = skippedLadderNote ? ` [skipped as unavailable: ${skippedLadderNote}]` : "";
-			return [`- ${resultLabel(result)}: ${reportStatus(result)} — ${clip(result.summary)}${traceLabel(result)}${reason ? ` — ${clip(reason)}` : ""}${causes}${cmdBadge}${delegateBadge}${skippedLadderBadge}${undelivered}${next}${laneBadge}${writeScopeBadge}${auditBadge}`];
+			const runner = result.status !== "success" ? projectRunnerFailure(result.command_evidence, result.delegate_evidence,
+				[], collectArtifactPathTokens("artifacts" in result ? result.artifacts : undefined)) : undefined;
+			return [`- ${resultLabel(result)}: ${reportStatus(result)} — ${clip(result.summary)}${traceLabel({ ...runner, ...result })}${runner?.commandDetail ? ` — ${clip(runner.commandDetail)}` : ""}${reason ? ` — ${clip(reason)}` : ""}${causes}${cmdBadge}${delegateBadge}${skippedLadderBadge}${undelivered}${next}${laneBadge}${writeScopeBadge}${auditBadge}`];
 		}),
 		...results.filter(result => result.review_history).flatMap(result => [
 			`Attempts for ${resultLabel(result)}:`, ...formatReviewHistory(result),
@@ -580,8 +587,12 @@ export function buildMarkdownReport(results: ReportEntry[], nodeCounts?: NodeAtt
 		if (result.causes?.length) lines.push("Caused by:", ...result.causes.map(cause => `  - ${causeText(cause)}: ${cause.reason}`));
 		if (result.metrics) lines.push(`Metrics: ${Object.entries(result.metrics).map(([key, value]) => `${key}=${value}`).join(", ")}`);
 		if (result.detail) lines.push(`Detail: ${result.detail}`);
-		if (result.provider_error) lines.push(`Provider error: ${result.provider_error}`);
-		if (result.last_response) lines.push(`Last response: ${result.last_response}`);
+		const runner = result.status !== "success" ? projectRunnerFailure(result.command_evidence, result.delegate_evidence,
+			[], collectArtifactPathTokens("artifacts" in result ? result.artifacts : undefined)) : undefined;
+		const trace = { ...runner, ...result };
+		if (runner?.commandDetail) lines.push(`Command failure: ${runner.commandDetail}`);
+		if (trace.provider_error) lines.push(`Provider error: ${trace.provider_error}`);
+		if (trace.last_response) lines.push(`Last response: ${trace.last_response}`);
 		if (result.outputs && Object.keys(result.outputs).length) lines.push(`Outputs: ${JSON.stringify(result.outputs)}`);
 		const audit = extractAuditOutputs(result);
 		if (audit) {

@@ -690,7 +690,7 @@ test("Receipt lookup returns admission, bound version, disposition, and safe att
 				release_authorized_at: null,
 				release_token_digest: null,
 				release_nonce_digest: null,
-				error: `PRIVATE_ERR_PATH_${f.cwd}`,
+				error: `Launch could not access ${f.cwd}/PRIVATE_ERR_PATH`,
 				created_at: nowIso,
 				updated_at: nowIso,
 			});
