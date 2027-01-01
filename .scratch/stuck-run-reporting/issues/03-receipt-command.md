@@ -6,11 +6,11 @@ Spec: `../spec.md` (stories 18-20, 28-30)
 
 **Blocked by:** `factory-command-ease` 01 (Discard an input by what you see)
 
-**Status:** ready-for-agent
+**Status:** done on `main` in `4d44d3c` and `cca05e5`
 
-- [ ] Readable text by default, `--json` for scripts
-- [ ] Queue number, reference, input ID and unique starts all work, including for finished and discarded inputs; ambiguity lists the matches
-- [ ] Works with the daemon down and changes nothing
-- [ ] Without a terminal and without an input it fails with usage text
-- [ ] `/factory receipt` accepts the same forms
-- [ ] Help text and the operating guide are updated
+- [x] Readable text by default, `--json` for scripts
+- [x] Queue number, reference, input ID and unique starts all work, including for finished and discarded inputs; ambiguity lists the matches
+- [x] Works with the daemon down and changes nothing
+- [x] Without a terminal and without an input it fails with usage text
+- [x] `/factory receipt` accepts the same forms
+- [x] Help text and the operating guide are updated
