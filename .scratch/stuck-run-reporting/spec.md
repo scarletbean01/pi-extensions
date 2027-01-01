@@ -14,6 +14,8 @@ A node failed because its model server was down. `status` said its evidence was 
 
 ### The real error
 
+[Ticket 01: Show the real error](issues/01-show-the-real-error.md) — done on `main` in `2b26694`.
+
 1. As an operator, I want a failed node to show its recorded error, so that I know what to fix.
 2. As an operator, I want that error to survive a cancel, so that cancelling does not turn it into "damaged evidence".
 3. As an operator, I want a recorded error that is not yet confirmed to be marked as such, so that I do not take it for a settled result.
@@ -23,6 +25,8 @@ A node failed because its model server was down. `status` said its evidence was 
 7. As an operator, I want problems that belong to no node to still appear, so that removing repeats loses nothing.
 
 ### The next command
+
+[Ticket 02: One next command for a stuck run](issues/02-one-next-command-for-a-stuck-run.md) — done on `feat/factory-command-ids`.
 
 8. As an operator, I want a stuck run to appear under "Action needed", so that I see it needs me.
 9. As an operator, I want one command printed for it, so that I do not have to choose between several.

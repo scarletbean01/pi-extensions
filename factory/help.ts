@@ -100,8 +100,10 @@ const GROUPS: readonly { title: string; commands: readonly CommandHelp[] }[] = [
 				usage: "status [<factory>] [--json] [--all] [--verbose]",
 				summary: "Print a snapshot of all factories, or one in detail",
 				details: [
-					"Read-only, and works with the daemon down. With a factory, shows what needs you first: pending requests and the commands that would move it forward, then the run graph, the queue and past failures.",
-					"Exit code 0 means the snapshot was printed, not that the work is healthy: read the output or use --json.",
+					"Read-only, and works with the daemon down. With a factory, shows what needs you first: pending requests and the one command that would move a stuck run forward, then the run graph, the queue and past failures.",
+					"For a held run that cannot finish on its own, Action needed (in both list and detail views) shows one next step in this order: answer a pending Direction request (`respond`), retry a launch that never started (`retry`), cancel a stuck released run not yet cancelled (`cancel`), clear an eligible hold (bare `pi-factory clear <factory-id>` with a reminder to check nothing is still running), or state what is awaited. A known cancel request is shown first with its time and is never suggested twice. A healthy running run suggests nothing.",
+					"When the daemon is down, starting, or an older version that does not report held runs, `status` says the next step cannot be judged and how to start or restart the daemon (restart a running daemon after upgrading so it reports held runs).",
+					"Exit code 0 means the snapshot was printed, not that the work is healthy: read the output or use --json (which only adds fields such as `daemon.held_runs` and `next_action`).",
 				],
 				options: [
 					["--json", "Print JSON, the form for scripts: the text layout can change."],
@@ -115,7 +117,7 @@ const GROUPS: readonly { title: string; commands: readonly CommandHelp[] }[] = [
 				name: "monitor",
 				usage: "monitor [<factory>] [--interval <seconds>] [--all]",
 				summary: "Show status live in the terminal",
-				details: ["Read-only. Needs a terminal; use `status --json` in scripts. Press Ctrl-C to leave; work is unaffected."],
+				details: ["Read-only. Shares the status Action needed layout and keeps a bare `clear` command together with its safety reminder when truncated. Needs a terminal; use `status --json` in scripts. Press Ctrl-C to leave; work is unaffected."],
 				options: [
 					["--interval <seconds>", "Refresh period, up to 86400. Default: 3."],
 					["--all", "Also list deleted factories. Not valid with a factory."],
@@ -223,7 +225,7 @@ const GROUPS: readonly { title: string; commands: readonly CommandHelp[] }[] = [
 				usage: "clear <factory> --reason <text> --evidence <text> --acknowledge-unknown-effects [--yes]",
 				summary: "Free capacity held by a run that cannot settle",
 				details: [
-					`A last resort, recorded as an operator decision. First check that none of the run's agents or commands are still working: clearing does not stop them, and their past effects stay unknown. Try \`cancel\` first. ${NEEDS_DAEMON}`,
+					`A last resort, recorded as an operator decision. First check that none of the run's agents or commands are still working: clearing does not stop them, and their past effects stay unknown. Try \`cancel\` first. \`status\` prints \`pi-factory clear <factory-id>\` without flags only when the daemon reports the hold eligible; the command itself still enforces every prerequisite below. ${NEEDS_DAEMON}`,
 				],
 				options: [
 					["--reason <text>", "Why the hold is being cleared. Required."],

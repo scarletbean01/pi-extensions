@@ -190,6 +190,10 @@ _Avoid_: Log, transcript, agent message, agent output
 The outcome an **Agent** reports in its **Attempt output**: `success` when all required assignment criteria are met, `partial` when usable work was delivered with non-mandatory criteria unmet, and `failure` when no usable result was produced or a mandatory criterion failed.
 _Avoid_: Execution state (which also covers non-executed states such as blocked, skipped or cancelled), verdict
 
+**Failure trace**:
+The bounded, scrubbed final message and provider error captured from an **Agent** when its **Attempt** terminates without producing an **Attempt output**.
+_Avoid_: Attempt output, transcript, log
+
 **Edge**:
 A dependency from a source node to a destination node: the destination needs the source's result.
 _Avoid_: Link, arrow

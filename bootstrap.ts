@@ -24,12 +24,14 @@ import { outputContractSchema, resultSchema } from "./bootstrap/schemas.ts";
 import { applyExtensionDefaults } from "./themeMap.ts";
 import { openBriefEditor } from "./factory/editor.ts";
 import {
+	classifyDaemonHeldRun,
 	confirmationDigest,
 	createDaemonControlServer,
 	resolveDaemonSocketPath,
 	resolveFactoryStatePath,
 	type DaemonAdvanceError,
 	type DaemonAdvanceErrorPhase,
+	type DaemonHeldRun,
 	type DaemonConfirmationPrompt,
 	type DaemonControlServerHandle,
 	type DaemonRequest,
@@ -744,6 +746,7 @@ export default function (pi: ExtensionAPI) {
 		retirementDiagnosticKey?: string;
 		status?: string;
 		error?: { message: string; phase: DaemonAdvanceErrorPhase; recordedAttempt: boolean };
+		heldRun?: DaemonHeldRun;
 	};
 	let daemonRunLog: DaemonRunLogStore | undefined;
 	const getDaemonRunLog = (): DaemonRunLogStore => {
@@ -770,8 +773,32 @@ export default function (pi: ExtensionAPI) {
 	const watchedFactories = new Map<string, FactoryWatch>();
 	let alertTimer: ReturnType<typeof setInterval> | undefined;
 	const statusKey = (factoryId: string) => `factory-${factoryId}`;
+	const daemonBlockedPaths = (checkoutPath?: string): string[] => {
+		const { env, home } = service.getEnvironment();
+		const coordPath = service.defaultCoordinationPath();
+		const base = [
+			factoryStore,
+			dirname(factoryStore),
+			coordPath,
+			dirname(coordPath),
+			service.store.indexRoot,
+			homedir(),
+			tmpdir(),
+			...(env.HOME ? [env.HOME] : []),
+			...(home ? [home] : []),
+		];
+		return checkoutPath ? [...base, checkoutPath] : base;
+	};
+	const buildDaemonHeldRun = (view: Inspection): DaemonHeldRun | undefined =>
+		classifyDaemonHeldRun(view, daemonBlockedPaths(view.definition?.project_cwd));
+	const refreshWatchHeldRun = (factoryId: string, view: Inspection) => {
+		const watch = watchedFactories.get(factoryId);
+		if (!watch) return;
+		watch.heldRun = buildDaemonHeldRun(view);
+	};
 	const unwatchFactory = (factoryId: string, watch = watchedFactories.get(factoryId)) => {
 		if (!watch) return;
+		watch.heldRun = undefined;
 		watchedFactories.delete(factoryId);
 		watch.ctx.ui.setStatus?.(statusKey(factoryId), undefined);
 	};
@@ -783,6 +810,7 @@ export default function (pi: ExtensionAPI) {
 		}
 		watch.name = view.factory.name;
 		if (view.definition?.project_cwd) watch.checkoutPath = view.definition.project_cwd;
+		watch.heldRun = buildDaemonHeldRun(view);
 		const head = view.head_status;
 		const blocker = head.without_control_fence ?? head;
 		const hold = view.capacity.blocking_hold;
@@ -878,6 +906,9 @@ export default function (pi: ExtensionAPI) {
 				if (watchedFactories.get(factoryId) !== watch || !watch.error) return;
 				watch.error = undefined;
 				watch.ctx.ui.setStatus?.(statusKey(factoryId), watch.status);
+				try {
+					refreshWatchHeldRun(factoryId, factory({ action: "inspect", factory_id: factoryId }));
+				} catch { /* next poll pass will refresh held_run */ }
 			}, () => { /* handled via scheduler onAdvanceError */ });
 		}
 	};
@@ -1349,23 +1380,10 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	const getDaemonAdvanceErrors = (): DaemonAdvanceError[] => {
-		const { env, home } = service.getEnvironment();
-		const coordPath = service.defaultCoordinationPath();
-		const baseBlockedPaths = [
-			factoryStore,
-			dirname(factoryStore),
-			coordPath,
-			dirname(coordPath),
-			service.store.indexRoot,
-			homedir(),
-			tmpdir(),
-			...(env.HOME ? [env.HOME] : []),
-			...(home ? [home] : []),
-		];
 		const errors: DaemonAdvanceError[] = [];
 		for (const [factory_id, watch] of watchedFactories) {
 			if (!watch.error || watch.error.recordedAttempt) continue;
-			const blockedPaths = watch.checkoutPath ? [...baseBlockedPaths, watch.checkoutPath] : baseBlockedPaths;
+			const blockedPaths = daemonBlockedPaths(watch.checkoutPath);
 			const reason = sanitizeOperatorText(watch.error.message, 512, blockedPaths) || "advance failed";
 			const factory_name = watch.name ? sanitizeOperatorText(watch.name, 128, blockedPaths) : undefined;
 			errors.push({
@@ -1376,6 +1394,14 @@ export default function (pi: ExtensionAPI) {
 			});
 		}
 		return errors;
+	};
+
+	const getDaemonHeldRuns = (): DaemonHeldRun[] => {
+		const held: DaemonHeldRun[] = [];
+		for (const watch of watchedFactories.values()) {
+			if (watch.heldRun) held.push(watch.heldRun);
+		}
+		return held;
 	};
 
 	/** Let `run` observe passes of the watcher of its factory. */
@@ -1389,6 +1415,7 @@ export default function (pi: ExtensionAPI) {
 			// Never block ping on startup takeover; probeDaemon uses a 1.5s timeout.
 			const takeoverFailures = getDaemonTakeoverFailures();
 			const advanceErrors = getDaemonAdvanceErrors();
+			const heldRuns = getDaemonHeldRuns();
 			const rawSupervisorPid = Number(process.env.PI_FACTORY_DAEMON_SUPERVISOR_PID);
 			const supervisorPid = Number.isInteger(rawSupervisorPid) && rawSupervisorPid > 0
 				? rawSupervisorPid
@@ -1404,6 +1431,7 @@ export default function (pi: ExtensionAPI) {
 					...(daemonStartupPromise ? { starting: true } : {}),
 					...(takeoverFailures.length > 0 ? { takeover_failures: takeoverFailures } : {}),
 					...(advanceErrors.length > 0 ? { advance_errors: advanceErrors } : {}),
+					held_runs: heldRuns,
 					...(runManagerMode || req.args?.[0] ? { watcher: getRunWatcherState(req.args?.[0]) } : {}),
 				},
 				messages: [],
@@ -1457,7 +1485,9 @@ export default function (pi: ExtensionAPI) {
 			if (target && req.action !== "metrics" && FACTORY_TARGET_SUBCOMMANDS.has(req.action)) {
 				try {
 					const { factoryId } = resolveFactoryTarget(target);
-					observeFactory(factory({ action: "inspect", factory_id: factoryId }));
+					const inspected = factory({ action: "inspect", factory_id: factoryId });
+					observeFactory(inspected);
+					refreshWatchHeldRun(factoryId, inspected);
 				} catch { /* Activation must not replace the command's result or error. */ }
 			}
 		}

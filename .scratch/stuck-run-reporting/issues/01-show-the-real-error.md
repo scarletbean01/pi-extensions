@@ -6,10 +6,10 @@ Spec: `../spec.md` (stories 1-7)
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done on `main` in `2b26694`
 
-- [ ] A cancelled run with a review loop no longer reads as damaged, and identity checks stay strict for run, node, persona and instance
-- [ ] The recorded error is shown beside the node, sanitised, cut to a sensible length and marked unconfirmed
-- [ ] Damaged evidence still says so, with what was wrong
-- [ ] Each cause appears once; problems belonging to no node still appear
-- [ ] `status --json` only gains fields
+- [x] A cancelled run with a review loop no longer reads as damaged, and identity checks stay strict for run, node, persona and instance
+- [x] The recorded error is shown beside the node, sanitised, cut to a sensible length and marked unconfirmed
+- [x] Damaged evidence still says so, with what was wrong
+- [x] Each cause appears once; problems belonging to no node still appear
+- [x] `status --json` only gains fields

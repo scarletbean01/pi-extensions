@@ -18,7 +18,9 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { processIncarnation } from "./authority.ts";
+import type { Inspection } from "./inspection.ts";
 import { SERVICE_ENABLE_COMMAND, SERVICE_INSTALL_COMMAND } from "./service.ts";
+import { sanitizeOperatorText } from "./viewer/sanitize.ts";
 
 export const DAEMON_EXIT_CODES = {
 	ok: 0,
@@ -90,6 +92,259 @@ export interface DaemonAdvanceError {
 	reason: string;
 }
 
+export type DaemonHeldRunSettlementState = "settled" | "unsettled" | "unknown";
+export type DaemonHeldRunCancelIntent = "none" | "requested" | "unknown";
+export type DaemonHeldRunKind =
+	| "healthy"
+	| "cancelling"
+	| "waiting_for_exit"
+	| "unproven_non_release"
+	| "proven_non_release"
+	| "stuck"
+	| "unavailable";
+
+export interface DaemonHeldRun {
+	factory_id: string;
+	factory_name?: string;
+	input_id: string;
+	attempt_id: string;
+	task_id: string;
+	state: string;
+	release_authorized?: boolean;
+	kind: DaemonHeldRunKind;
+	execution_settlement: DaemonHeldRunSettlementState;
+	reason: string;
+	cancellation: {
+		intent: DaemonHeldRunCancelIntent;
+		requested_at?: string;
+	};
+	clearance_eligible: boolean;
+	clearance_reason?: string;
+	retry_eligible?: boolean;
+	retry_reason?: string;
+	replaces_pending_restart?: boolean;
+}
+
+function scrubHoldText(value: string, maxChars: number, blockedPaths: readonly string[]): string {
+	return sanitizeOperatorText(value, maxChars, blockedPaths).replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function joinNonEmptyReasons(...parts: Array<string | undefined>): string | undefined {
+	const clean = parts.map(part => part?.trim()).filter((part): part is string => Boolean(part));
+	return clean.length > 0 ? clean.join("; ") : undefined;
+}
+
+function firstNonEmptyReason(...parts: Array<string | undefined>): string | undefined {
+	return parts.map(part => part?.trim()).find((part): part is string => Boolean(part));
+}
+
+function isLiveLocalExecReasonOnly(settlement: NonNullable<Inspection["attempts"][number]["settlement"]>): boolean {
+	if (settlement.local_execution_active_only === true) return true;
+	const reason = settlement.execution_settlement.reason.trim();
+	if (!reason) return false;
+	const segments = reason.split("; ").map(part => part.trim()).filter(Boolean);
+	return segments.length > 0 && segments.every(part => /^.+\s+has surviving local execution processes$/i.test(part));
+}
+
+export function classifyDaemonHeldRun(
+	view: Inspection,
+	blockedPaths: readonly string[] = [],
+): DaemonHeldRun | undefined {
+	const hold = view.capacity.blocking_hold;
+	if (!hold || hold.factory_id !== view.factory.factory_id) return undefined;
+	const factory_name = view.factory.name ? scrubHoldText(view.factory.name, 128, blockedPaths) : undefined;
+	const attempt = view.attempts.find(item =>
+		!item.historical
+		&& item.factory_id === view.factory.factory_id
+		&& item.input_id === hold.input_id
+		&& item.attempt_id === hold.attempt_id
+		&& item.task_id === hold.task_id);
+	if (!attempt) {
+		return {
+			factory_id: view.factory.factory_id,
+			...(factory_name ? { factory_name } : {}),
+			input_id: hold.input_id,
+			attempt_id: hold.attempt_id,
+			task_id: hold.task_id,
+			state: hold.state,
+			...(typeof hold.release_authorized === "boolean" ? { release_authorized: hold.release_authorized } : {}),
+			kind: "unavailable",
+			execution_settlement: "unknown",
+			reason: "attempt evidence for the current hold is unavailable; inspect before taking action",
+			cancellation: { intent: "unknown" },
+			clearance_eligible: false,
+		};
+	}
+	const settlement = attempt.settlement;
+	const execState = settlement?.execution_settlement.state ?? "unknown";
+	const rawCancel = settlement?.cancellation;
+	const cancelIntent: DaemonHeldRunCancelIntent = rawCancel?.intent === "requested"
+		? "requested"
+		: rawCancel?.intent === "none"
+			? "none"
+			: "unknown";
+	const requestedAt = cancelIntent === "requested" && typeof rawCancel?.requested_at === "string" && rawCancel.requested_at.trim()
+		? rawCancel.requested_at.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, "").trim().slice(0, 64)
+		: undefined;
+	const clearanceEligible = Boolean(attempt.clearance_eligibility?.eligible);
+	const clearanceReason = attempt.clearance_eligibility?.reason
+		? scrubHoldText(attempt.clearance_eligibility.reason, 512, blockedPaths)
+		: undefined;
+	const retryEligible = typeof attempt.retry_eligibility?.eligible === "boolean"
+		? attempt.retry_eligibility.eligible
+		: undefined;
+	const retryReason = attempt.retry_eligibility?.reason
+		? scrubHoldText(attempt.retry_eligibility.reason, 512, blockedPaths)
+		: undefined;
+	const replacesPendingRestart = attempt.retry_eligibility?.replaces_pending_restart === true ? true : undefined;
+	const releaseAuthorized = typeof hold.release_authorized === "boolean"
+		? hold.release_authorized
+		: typeof attempt.release_authorized === "boolean"
+			? attempt.release_authorized
+			: undefined;
+	const resumeRisk = settlement?.resume_risk ?? [];
+	const isCancellingRisk = resumeRisk.some(entry => /is still cancelling/i.test(entry));
+	const liveRiskEntry = resumeRisk.find(entry => /surviving local execution processes|live worker process|reported working recently/i.test(entry));
+	const hasLiveRisk = Boolean(liveRiskEntry);
+	const hasUnverifiedLocalExec = resumeRisk.some(entry => /local execution descendants cannot be verified stopped/i.test(entry));
+	const hasDetachedRisk = resumeRisk.some(entry => /detached from its session without recording an outcome/i.test(entry));
+	// Only use this attempt's own evidence problems (excluding unrelated foreign checkout problems).
+	const ownUncertainty = [
+		...(attempt.uncertainty ?? []),
+		...(attempt.clearance_eligibility?.evidence_problems ?? []),
+	].filter((entry, index, all) => Boolean(entry.trim()) && all.indexOf(entry) === index);
+	const hasOwnUncertainty = ownUncertainty.length > 0 || settlement?.evidence_unreadable === true;
+	const hasRunErrors = Boolean(
+		attempt.run?.worker_errors?.length
+		|| attempt.run?.delivery_errors?.length
+		|| attempt.run?.session_dir_removed
+		|| (attempt.run && attempt.run.status !== "applied"),
+	);
+	const hasRealUnknownReason = Boolean(
+		settlement?.execution_settlement.reason
+		&& /worker errors:|delivery errors:|detached from its session without recording an outcome|local execution descendants cannot be verified stopped|reads as cancelled only from a cancel record|run session evidence is no longer present|run reports no nodes|cancellation record is unreadable|settlement evidence is unreadable/i.test(settlement.execution_settlement.reason),
+	);
+	const hasRealUnknown = hasOwnUncertainty || hasRunErrors || hasUnverifiedLocalExec || hasDetachedRisk || hasRealUnknownReason || settlement?.evidence_unreadable === true;
+	const outcome = settlement?.outcome;
+	const isHealthyActiveLocalExecUnknown = execState === "unknown"
+		&& cancelIntent === "none"
+		&& (!outcome || outcome === "incomplete")
+		&& !isCancellingRisk
+		&& !hasOwnUncertainty
+		&& !hasRunErrors
+		&& settlement !== undefined
+		&& isLiveLocalExecReasonOnly(settlement);
+	let kind: DaemonHeldRunKind;
+	let rawReason: string;
+	if (!attempt.release_authorized) {
+		if (attempt.state === "proven_not_released" || attempt.non_release_proof?.status === "proven") {
+			kind = "proven_non_release";
+			rawReason = firstNonEmptyReason(attempt.retry_eligibility?.reason, attempt.non_release_proof?.reason) ?? "attempt is proven not released";
+		} else if (attempt.state === "failed_before_release") {
+			kind = "unproven_non_release";
+			rawReason = firstNonEmptyReason(attempt.retry_eligibility?.reason, attempt.non_release_proof?.reason, settlement?.execution_settlement.reason) ?? "launch failed before release; non-release is not yet proven";
+		} else if (hasOwnUncertainty) {
+			kind = "stuck";
+			rawReason = firstNonEmptyReason(joinNonEmptyReasons(...ownUncertainty), settlement?.execution_settlement.reason) ?? "launch state is uncertain";
+		} else {
+			kind = "healthy";
+			rawReason = firstNonEmptyReason(settlement?.execution_settlement.reason) ?? "launch is in progress";
+		}
+	} else if (cancelIntent === "requested") {
+		if (clearanceEligible) {
+			kind = "stuck";
+			rawReason = firstNonEmptyReason(attempt.clearance_eligibility?.reason, settlement?.execution_settlement.reason) ?? "cancelled run has not settled and clearance is eligible";
+		} else if (execState === "settled") {
+			if (hasOwnUncertainty) {
+				kind = "stuck";
+				rawReason = firstNonEmptyReason(joinNonEmptyReasons(...ownUncertainty)) ?? "settlement blocked";
+			} else {
+				kind = "healthy";
+				rawReason = firstNonEmptyReason(settlement?.execution_settlement.reason) ?? "cancelled run is settling";
+			}
+		} else if (isCancellingRisk || execState === "unsettled") {
+			kind = "cancelling";
+			rawReason = firstNonEmptyReason(settlement?.execution_settlement.reason) ?? "cancellation requested; waiting for run to settle";
+		} else if (hasLiveRisk && !hasRealUnknown) {
+			kind = "waiting_for_exit";
+			rawReason = firstNonEmptyReason(liveRiskEntry, settlement?.execution_settlement.reason) ?? "waiting for live work to exit";
+		} else {
+			kind = "stuck";
+			rawReason = firstNonEmptyReason(settlement?.execution_settlement.reason, attempt.clearance_eligibility?.reason) ?? "cancelled run has not settled";
+		}
+	} else if (clearanceEligible) {
+		kind = "stuck";
+		rawReason = firstNonEmptyReason(attempt.clearance_eligibility?.reason, settlement?.execution_settlement.reason) ?? "run has not settled and clearance is eligible";
+	} else if (execState === "settled") {
+		if (hasOwnUncertainty) {
+			kind = "stuck";
+			rawReason = firstNonEmptyReason(joinNonEmptyReasons(...ownUncertainty)) ?? "settlement blocked";
+		} else {
+			kind = "healthy";
+			rawReason = firstNonEmptyReason(settlement?.execution_settlement.reason) ?? "run is settling";
+		}
+	} else if (execState === "unknown") {
+		if (isHealthyActiveLocalExecUnknown) {
+			kind = "healthy";
+			rawReason = firstNonEmptyReason(settlement?.execution_settlement.reason) ?? "run is in progress";
+		} else if (isCancellingRisk) {
+			kind = "cancelling";
+			rawReason = firstNonEmptyReason(settlement?.execution_settlement.reason) ?? "run is still cancelling";
+		} else if (hasLiveRisk && !hasRealUnknown) {
+			kind = "waiting_for_exit";
+			rawReason = firstNonEmptyReason(liveRiskEntry, settlement?.execution_settlement.reason) ?? "waiting for live work to exit";
+		} else {
+			kind = "stuck";
+			rawReason = firstNonEmptyReason(settlement?.execution_settlement.reason, attempt.clearance_eligibility?.reason) ?? "execution settlement is unknown";
+		}
+	} else {
+		// execState === "unsettled": normal running runs stay healthy; transient advance errors are reported via advance_errors.
+		if (hasOwnUncertainty) {
+			kind = "stuck";
+			rawReason = firstNonEmptyReason(joinNonEmptyReasons(...ownUncertainty), settlement?.execution_settlement.reason) ?? "run evidence is uncertain";
+		} else if (isCancellingRisk) {
+			kind = "cancelling";
+			rawReason = firstNonEmptyReason(settlement?.execution_settlement.reason) ?? "run is still cancelling";
+		} else if (outcome === "needs_attention") {
+			kind = "stuck";
+			rawReason = firstNonEmptyReason(settlement?.attention[0], settlement?.execution_settlement.reason) ?? "run needs attention";
+		} else if (outcome && outcome !== "incomplete") {
+			if (hasLiveRisk && !hasRunErrors) {
+				kind = "waiting_for_exit";
+				rawReason = firstNonEmptyReason(liveRiskEntry, settlement?.execution_settlement.reason) ?? "waiting for live work to exit";
+			} else {
+				kind = "stuck";
+				rawReason = firstNonEmptyReason(settlement?.attention[0], settlement?.execution_settlement.reason) ?? `run outcome is ${outcome} but execution is unsettled`;
+			}
+		} else {
+			kind = "healthy";
+			rawReason = firstNonEmptyReason(settlement?.execution_settlement.reason) ?? "run is in progress";
+		}
+	}
+	const reason = scrubHoldText(rawReason, 512, blockedPaths) || "capacity is held";
+	return {
+		factory_id: view.factory.factory_id,
+		...(factory_name ? { factory_name } : {}),
+		input_id: hold.input_id,
+		attempt_id: hold.attempt_id,
+		task_id: hold.task_id,
+		state: hold.state,
+		...(releaseAuthorized !== undefined ? { release_authorized: releaseAuthorized } : {}),
+		kind,
+		execution_settlement: execState,
+		reason,
+		cancellation: {
+			intent: cancelIntent,
+			...(requestedAt ? { requested_at: requestedAt } : {}),
+		},
+		clearance_eligible: clearanceEligible,
+		...(clearanceReason ? { clearance_reason: clearanceReason } : {}),
+		...(retryEligible !== undefined ? { retry_eligible: retryEligible } : {}),
+		...(retryReason ? { retry_reason: retryReason } : {}),
+		...(replacesPendingRestart ? { replaces_pending_restart: true } : {}),
+	};
+}
+
 export interface DaemonStatusInfo {
 	running: boolean;
 	socket_path: string;
@@ -99,6 +354,7 @@ export interface DaemonStatusInfo {
 	starting?: boolean;
 	takeover_failures?: DaemonTakeoverFailure[];
 	advance_errors?: DaemonAdvanceError[];
+	held_runs?: DaemonHeldRun[];
 }
 
 export class DaemonDownError extends Error {
@@ -383,6 +639,95 @@ function parseAdvanceErrors(raw: unknown): DaemonAdvanceError[] | undefined {
 	return parsed.length > 0 ? parsed : undefined;
 }
 
+const VALID_HELD_RUN_KINDS = new Set<DaemonHeldRunKind>([
+	"healthy",
+	"cancelling",
+	"waiting_for_exit",
+	"unproven_non_release",
+	"proven_non_release",
+	"stuck",
+	"unavailable",
+]);
+const VALID_SETTLEMENT_STATES = new Set<DaemonHeldRunSettlementState>(["settled", "unsettled", "unknown"]);
+const VALID_CANCEL_INTENTS = new Set<DaemonHeldRunCancelIntent>(["none", "requested", "unknown"]);
+
+function nonEmptyString(value: unknown): string | undefined {
+	return typeof value === "string" && value.trim() ? value : undefined;
+}
+
+/**
+ * Parse daemon `held_runs` observations. Absent or malformed data yields `undefined`
+ * (unavailable), never permission. An empty array is preserved so clients can tell
+ * a current daemon with no held runs from an older daemon that omits the field.
+ */
+function parseHeldRuns(raw: unknown): DaemonHeldRun[] | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const parsed: DaemonHeldRun[] = [];
+	for (const entry of raw) {
+		if (!entry || typeof entry !== "object") continue;
+		const rec = entry as Record<string, unknown>;
+		const factory_id = nonEmptyString(rec.factory_id);
+		const input_id = nonEmptyString(rec.input_id);
+		const attempt_id = nonEmptyString(rec.attempt_id);
+		const task_id = nonEmptyString(rec.task_id);
+		const state = nonEmptyString(rec.state);
+		const reason = nonEmptyString(rec.reason);
+		const kind = typeof rec.kind === "string" && VALID_HELD_RUN_KINDS.has(rec.kind as DaemonHeldRunKind)
+			? rec.kind as DaemonHeldRunKind
+			: undefined;
+		const execution_settlement = typeof rec.execution_settlement === "string" && VALID_SETTLEMENT_STATES.has(rec.execution_settlement as DaemonHeldRunSettlementState)
+			? rec.execution_settlement as DaemonHeldRunSettlementState
+			: undefined;
+		const cancelRaw = rec.cancellation && typeof rec.cancellation === "object"
+			? rec.cancellation as Record<string, unknown>
+			: undefined;
+		const cancelIntent = cancelRaw && typeof cancelRaw.intent === "string" && VALID_CANCEL_INTENTS.has(cancelRaw.intent as DaemonHeldRunCancelIntent)
+			? cancelRaw.intent as DaemonHeldRunCancelIntent
+			: undefined;
+		if (
+			!factory_id
+			|| !input_id
+			|| !attempt_id
+			|| !task_id
+			|| !state
+			|| !reason
+			|| !kind
+			|| !execution_settlement
+			|| !cancelIntent
+			|| typeof rec.clearance_eligible !== "boolean"
+		) {
+			continue;
+		}
+		const factory_name = nonEmptyString(rec.factory_name);
+		const requested_at = cancelIntent === "requested" ? nonEmptyString(cancelRaw?.requested_at) : undefined;
+		const clearance_reason = nonEmptyString(rec.clearance_reason);
+		const retry_reason = nonEmptyString(rec.retry_reason);
+		parsed.push({
+			factory_id,
+			...(factory_name ? { factory_name } : {}),
+			input_id,
+			attempt_id,
+			task_id,
+			state,
+			...(typeof rec.release_authorized === "boolean" ? { release_authorized: rec.release_authorized } : {}),
+			kind,
+			execution_settlement,
+			reason,
+			cancellation: {
+				intent: cancelIntent,
+				...(requested_at ? { requested_at } : {}),
+			},
+			clearance_eligible: rec.clearance_eligible,
+			...(clearance_reason ? { clearance_reason } : {}),
+			...(typeof rec.retry_eligible === "boolean" ? { retry_eligible: rec.retry_eligible } : {}),
+			...(retry_reason ? { retry_reason } : {}),
+			...(rec.replaces_pending_restart === true ? { replaces_pending_restart: true } : {}),
+		});
+	}
+	if (raw.length > 0 && parsed.length === 0) return undefined;
+	return parsed;
+}
+
 export async function probeDaemon(socketPath: string, timeoutMs = DEFAULT_PROBE_TIMEOUT_MS, signal?: AbortSignal): Promise<DaemonStatusInfo> {
 	try {
 		const res = await sendDaemonRequest(socketPath, { action: "ping" }, timeoutMs, signal);
@@ -404,6 +749,9 @@ export async function probeDaemon(socketPath: string, timeoutMs = DEFAULT_PROBE_
 		const advanceErrors = res.data && typeof res.data === "object"
 			? parseAdvanceErrors((res.data as { advance_errors?: unknown }).advance_errors)
 			: undefined;
+		const heldRuns = res.data && typeof res.data === "object"
+			? parseHeldRuns((res.data as { held_runs?: unknown }).held_runs)
+			: undefined;
 		return {
 			running: true,
 			socket_path: socketPath,
@@ -412,6 +760,7 @@ export async function probeDaemon(socketPath: string, timeoutMs = DEFAULT_PROBE_
 			...(starting ? { starting: true } : {}),
 			...(takeoverFailures ? { takeover_failures: takeoverFailures } : {}),
 			...(advanceErrors ? { advance_errors: advanceErrors } : {}),
+			...(heldRuns !== undefined ? { held_runs: heldRuns } : {}),
 		};
 	} catch (error) {
 		if (error instanceof DaemonDownError) {

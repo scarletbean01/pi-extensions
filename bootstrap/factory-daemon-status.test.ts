@@ -8,20 +8,22 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
-import { claimOutcome, readRunCancelRecordSafe } from "../bootstrap/cancellation.ts";
+import { cancelPath, claimOutcome, outcomeClaimPath, readRunCancelRecordSafe, runCancelPath } from "../bootstrap/cancellation.ts";
 import { claimHandoff, offerHandoff } from "../bootstrap/handoff.ts";
 import { createManagerAuthority, factoryOperations, revokeManagerAuthority, type ClearanceDecision } from "../factory/operations.ts";
 import { encodeSettlement } from "../factory/settlement.ts";
+import { classifyDaemonHeldRun, probeDaemon } from "../factory/daemon.ts";
+import { observeSettlement } from "./factory-settlement.ts";
 import { deriveLastRun, formatFactoryEndedWord, formatFactoryStateLabel, formatLastRunLine, readFactoryStatusDetail, readFactoryStatusList, type StatusDetailResult, type StatusFactoryRow } from "../factory/status.ts";
-import { formatStatusDetail } from "../factory/status-view.ts";
+import { formatStatusDetail, formatStatusList } from "../factory/status-view.ts";
 import { liveSnapshot } from "../factory/viewer/live.ts";
 import { createViewerReader } from "../factory/viewer/server.ts";
 import { PROVEN_NON_RELEASE_ERROR } from "./factory-evidence.ts";
-import { buildAttemptRow, buildDaemonMemberRow, buildInputRow, type StoredAttempt } from "./factory-records.ts";
+import { buildAttemptRow, buildCheckoutHoldRow, buildDaemonMemberRow, buildFactoryHoldRow, buildInputRow, type StoredAttempt, type StoredCheckoutHold, type StoredFactoryHold } from "./factory-records.ts";
 import { createRequest, directionProcess, inTransaction, openRequestDatabase } from "./factory-requests.ts";
 import type { GenerateRequest } from "./lifecycle.ts";
 import { finalizeReview, reserveRevision, reviewLoopFor, revisionExhaustionReason } from "./review-loop.ts";
-import { atomicJson, completionRecord, readJson, readyPath, resultPath, type WorkerConfig } from "./session-store.ts";
+import { atomicJson, completionRecord, dispositionPath, dispositionRecord, readJson, readyPath, resultPath, type WorkerConfig } from "./session-store.ts";
 import { serviceFixture } from "./test-support/chain-fixture.ts";
 import { assertStateDirUnchanged, snapshotStateDir } from "./test-support/factory-viewer-fixture.ts";
 
@@ -2105,7 +2107,7 @@ test("exhausted review loop shows needs you (not uncertain), prints respond comm
 	assert.match(damagedText.stdout, /· UNCERTAIN\b/);
 });
 
-test("pi-factory status handles a needs_attention node with damaged finalize evidence as uncertain, never needs you", { timeout: 60_000 }, async t => {
+test("pi-factory status shows a valid recorded error as unconfirmed once and distinguishes truly damaged evidence", { timeout: 60_000 }, async t => {
 	const f = serviceFixture(t, ["builder"]);
 	const statePath = join(f.root, "factories.sqlite");
 	const coordinationPath = join(f.root, "factory-coordination.sqlite");
@@ -2113,7 +2115,7 @@ test("pi-factory status handles a needs_attention node with damaged finalize evi
 	const draft: GenerateRequest = {
 		project_cwd: f.cwd,
 		topology: "graph",
-		task: "Damaged node evidence stays uncertain",
+		task: "Recorded error vs damaged evidence",
 		agents: [{ node_id: "build", persona: "builder", sub_task: "Build" }],
 	};
 	const published = ops({ action: "publish", name: "damaged-node-factory", draft, sessionModel });
@@ -2137,13 +2139,522 @@ test("pi-factory status handles a needs_attention node with damaged finalize evi
 		needs_you: boolean;
 		uncertain: boolean;
 		node_errors: string[];
+		node_diagnostics?: Record<string, { recorded_error?: { message: string; source: string; verification: string }; evidence_damage?: { detail: string; scope: string } }>;
 	};
 	assert.equal(json.needs_you, false);
 	assert.equal(json.uncertain, true);
 	assert.ok(json.node_errors.some(err => err.includes("build")), JSON.stringify(json.node_errors));
+	assert.equal(json.node_diagnostics?.build?.recorded_error?.message, "boom");
+	assert.equal(json.node_diagnostics?.build?.recorded_error?.verification, "unconfirmed");
+	assert.equal(json.node_diagnostics?.build?.evidence_damage, undefined);
 	const text = runCli(["status", "damaged-node-factory"], env).stdout;
 	assert.match(text, /^Evidence: (damaged\/)?uncertain$/m);
+	assert.match(text, /↳ needs_attention: build — boom \(recorded error, unconfirmed\)/);
+	assert.doesNotMatch(text, /Damaged evidence:/);
+	assert.doesNotMatch(text, /Uncertainty: Node build:/);
 	assert.doesNotMatch(text, /needs you/i);
+
+	// Now corrupt the result file: truly damaged evidence must say so with what was wrong.
+	writeFileSync(resultPath(run.manifest.session_dir, buildEntry.instance_id), "{not-json", "utf8");
+	const damagedJson = JSON.parse(runCli(["status", "damaged-node-factory", "--json"], env).stdout) as typeof json;
+	assert.equal(damagedJson.uncertain, true);
+	assert.equal(damagedJson.needs_you, false);
+	assert.match(damagedJson.node_diagnostics?.build?.evidence_damage?.detail ?? "", /malformed node result.*JSON/i);
+	assert.equal(damagedJson.node_diagnostics?.build?.evidence_damage?.scope, "node");
+	const damagedText = runCli(["status", "damaged-node-factory"], env).stdout;
+	assert.match(damagedText, /↳ needs_attention: build — Damaged evidence: malformed node result/i);
+	assert.doesNotMatch(damagedText, /Uncertainty: Node build:/);
+});
+
+test("pi-factory status handles needs_attention disposition with error file in plain and review-loop runs and deduplicates exited worker reason", { timeout: 90_000 }, async t => {
+	const countOccurrences = (haystack: string, needle: string) => haystack.split(needle).length - 1;
+
+	// 1. Plain run: needs_attention disposition + distinct .error.json (runner fail-closed shape)
+	{
+		const f = serviceFixture(t, ["builder"]);
+		const statePath = join(f.root, "factories.sqlite");
+		const coordinationPath = join(f.root, "factory-coordination.sqlite");
+		const ops = factoryOperations(statePath, f.service, { coordinationPath });
+		const draft: GenerateRequest = {
+			project_cwd: f.cwd,
+			topology: "graph",
+			task: "Plain needs_attention with error file",
+			agents: [{ node_id: "build", persona: "builder", sub_task: "Build" }],
+		};
+		const published = ops({ action: "publish", name: "plain-needs-attn", draft, sessionModel });
+		const auth = createManagerAuthority({ pi_session_id: "sess-plain-na" });
+		ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+		ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "pna-1", brief: "Fail closed" });
+		const run = await ops({ action: "launch", factory_id: published.factory_id, authority: auth });
+		revokeManagerAuthority(auth);
+
+		const buildEntry = run.manifest.pane_manifest[0]!;
+		// Real node-runner.ts shape: specific cause in disposition, short label in .error.json.
+		const dispReason = "Handoff rejected from build: checksum mismatch on artifact";
+		const errFilePath = join(run.manifest.session_dir, `${buildEntry.instance_id}.error.json`);
+		const longTail = "!".repeat(300);
+		const distinctErr = `\u001b[31mHandoff validation failed\nline2\u0007 at ${f.cwd}/secret ${longTail}`;
+		atomicJson(dispositionPath(run.manifest.session_dir, buildEntry.instance_id), dispositionRecord(
+			{ ...buildEntry, task_id: run.task_id },
+			"needs_attention",
+			dispReason,
+			[{ node_id: "build", state: "needs_attention", reason: dispReason }],
+			new Date().toISOString(),
+		));
+		atomicJson(errFilePath, { error: distinctErr });
+
+		const env = makeEnv(f.root, {
+			HOME: f.home,
+			PI_BOOTSTRAP_STATE_DIR: join(f.home, ".pi", "agent", "bootstrap-sessions"),
+			PI_FACTORY_STATE_DIR: f.root,
+			PI_FACTORY_COORDINATION_DIR: f.root,
+			PI_FACTORY_DAEMON_SOCKET: join(f.root, "absent.sock"),
+		});
+		const json = JSON.parse(runCli(["status", "plain-needs-attn", "--json"], env).stdout) as {
+			uncertain: boolean;
+			node_errors: string[];
+			uncertainty: string[];
+			node_diagnostics?: Record<string, { recorded_error?: { message: string; source: string; verification: string }; disposition_reason?: string; evidence_damage?: { detail: string; scope: string } }>;
+		};
+		assert.equal(json.uncertain, true);
+		assert.ok(json.node_errors.some(e => e.includes("Node build:")), JSON.stringify(json.node_errors));
+		assert.ok(json.uncertainty.some(e => e.includes("Node build:")), JSON.stringify(json.uncertainty));
+		const msg = json.node_diagnostics?.build?.recorded_error?.message ?? "";
+		assert.ok(msg.includes("Handoff validation failed"), msg);
+		assert.equal(msg.includes("\u001b"), false);
+		assert.equal(msg.includes("\u0007"), false);
+		assert.equal(msg.includes("\n"), false);
+		assert.equal(msg.includes(f.cwd), false);
+		assert.ok(Array.from(msg).length <= 240, `length ${Array.from(msg).length} exceeds 240`);
+		assert.ok(msg.endsWith("…"), msg);
+		assert.equal(json.node_diagnostics?.build?.disposition_reason, dispReason);
+		assert.equal(json.node_diagnostics?.build?.recorded_error?.source, "file");
+		assert.equal(json.node_diagnostics?.build?.recorded_error?.verification, "unconfirmed");
+		assert.equal(json.node_diagnostics?.build?.evidence_damage, undefined);
+
+		for (const args of [["status", "plain-needs-attn"], ["status", "plain-needs-attn", "--verbose"]]) {
+			const text = runCli(args, env).stdout;
+			assert.equal(countOccurrences(text, dispReason), 1, text);
+			assert.equal(countOccurrences(text, "Handoff validation failed"), 1, text);
+			assert.match(text, /Handoff rejected from build: checksum mismatch on artifact; .*Handoff validation failed.*\(recorded error, unconfirmed\)/);
+			assert.doesNotMatch(text, /Uncertainty: Node build:/);
+			assert.doesNotMatch(text, /Damaged evidence:/);
+		}
+
+		// Containment shape (node-runner.ts stalled ownership wait): fuller disposition reason shown once.
+		const containedDisp = "Ownership wait failed: stalled holder build (pid 1234)";
+		const containedErr = "Ownership wait failed";
+		atomicJson(dispositionPath(run.manifest.session_dir, buildEntry.instance_id), dispositionRecord(
+			{ ...buildEntry, task_id: run.task_id },
+			"needs_attention",
+			containedDisp,
+			[{ node_id: "build", state: "needs_attention", reason: containedDisp }],
+			new Date().toISOString(),
+		));
+		atomicJson(errFilePath, { error: containedErr });
+		for (const args of [["status", "plain-needs-attn"], ["status", "plain-needs-attn", "--verbose"]]) {
+			const text = runCli(args, env).stdout;
+			assert.equal(countOccurrences(text, containedDisp), 1, text);
+			assert.equal(countOccurrences(text, containedErr), 1, text);
+			assert.match(text, /Ownership wait failed: stalled holder build \(pid 1234\) \(recorded error, unconfirmed\)/);
+			assert.doesNotMatch(text, /Uncertainty: Node build:/);
+		}
+
+		// Identical-text shape (failClosedAttention): same message in disposition and .error.json appears once.
+		const identicalMsg = `Worker exited before writing result ${"w".repeat(260)}`;
+		atomicJson(dispositionPath(run.manifest.session_dir, buildEntry.instance_id), dispositionRecord(
+			{ ...buildEntry, task_id: run.task_id },
+			"needs_attention",
+			identicalMsg,
+			[{ node_id: "build", state: "needs_attention", reason: identicalMsg }],
+			new Date().toISOString(),
+		));
+		atomicJson(errFilePath, { error: identicalMsg });
+		const identicalJson = JSON.parse(runCli(["status", "plain-needs-attn", "--json"], env).stdout) as typeof json;
+		assert.equal(identicalJson.node_diagnostics?.build?.disposition_reason, undefined);
+		for (const args of [["status", "plain-needs-attn"], ["status", "plain-needs-attn", "--verbose"]]) {
+			const text = runCli(args, env).stdout;
+			assert.equal(countOccurrences(text, "Worker exited before writing result"), 1, text);
+			assert.match(text, /\(recorded error, unconfirmed\)/);
+			assert.doesNotMatch(text, /Uncertainty: Node build:/);
+		}
+
+		// Corrupt supplemental error file must not invalidate the verified disposition.
+		writeFileSync(errFilePath, "{corrupt", "utf8");
+		const fallbackReason = "Verified disposition stays authoritative";
+		atomicJson(dispositionPath(run.manifest.session_dir, buildEntry.instance_id), dispositionRecord(
+			{ ...buildEntry, task_id: run.task_id },
+			"needs_attention",
+			fallbackReason,
+			[{ node_id: "build", state: "needs_attention", reason: fallbackReason }],
+			new Date().toISOString(),
+		));
+		const fallbackJson = JSON.parse(runCli(["status", "plain-needs-attn", "--json"], env).stdout) as typeof json;
+		assert.equal(fallbackJson.node_diagnostics?.build, undefined);
+		assert.ok(fallbackJson.node_errors.some(e => e.includes(fallbackReason)));
+		for (const args of [["status", "plain-needs-attn"], ["status", "plain-needs-attn", "--verbose"]]) {
+			const text = runCli(args, env).stdout;
+			assert.equal(countOccurrences(text, fallbackReason), 1, text);
+			assert.doesNotMatch(text, /Uncertainty: Node build:/);
+			assert.doesNotMatch(text, /Damaged evidence:/);
+		}
+	}
+
+	// 2. Review-loop run: needs_attention disposition + legacy .error.json with distinct error
+	{
+		const f = serviceFixture(t, ["builder", "reviewer"]);
+		const statePath = join(f.root, "factories.sqlite");
+		const coordinationPath = join(f.root, "factory-coordination.sqlite");
+		const ops = factoryOperations(statePath, f.service, { coordinationPath });
+		const draft: GenerateRequest = {
+			project_cwd: f.cwd,
+			topology: "graph",
+			task: "Review-loop needs_attention with error file",
+			agents: [
+				{ node_id: "build", persona: "builder", sub_task: "Build" },
+				{
+					node_id: "review",
+					persona: "reviewer",
+					sub_task: "Review",
+					depends_on: ["build"],
+					decision: { field: "verdict", approve: "approve", reject: "reject", on_reject: "build", max_revisions: 1, on_exhausted: "needs_attention" },
+				},
+			],
+		};
+		const published = ops({ action: "publish", name: "review-needs-attn", draft, sessionModel });
+		const auth = createManagerAuthority({ pi_session_id: "sess-rev-na" });
+		ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+		ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "rna-1", brief: "Fail closed in loop" });
+		const run = await ops({ action: "launch", factory_id: published.factory_id, authority: auth });
+		revokeManagerAuthority(auth);
+
+		const buildEntry = run.manifest.pane_manifest.find(e => e.node_id === "build")!;
+		const attempt1Key = `${buildEntry.instance_id}.1`;
+		const dispReason = "Handoff rejected from review: schema version mismatch";
+		atomicJson(dispositionPath(run.manifest.session_dir, attempt1Key), dispositionRecord(
+			{ ...buildEntry, attempt_id: attempt1Key, task_id: run.task_id },
+			"needs_attention",
+			dispReason,
+			[{ node_id: "build", state: "needs_attention", reason: dispReason }],
+			new Date().toISOString(),
+		));
+		atomicJson(join(run.manifest.session_dir, `${buildEntry.instance_id}.error.json`), {
+			error: `Handoff validation failed ${"r".repeat(300)}`,
+		});
+
+		const env = makeEnv(f.root, {
+			HOME: f.home,
+			PI_BOOTSTRAP_STATE_DIR: join(f.home, ".pi", "agent", "bootstrap-sessions"),
+			PI_FACTORY_STATE_DIR: f.root,
+			PI_FACTORY_COORDINATION_DIR: f.root,
+			PI_FACTORY_DAEMON_SOCKET: join(f.root, "absent.sock"),
+		});
+		const json = JSON.parse(runCli(["status", "review-needs-attn", "--json"], env).stdout) as {
+			node_diagnostics?: Record<string, { recorded_error?: { message: string; source: string; verification: string }; disposition_reason?: string; evidence_damage?: { detail: string; scope: string } }>;
+		};
+		const msg = json.node_diagnostics?.build?.recorded_error?.message ?? "";
+		assert.ok(msg.includes("Handoff validation failed"), msg);
+		assert.ok(Array.from(msg).length <= 240, `length ${Array.from(msg).length} exceeds 240`);
+		assert.ok(msg.endsWith("…"), msg);
+		assert.equal(json.node_diagnostics?.build?.disposition_reason, dispReason);
+		assert.equal(json.node_diagnostics?.build?.recorded_error?.verification, "unconfirmed");
+		assert.equal(json.node_diagnostics?.build?.evidence_damage, undefined);
+
+		for (const args of [["status", "review-needs-attn"], ["status", "review-needs-attn", "--verbose"]]) {
+			const text = runCli(args, env).stdout;
+			assert.equal(countOccurrences(text, dispReason), 1, text);
+			assert.equal(countOccurrences(text, "Handoff validation failed"), 1, text);
+			assert.match(text, /Handoff rejected from review: schema version mismatch; Handoff validation failed.*\(recorded error, unconfirmed\)/);
+			assert.doesNotMatch(text, /Uncertainty: Node build:/);
+		}
+	}
+
+	// 3. Exited worker with NO error file and NO disposition: reason appears once in default & verbose status.
+	{
+		const f = serviceFixture(t, ["builder"]);
+		const statePath = join(f.root, "factories.sqlite");
+		const coordinationPath = join(f.root, "factory-coordination.sqlite");
+		const ops = factoryOperations(statePath, f.service, { coordinationPath });
+		const draft: GenerateRequest = {
+			project_cwd: f.cwd,
+			topology: "graph",
+			task: "Exited worker without error file",
+			agents: [{ node_id: "build", persona: "builder", sub_task: "Build" }],
+		};
+		const published = ops({ action: "publish", name: "exited-no-err", draft, sessionModel });
+		const auth = createManagerAuthority({ pi_session_id: "sess-exit-no-err" });
+		ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+		ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "ene-1", brief: "Worker exits" });
+		const run = await ops({ action: "launch", factory_id: published.factory_id, authority: auth });
+		revokeManagerAuthority(auth);
+
+		const buildEntry = run.manifest.pane_manifest[0]!;
+		const proc = directionProcess(process.pid);
+		atomicJson(readyPath(run.manifest.session_dir, buildEntry.instance_id), {
+			version: 2 as const,
+			task_id: run.task_id,
+			token: run.manifest.token,
+			instance_id: buildEntry.instance_id,
+			session_id: `sess-${buildEntry.instance_id}`,
+			direction_incarnation: "inc-exit-no-err-1",
+			pid: 999999800,
+			start_time: proc.start,
+			recorded_at: new Date().toISOString(),
+		});
+
+		const env = makeEnv(f.root, {
+			HOME: f.home,
+			PI_BOOTSTRAP_STATE_DIR: join(f.home, ".pi", "agent", "bootstrap-sessions"),
+			PI_FACTORY_STATE_DIR: f.root,
+			PI_FACTORY_COORDINATION_DIR: f.root,
+			PI_FACTORY_DAEMON_SOCKET: join(f.root, "absent.sock"),
+		});
+		const reason = "The worker exited without a verified result.";
+		const json = JSON.parse(runCli(["status", "exited-no-err", "--json"], env).stdout) as {
+			uncertain: boolean;
+			node_errors: string[];
+			uncertainty: string[];
+			node_diagnostics?: Record<string, unknown>;
+		};
+		assert.equal(json.uncertain, true);
+		assert.ok(json.node_errors.includes(`Node build: ${reason}`), JSON.stringify(json.node_errors));
+		assert.ok(json.uncertainty.includes(`Node build: ${reason}`), JSON.stringify(json.uncertainty));
+		assert.equal(json.node_diagnostics, undefined);
+
+		for (const args of [["status", "exited-no-err"], ["status", "exited-no-err", "--verbose"]]) {
+			const text = runCli(args, env).stdout;
+			assert.equal(countOccurrences(text, reason), 1, text);
+			assert.match(text, /↳ needs_attention: build.*The worker exited without a verified result\./);
+			assert.doesNotMatch(text, /Uncertainty: Node build:/);
+		}
+	}
+});
+
+test("review-loop cancel without attempt_id keeps recorded error, enforces strict identities, sanitizes diagnostics, deduplicates shared damage, and keeps non-node uncertainty", { timeout: 90_000 }, async t => {
+	const f = serviceFixture(t, ["builder", "reviewer"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(statePath, f.service, { coordinationPath });
+	const draft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Review-loop cancel diagnostics",
+		agents: [
+			{ node_id: "build", persona: "builder", sub_task: "Build" },
+			{
+				node_id: "review",
+				persona: "reviewer",
+				sub_task: "Review",
+				depends_on: ["build"],
+				decision: { field: "verdict", approve: "approve", reject: "reject", on_reject: "build", max_revisions: 1, on_exhausted: "needs_attention" },
+			},
+		],
+	};
+	const published = ops({ action: "publish", name: "review-cancel-diag", draft, sessionModel });
+	const auth = createManagerAuthority({ pi_session_id: "sess-rev-cancel-diag" });
+	ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+	ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "rcd-1", brief: "Check error after cancel" });
+	const run = await ops({ action: "launch", factory_id: published.factory_id, authority: auth });
+
+	const buildEntry = run.manifest.pane_manifest.find(e => e.node_id === "build")!;
+	const env = makeEnv(f.root, {
+		HOME: f.home,
+		PI_BOOTSTRAP_STATE_DIR: join(f.home, ".pi", "agent", "bootstrap-sessions"),
+		PI_FACTORY_STATE_DIR: f.root,
+		PI_FACTORY_COORDINATION_DIR: f.root,
+		PI_FACTORY_DAEMON_SOCKET: join(f.root, "absent.sock"),
+	});
+	const reader = createViewerReader({ statePath, coordinationPath, blockedPaths: [f.cwd, f.root, f.home] });
+
+	// Raw error includes ANSI escape, newline, BEL, a blocked path, and long Unicode (> 240 code points).
+	const longTail = "🚀".repeat(150) + "x".repeat(150);
+	const rawError = `\u001b[31mModel server down\nline2\u0007 at ${f.cwd}/secret.txt ${longTail}`;
+	const legacyErrorFile = join(run.manifest.session_dir, `${buildEntry.instance_id}.error.json`);
+	writeFileSync(legacyErrorFile, JSON.stringify({ error: rawError }), "utf8");
+
+	const countOccurrences = (haystack: string, needle: string) => haystack.split(needle).length - 1;
+
+	// 1. Before cancel: error shown once beside node (default & verbose), sanitized & bounded, not in viewer live graph.
+	const beforeSnap = snapshotStateDir(f.root);
+	const beforeStatusRes = runCli(["status", "review-cancel-diag"], env);
+	assert.equal(beforeStatusRes.status, 0, beforeStatusRes.stderr);
+	const beforeVerboseRes = runCli(["status", "review-cancel-diag", "--verbose"], env);
+	assert.equal(beforeVerboseRes.status, 0, beforeVerboseRes.stderr);
+	const beforeJsonRes = runCli(["status", "review-cancel-diag", "--json"], env);
+	assert.equal(beforeJsonRes.status, 0, beforeJsonRes.stderr);
+	assertStateDirUnchanged(f.root, beforeSnap, "status calls must be read-only");
+
+	const beforeJson = JSON.parse(beforeJsonRes.stdout) as {
+		uncertain: boolean;
+		node_diagnostics?: Record<string, { recorded_error?: { message: string; source: string; verification: string }; evidence_damage?: { detail: string; scope: string } }>;
+		nodes: Array<{ id: string; status: string; error_message?: string }>;
+	};
+	assert.equal(beforeJson.uncertain, true);
+	const beforeMsg = beforeJson.node_diagnostics?.build?.recorded_error?.message ?? "";
+	assert.ok(beforeMsg.includes("Model server down"), beforeMsg);
+	assert.equal(beforeMsg.includes("\u001b"), false);
+	assert.equal(beforeMsg.includes("\u0007"), false);
+	assert.equal(beforeMsg.includes("\n"), false);
+	assert.equal(beforeMsg.includes(f.cwd), false);
+	assert.ok(Array.from(beforeMsg).length <= 240, `length ${Array.from(beforeMsg).length} exceeds 240`);
+	assert.ok(beforeMsg.endsWith("…"), beforeMsg);
+	assert.equal(beforeJson.node_diagnostics?.build?.recorded_error?.source, "file");
+	assert.equal(beforeJson.node_diagnostics?.build?.recorded_error?.verification, "unconfirmed");
+	assert.equal(beforeJson.node_diagnostics?.build?.evidence_damage, undefined);
+	assert.equal(beforeJson.nodes.find(n => n.id === "build")?.error_message, undefined, "viewer live graph must not expose raw error_message");
+
+	const live = liveSnapshot(reader.inspectLive(published.factory_id).inspection, reader.inspectLive(published.factory_id).releases, reader.blockedPaths);
+	assert.equal(live.graph.evidence, "available");
+	assert.equal("error_message" in (live.graph.nodes.find(n => n.id === "build") ?? {}), false);
+	assert.equal("damage_detail" in (live.graph.nodes.find(n => n.id === "build") ?? {}), false);
+
+	for (const text of [beforeStatusRes.stdout, beforeVerboseRes.stdout]) {
+		assert.equal(countOccurrences(text, "Model server down"), 1, text);
+		assert.match(text, /\(recorded error, unconfirmed\)/);
+		assert.doesNotMatch(text, /Damaged evidence:/);
+		assert.doesNotMatch(text, /Uncertainty: Node build:/);
+		assert.match(text, /^Evidence: uncertain$/m);
+	}
+
+	// 2. Real cancel writes per-node cancel record WITHOUT attempt_id.
+	const cancelRes = await ops({
+		action: "cancel_run",
+		factory_id: published.factory_id,
+		input_id: run.input_id,
+		attempt_id: run.attempt_id,
+		task_id: run.task_id,
+		authority: auth,
+		confirm: async () => true,
+	});
+	assert.equal(cancelRes.cancelled, true);
+	const writtenCancel = readJson<{ identity: Record<string, unknown> }>(cancelPath(run.manifest.session_dir, buildEntry.instance_id));
+	assert.equal("attempt_id" in writtenCancel.identity, false, JSON.stringify(writtenCancel.identity));
+
+	// After cancel: still no false damage, error still shown once beside node.
+	const afterCancelText = runCli(["status", "review-cancel-diag"], env).stdout;
+	assert.equal(countOccurrences(afterCancelText, "Model server down"), 1, afterCancelText);
+	assert.match(afterCancelText, /\(recorded error, unconfirmed\)/);
+	assert.doesNotMatch(afterCancelText, /Damaged evidence:/);
+	assert.doesNotMatch(afterCancelText, /cancel identity mismatch/i);
+	const afterCancelJson = JSON.parse(runCli(["status", "review-cancel-diag", "--json"], env).stdout) as typeof beforeJson;
+	assert.equal(afterCancelJson.node_diagnostics?.build?.evidence_damage, undefined);
+	assert.equal(afterCancelJson.node_diagnostics?.build?.recorded_error?.verification, "unconfirmed");
+
+	// 3. Valid cancelled disposition supersedes the error branch in status, but supplemental recorded error still appears once.
+	const attempt1Key = `${buildEntry.instance_id}.1`;
+	const dispFile = dispositionPath(run.manifest.session_dir, attempt1Key);
+	atomicJson(dispFile, dispositionRecord({ ...buildEntry, attempt_id: attempt1Key, task_id: run.task_id }, "cancelled", "Cancelled by operator", [], new Date().toISOString()));
+	const dispJson = JSON.parse(runCli(["status", "review-cancel-diag", "--json"], env).stdout) as typeof beforeJson;
+	assert.equal(dispJson.nodes.find(n => n.id === "build")?.status, "cancelled");
+	assert.equal(dispJson.node_diagnostics?.build?.recorded_error?.verification, "unconfirmed");
+	assert.equal(dispJson.node_diagnostics?.build?.evidence_damage, undefined);
+	const dispText = runCli(["status", "review-cancel-diag"], env).stdout;
+	assert.match(dispText, /↳ cancelled: build · loop 1\/2 — .*Model server down.*\(recorded error, unconfirmed\)/);
+	assert.equal(countOccurrences(dispText, "Model server down"), 1, dispText);
+	assert.doesNotMatch(dispText, /Damaged evidence:/);
+
+	// 4. Explicit cancel for ANOTHER review attempt (.2) is valid and ignored (no damage, does not cancel .1).
+	rmSync(dispFile, { force: true });
+	const originalCancel = readJson<Record<string, unknown>>(cancelPath(run.manifest.session_dir, buildEntry.instance_id));
+	atomicJson(cancelPath(run.manifest.session_dir, buildEntry.instance_id), {
+		...originalCancel,
+		identity: { ...(originalCancel.identity as Record<string, unknown>), attempt_id: `${buildEntry.instance_id}.2` },
+	});
+	const otherAttemptJson = JSON.parse(runCli(["status", "review-cancel-diag", "--json"], env).stdout) as typeof beforeJson;
+	assert.equal(otherAttemptJson.node_diagnostics?.build?.evidence_damage, undefined);
+	assert.equal(otherAttemptJson.node_diagnostics?.build?.recorded_error?.verification, "unconfirmed");
+
+	// 5. Strict identity checks for all 4 fields on cancel record.
+	for (const [field, badValue] of [
+		["run_id", "wrong-run-id"],
+		["node_id", "wrong-node-id"],
+		["persona_name", "wrong-persona"],
+		["instance_id", "wrong-instance"],
+	] as const) {
+		atomicJson(cancelPath(run.manifest.session_dir, buildEntry.instance_id), {
+			...originalCancel,
+			identity: { ...(originalCancel.identity as Record<string, unknown>), [field]: badValue },
+		});
+		const badJson = JSON.parse(runCli(["status", "review-cancel-diag", "--json"], env).stdout) as typeof beforeJson;
+		assert.equal(badJson.uncertain, true, field);
+		assert.equal(badJson.node_diagnostics?.build?.evidence_damage?.scope, "node", field);
+		assert.match(badJson.node_diagnostics?.build?.evidence_damage?.detail ?? "", new RegExp(`identity mismatch.*${field}`, "i"), field);
+		const badText = runCli(["status", "review-cancel-diag"], env).stdout;
+		assert.match(badText, new RegExp(`Damaged evidence:.*${field}`, "i"), badText);
+	}
+	// Restore original cancel record without attempt_id.
+	atomicJson(cancelPath(run.manifest.session_dir, buildEntry.instance_id), originalCancel);
+
+	// 6. Strict outcome claim attempt_id check.
+	const claimFile = outcomeClaimPath(run.manifest.session_dir, attempt1Key);
+	const originalClaim = readJson<Record<string, unknown>>(claimFile);
+	atomicJson(claimFile, {
+		...originalClaim,
+		identity: { ...(originalClaim.identity as Record<string, unknown>), attempt_id: `${buildEntry.instance_id}.99` },
+	});
+	const badClaimJson = JSON.parse(runCli(["status", "review-cancel-diag", "--json"], env).stdout) as typeof beforeJson;
+	assert.equal(badClaimJson.node_diagnostics?.build?.evidence_damage?.scope, "node");
+	assert.match(badClaimJson.node_diagnostics?.build?.evidence_damage?.detail ?? "", /outcome claim identity mismatch.*attempt_id/i);
+	atomicJson(claimFile, originalClaim);
+
+	// 7. Shared run-wide damage (corrupt cancel.json) appears ONCE, not once per node.
+	const sharedCancelFile = runCancelPath(run.manifest.session_dir);
+	const hadSharedCancel = (() => {
+		try {
+			return readFileSync(sharedCancelFile, "utf8");
+		} catch {
+			return undefined;
+		}
+	})();
+	writeFileSync(sharedCancelFile, "{broken-run-cancel", "utf8");
+	const sharedSnap = snapshotStateDir(f.root);
+	const sharedJson = JSON.parse(runCli(["status", "review-cancel-diag", "--json"], env).stdout) as typeof beforeJson;
+	assert.equal(sharedJson.node_diagnostics?.build?.evidence_damage?.scope, "shared");
+	assert.equal(sharedJson.node_diagnostics?.review?.evidence_damage?.scope, "shared");
+	const sharedText = runCli(["status", "review-cancel-diag"], env).stdout;
+	assert.equal(countOccurrences(sharedText, "Damaged evidence: unusable run cancel record (cancel.json)"), 1, sharedText);
+	assert.doesNotMatch(sharedText, /Uncertainty: Node build:/);
+	assert.doesNotMatch(sharedText, /Uncertainty: Node review:/);
+	assertStateDirUnchanged(f.root, sharedSnap, "shared damage status must be read-only");
+	if (hadSharedCancel !== undefined) writeFileSync(sharedCancelFile, hadSharedCancel, "utf8");
+	else rmSync(sharedCancelFile, { force: true });
+
+	// 8. Non-node uncertainty (damaged Direction request) still appears alongside node diagnostic.
+	const reqDb = openRequestDatabase(statePath);
+	try {
+		inTransaction(reqDb, () => {
+			reqDb.prepare(`
+				INSERT INTO factory_requests (
+					request_id, factory_id, input_id, attempt_id, task_id,
+					node_id, node_attempt_id, question, reason, evidence,
+					choices, state, created_at, record_digest
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			`).run(
+				"req-damaged-non-node",
+				published.factory_id,
+				run.input_id,
+				run.attempt_id,
+				run.task_id,
+				"build",
+				attempt1Key,
+				"Unreadable test request?",
+				"Test",
+				"[]",
+				"[]",
+				"pending",
+				new Date().toISOString(),
+				"bad-digest",
+			);
+		});
+	} finally {
+		reqDb.close();
+	}
+	const nonNodeText = runCli(["status", "review-cancel-diag"], env).stdout;
+	assert.equal(countOccurrences(nonNodeText, "Model server down"), 1, nonNodeText);
+	assert.match(nonNodeText, /Uncertainty: .*req-damaged-non-node/i, nonNodeText);
+	assert.doesNotMatch(nonNodeText, /Uncertainty: Node build:/, nonNodeText);
+
+	revokeManagerAuthority(auth);
 });
 
 test("awaiting_consumption request is not needs you and does not hide another node's needs_you guidance", { timeout: 90_000 }, async t => {
@@ -2463,4 +2974,825 @@ test("status matches factory manager authority against daemon.manager_pid when s
 	assert.ok(mismatchItem, JSON.stringify(mismatch.attention));
 	assert.equal(mismatchItem.retryCommand, undefined);
 	revokeManagerAuthority(auth);
+});
+
+test("probeDaemon parses held_runs strictly and treats absent or malformed payloads as unavailable", async t => {
+	const { createServer } = await import("node:net");
+	const root = mkdtempSync(join(tmpdir(), "pi-factory-held-probe-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const socketPath = join(root, "daemon.sock");
+	let payload: Record<string, unknown> = { pid: 1234, daemon: true };
+	const server = createServer(sock => {
+		let buf = "";
+		sock.on("data", chunk => {
+			buf += chunk.toString();
+			const idx = buf.indexOf("\n");
+			if (idx === -1) return;
+			const req = JSON.parse(buf.slice(0, idx)) as { id: string };
+			sock.write(`${JSON.stringify({ id: req.id, ok: true, data: payload, messages: [] })}\n`);
+			sock.end();
+		});
+	});
+	await new Promise<void>(resolveListen => server.listen(socketPath, () => resolveListen()));
+	t.after(() => new Promise<void>(resolveClose => server.close(() => resolveClose())));
+
+	// 1. Omitted held_runs (older daemon) -> undefined.
+	const older = await probeDaemon(socketPath);
+	assert.equal(older.running, true);
+	assert.equal(older.held_runs, undefined);
+
+	// 2. Empty array -> preserved as [] (distinguishes current daemon from older daemon).
+	payload = { pid: 1234, daemon: true, held_runs: [] };
+	const empty = await probeDaemon(socketPath);
+	assert.deepEqual(empty.held_runs, []);
+
+	// 3. Malformed payload (non-boolean clearance_eligible / invalid kind) -> undefined (never permission).
+	payload = {
+		pid: 1234,
+		daemon: true,
+		held_runs: [
+			{
+				factory_id: "fac-1",
+				input_id: "in-1",
+				attempt_id: "att-1",
+				task_id: "task-1",
+				state: "released",
+				kind: "stuck",
+				execution_settlement: "unknown",
+				reason: "bad bool",
+				cancellation: { intent: "requested" },
+				clearance_eligible: "true",
+			},
+			{
+				factory_id: "fac-2",
+				input_id: "in-2",
+				attempt_id: "att-2",
+				task_id: "task-2",
+				state: "released",
+				kind: "bogus",
+				execution_settlement: "unknown",
+				reason: "bad kind",
+				cancellation: { intent: "none" },
+				clearance_eligible: true,
+			},
+		],
+	};
+	const malformed = await probeDaemon(socketPath);
+	assert.equal(malformed.held_runs, undefined);
+
+	// 4. Valid entry + one malformed entry -> only valid entry survives.
+	payload = {
+		pid: 1234,
+		daemon: true,
+		held_runs: [
+			{
+				factory_id: "fac-ok",
+				factory_name: "ok-fac",
+				input_id: "in-ok",
+				attempt_id: "att-ok",
+				task_id: "task-ok",
+				state: "released",
+				release_authorized: true,
+				kind: "stuck",
+				execution_settlement: "unknown",
+				reason: "liveness unknown",
+				cancellation: { intent: "requested", requested_at: "2027-01-01T12:00:00.000Z" },
+				clearance_eligible: true,
+				clearance_reason: "eligible for operator clearance",
+			},
+			{ factory_id: "fac-bad", clearance_eligible: true },
+		],
+	};
+	const valid = await probeDaemon(socketPath);
+	assert.equal(valid.held_runs?.length, 1);
+	assert.equal(valid.held_runs![0]!.factory_id, "fac-ok");
+	assert.equal(valid.held_runs![0]!.clearance_eligible, true);
+	assert.equal(valid.held_runs![0]!.cancellation.requested_at, "2027-01-01T12:00:00.000Z");
+});
+
+test("next_action enforces precedence, cancel-time-first, bare clear with safety reminder, healthy silence, daemon gates, scoping, and terminal hint rewriting", { timeout: 90_000 }, async t => {
+	const f = serviceFixture(t, ["builder"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(statePath, f.service, { coordinationPath });
+	const draft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Next action test",
+		agents: [{
+			node_id: "build",
+			persona: "builder",
+			sub_task: "Build",
+			intervention: {
+				choices: [
+					{ choice_id: "go", label: "Go" },
+					{ choice_id: "stop", label: "Stop" },
+				],
+			},
+		}],
+	};
+	const published = ops({ action: "publish", name: "stuck-fac", draft, sessionModel });
+	const otherDraft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Other factory",
+		agents: [{ node_id: "build", persona: "builder", sub_task: "Build" }],
+	};
+	const otherFac = ops({ action: "publish", name: "other-fac", draft: otherDraft, sessionModel });
+	const auth = createManagerAuthority({ pi_session_id: "sess-next-action", pid: process.pid });
+	t.after(() => revokeManagerAuthority(auth));
+	ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+	const submitted = ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "na-1", brief: "Run work" });
+	const run = await ops({ action: "launch", factory_id: published.factory_id, authority: auth });
+	const att = ops({ action: "inspect", factory_id: published.factory_id }).attempts.find(a => a.input_id === submitted.input_id)!;
+	const holdBase = {
+		factory_id: published.factory_id,
+		factory_name: "stuck-fac",
+		input_id: submitted.input_id,
+		attempt_id: att.attempt_id,
+		task_id: att.task_id,
+		state: "released",
+		release_authorized: true,
+	};
+	const socketPath = join(f.root, "daemon.sock");
+	const reader = createViewerReader({ statePath, coordinationPath, blockedPaths: [f.cwd, f.root, f.home] });
+	const daemonBase = { running: true, socket_path: socketPath, pid: process.pid + 500, manager_pid: process.pid };
+	const reminder = "Check that nothing from this run is still running before clearing.";
+
+	// 1. Healthy running run (even with execution_settlement: "unsettled") -> no next_action, no Action needed.
+	const healthyDaemon = {
+		...daemonBase,
+		held_runs: [{
+			...holdBase,
+			kind: "healthy" as const,
+			execution_settlement: "unsettled" as const,
+			reason: "build execution is running",
+			cancellation: { intent: "none" as const },
+			clearance_eligible: false,
+		}],
+	};
+	const healthyDetail = readFactoryStatusDetail(reader, published.factory_id, healthyDaemon);
+	assert.equal(healthyDetail.next_action, undefined);
+	const healthyText = formatStatusDetail(healthyDetail);
+	assert.doesNotMatch(healthyText, /Action needed/);
+	assert.doesNotMatch(healthyText, /pi-factory cancel|pi-factory clear/);
+	const healthyList = readFactoryStatusList(reader, healthyDaemon);
+	assert.equal(healthyList.factories.find(r => r.factory_id === published.factory_id)?.next_action, undefined);
+	assert.doesNotMatch(formatStatusList(healthyList), /Action needed/);
+
+	// 2. Stuck released run, cancel intent "none", AND clearance eligible -> cancel wins over clear (least destructive).
+	const cancelWinsDaemon = {
+		...daemonBase,
+		held_runs: [{
+			...holdBase,
+			kind: "stuck" as const,
+			execution_settlement: "unknown" as const,
+			reason: "build liveness cannot be determined",
+			cancellation: { intent: "none" as const },
+			clearance_eligible: true,
+			clearance_reason: "eligible for operator clearance",
+		}],
+	};
+	const cancelDetail = readFactoryStatusDetail(reader, published.factory_id, cancelWinsDaemon);
+	assert.equal(cancelDetail.next_action?.kind, "cancel");
+	assert.equal(cancelDetail.next_action?.command, `pi-factory cancel ${published.factory_id}`);
+	const cancelText = formatStatusDetail(cancelDetail);
+	assert.match(cancelText, /Action needed \(1\)/);
+	assert.ok(cancelText.includes(`Cancel: pi-factory cancel ${published.factory_id}`), cancelText);
+	assert.doesNotMatch(cancelText, /pi-factory clear/);
+	// List parity.
+	const cancelList = readFactoryStatusList(reader, cancelWinsDaemon);
+	assert.deepEqual(cancelList.factories.find(r => r.factory_id === published.factory_id)?.next_action, cancelDetail.next_action);
+	const cancelListText = formatStatusList(cancelList);
+	assert.match(cancelListText, /Action needed \(1\)/);
+	assert.ok(cancelListText.includes(`Cancel: pi-factory cancel ${published.factory_id}`), cancelListText);
+	// Other factory does not inherit stuck-fac's hold or held_runs entry.
+	const otherDetail = readFactoryStatusDetail(reader, otherFac.factory_id, cancelWinsDaemon);
+	assert.equal(otherDetail.next_action, undefined);
+	assert.equal(otherDetail.daemon?.held_runs, undefined);
+
+	// 3. Cancel already requested + NOT clearance eligible -> cancel time shown first, NO second cancel, NO clear, wait reason.
+	const cancelAt = "2027-01-01T12:34:56.000Z";
+	const cancellingDaemon = {
+		...daemonBase,
+		held_runs: [{
+			...holdBase,
+			kind: "cancelling" as const,
+			execution_settlement: "unsettled" as const,
+			reason: "build is still cancelling",
+			cancellation: { intent: "requested" as const, requested_at: cancelAt },
+			clearance_eligible: false,
+			clearance_reason: "live work has not exited",
+		}],
+	};
+	const cancellingDetail = readFactoryStatusDetail(reader, published.factory_id, cancellingDaemon);
+	assert.equal(cancellingDetail.next_action?.kind, "wait");
+	assert.equal(cancellingDetail.next_action?.command, undefined);
+	assert.equal(cancellingDetail.next_action?.cancel_requested?.at, cancelAt);
+	const cancellingText = formatStatusDetail(cancellingDetail);
+	assert.match(cancellingText, new RegExp(`Cancel requested at ${cancelAt}[\\s\\S]*Waiting:`));
+	assert.doesNotMatch(cancellingText, /pi-factory cancel|pi-factory clear/);
+
+	// 4. Cancel already requested + clearance eligible -> cancel time FIRST, NO second cancel, bare clear + safety reminder.
+	const clearDaemon = {
+		...daemonBase,
+		held_runs: [{
+			...holdBase,
+			kind: "stuck" as const,
+			execution_settlement: "unknown" as const,
+			reason: `leaked ${f.home}/secret api_key=sk-12345678901234567890\x1b[31m`,
+			cancellation: { intent: "requested" as const, requested_at: cancelAt },
+			clearance_eligible: true,
+			clearance_reason: "every node stopped; clearance available",
+		}],
+	};
+	const clearDetail = readFactoryStatusDetail(reader, published.factory_id, clearDaemon);
+	assert.equal(clearDetail.next_action?.kind, "clear");
+	assert.equal(clearDetail.next_action?.command, `pi-factory clear ${published.factory_id}`);
+	assert.equal(clearDetail.next_action?.safety_reminder, reminder);
+	// Secrets, paths, and ANSI escapes are scrubbed from daemon.held_runs.
+	assert.doesNotMatch(clearDetail.daemon?.held_runs?.[0]?.reason ?? "", /sk-12345678901234567890|\x1b/);
+	assert.ok(!(clearDetail.daemon?.held_runs?.[0]?.reason ?? "").includes(f.home));
+	const clearText = formatStatusDetail(clearDetail);
+	const cancelPos = clearText.indexOf(`Cancel requested at ${cancelAt}`);
+	const clearPos = clearText.indexOf(`Clear: pi-factory clear ${published.factory_id}`);
+	const reminderPos = clearText.indexOf(reminder);
+	assert.ok(cancelPos >= 0 && clearPos > cancelPos && reminderPos > clearPos, clearText);
+	assert.doesNotMatch(clearText, /--reason|--evidence|--acknowledge-unknown-effects|pi-factory cancel/);
+	const clearList = readFactoryStatusList(reader, clearDaemon);
+	const clearListText = formatStatusList(clearList);
+	assert.ok(clearListText.includes(`Cancel requested at ${cancelAt}`), clearListText);
+	assert.ok(clearListText.includes(`Clear: pi-factory clear ${published.factory_id}`), clearListText);
+	assert.ok(clearListText.includes(reminder), clearListText);
+
+	// 5. Uncertain cancel intent ("unknown") is NEVER equated with "none" (never prints cancel).
+	const unknownCancelDetail = readFactoryStatusDetail(reader, published.factory_id, {
+		...daemonBase,
+		held_runs: [{
+			...holdBase,
+			kind: "stuck",
+			execution_settlement: "unknown",
+			reason: "cancellation record unreadable",
+			cancellation: { intent: "unknown" },
+			clearance_eligible: false,
+		}],
+	});
+	assert.equal(unknownCancelDetail.next_action?.kind, "wait");
+	assert.equal(unknownCancelDetail.next_action?.command, undefined);
+	assert.doesNotMatch(formatStatusDetail(unknownCancelDetail), /pi-factory cancel|pi-factory clear/);
+
+	// 6. Stale/mismatched held_runs entry (wrong attempt_id) -> unavailable, never permission.
+	const staleDetail = readFactoryStatusDetail(reader, published.factory_id, {
+		...daemonBase,
+		held_runs: [{
+			...holdBase,
+			attempt_id: "att-stale-other",
+			kind: "stuck",
+			execution_settlement: "unknown",
+			reason: "stale",
+			cancellation: { intent: "requested", requested_at: cancelAt },
+			clearance_eligible: true,
+		}],
+	});
+	assert.equal(staleDetail.next_action?.kind, "unknown");
+	assert.equal(staleDetail.next_action?.daemon_state, "unavailable");
+	assert.equal(staleDetail.next_action?.command, undefined);
+	assert.doesNotMatch(formatStatusDetail(staleDetail), /pi-factory clear|pi-factory cancel/);
+
+	// 7. Older daemon (running, omits held_runs) -> cannot judge, says restart daemon.
+	const olderDetail = readFactoryStatusDetail(reader, published.factory_id, daemonBase);
+	assert.equal(olderDetail.next_action?.kind, "unknown");
+	assert.equal(olderDetail.next_action?.daemon_state, "older_daemon");
+	assert.match(formatStatusDetail(olderDetail), /cannot be judged.*restart the daemon/i);
+	assert.doesNotMatch(formatStatusDetail(olderDetail), /pi-factory clear|pi-factory cancel/);
+
+	// 8. Daemon starting -> cannot judge.
+	const startingDetail = readFactoryStatusDetail(reader, published.factory_id, { ...daemonBase, starting: true, held_runs: clearDaemon.held_runs });
+	assert.equal(startingDetail.next_action?.kind, "unknown");
+	assert.equal(startingDetail.next_action?.daemon_state, "starting");
+	assert.doesNotMatch(formatStatusDetail(startingDetail), /pi-factory clear|pi-factory cancel/);
+
+	// 9. Daemon down (CLI exit 0, state unchanged, cannot judge, startup advice, drops held_runs).
+	const env = makeEnv(f.root, {
+		HOME: f.home,
+		PI_FACTORY_STATE_DIR: f.root,
+		PI_BOOTSTRAP_STATE_DIR: join(f.home, ".pi", "agent", "bootstrap-sessions"),
+		PI_FACTORY_COORDINATION_DIR: f.root,
+		PI_FACTORY_DAEMON_SOCKET: join(f.root, "absent.sock"),
+	});
+	const before = snapshotStateDir(f.root);
+	const downJsonRes = runCli(["status", published.factory_id, "--json"], env);
+	assert.equal(downJsonRes.status, 0, downJsonRes.stderr);
+	const downJson = JSON.parse(downJsonRes.stdout) as StatusDetailResult;
+	assert.equal(downJson.next_action?.kind, "unknown");
+	assert.equal(downJson.next_action?.daemon_state, "down");
+	assert.equal(downJson.daemon?.held_runs, undefined);
+	assert.ok("last_run" in downJson && "attention" in downJson && "pending_requests" in downJson);
+	const downTextRes = runCli(["status", published.factory_id], env);
+	assert.equal(downTextRes.status, 0, downTextRes.stderr);
+	assert.match(downTextRes.stdout, /cannot be judged while the daemon is down/i);
+	assert.match(downTextRes.stdout, /pi-factory install|systemctl --user|pi-factory serve/);
+	assert.doesNotMatch(downTextRes.stdout, /pi-factory clear|pi-factory cancel|\/factory clear/);
+	assertStateDirUnchanged(f.root, before, "status with held run and daemon down");
+
+	// 10. Pending runnable Direction request wins over stuck clear/cancel, and cancel time shows FIRST!
+	const buildEntry = run.manifest.pane_manifest[0]!;
+	const proc = directionProcess(process.pid);
+	const readiness = {
+		version: 2 as const,
+		task_id: run.task_id,
+		token: run.manifest.token,
+		instance_id: buildEntry.instance_id,
+		session_id: `sess-${buildEntry.instance_id}`,
+		direction_incarnation: "inc-na-1",
+		pid: process.pid,
+		start_time: proc.start,
+		recorded_at: new Date().toISOString(),
+	};
+	atomicJson(readyPath(run.manifest.session_dir, buildEntry.instance_id), readiness);
+	atomicJson(join(run.manifest.session_dir, `${buildEntry.instance_id}.progress.json`), {
+		token: run.manifest.token,
+		state: "working",
+		attempt_id: buildEntry.attempt_id,
+		updated_at: Date.now(),
+		started_at: Date.now(),
+	});
+	const reqDb = openRequestDatabase(statePath);
+	let createdReqId = "";
+	try {
+		inTransaction(reqDb, () => {
+			const created = createRequest(reqDb, {
+				factory_id: published.factory_id,
+				input_id: submitted.input_id,
+				attempt_id: att.attempt_id,
+				task_id: run.task_id,
+				node_id: buildEntry.node_id,
+				node_attempt_id: buildEntry.instance_id,
+				question: "Proceed with fallback?",
+				reason: "Waiting for decision",
+				evidence: ["fact 1"],
+				choices: ["go"],
+			}, {
+				instance_id: buildEntry.instance_id,
+				run_token: run.manifest.token,
+				session_id: readiness.session_id,
+				incarnation: readiness.direction_incarnation,
+				pid: readiness.pid,
+				...proc,
+			});
+			createdReqId = created.request_id;
+		});
+	} finally {
+		reqDb.close();
+	}
+	const respondWinsDetail = readFactoryStatusDetail(reader, published.factory_id, clearDaemon);
+	assert.equal(respondWinsDetail.next_action?.kind, "respond", JSON.stringify({
+		next_action: respondWinsDetail.next_action,
+		pending_requests: respondWinsDetail.pending_requests.length,
+		request_errors: respondWinsDetail.request_errors,
+		attention: respondWinsDetail.attention?.items,
+	}, null, 2));
+	assert.equal(respondWinsDetail.next_action?.command, `pi-factory respond ${published.factory_id} ${createdReqId}`);
+	assert.equal(respondWinsDetail.next_action?.cancel_requested?.at, cancelAt);
+	const respondText = formatStatusDetail(respondWinsDetail);
+	const rCancelPos = respondText.indexOf(`Cancel requested at ${cancelAt}`);
+	const rCmdPos = respondText.indexOf(`Respond: pi-factory respond ${published.factory_id} ${createdReqId}`);
+	assert.ok(rCancelPos >= 0 && rCmdPos > rCancelPos, respondText);
+	assert.doesNotMatch(respondText, /pi-factory clear|pi-factory cancel/);
+	// Respond command appears once (not duplicated).
+	assert.equal(respondText.split(`pi-factory respond ${published.factory_id} ${createdReqId}`).length - 1, 1, respondText);
+	// Existing respondCommand metadata on attention item is preserved!
+	const reqAttn = respondWinsDetail.attention?.items.find(i => i.requestId === createdReqId);
+	assert.equal(reqAttn?.respondCommand, `pi-factory respond ${published.factory_id} ${createdReqId}`);
+});
+
+test("next_action picks eligible retry over cancel/clear and rewrites terminal hints without affecting Pi-managed factories", { timeout: 90_000 }, async t => {
+	const f = serviceFixture(t, ["builder"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(statePath, f.service, {
+		coordinationPath,
+		atLaunchCommit: phase => {
+			if (phase === "release_before_commit") {
+				throw new Error("launch-boom-na-retry");
+			}
+		},
+	});
+	const draft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Retry precedence test",
+		agents: [{ node_id: "build", persona: "builder", sub_task: "Work" }],
+	};
+	const published = ops({ action: "publish", name: "retry-na-fac", draft, sessionModel });
+	const auth = createManagerAuthority({ pi_session_id: "sess-retry-na", pid: process.pid });
+	t.after(() => revokeManagerAuthority(auth));
+	ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+	const submitted = ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "ret-1", brief: "brief" });
+	await assert.rejects(() => ops({ action: "launch", factory_id: published.factory_id, authority: auth }), /launch-boom-na-retry/);
+	const failedAtt = ops({ action: "inspect", factory_id: published.factory_id }).attempts.find(a => a.input_id === submitted.input_id)!;
+	const dir = join(f.cwd, ".pi", "agent-sessions", failedAtt.task_id);
+	for (const name of readdirSync(dir).filter(n => n.endsWith(".ready.json"))) {
+		const p = join(dir, name);
+		writeFileSync(p, JSON.stringify({ ...readJson<Record<string, unknown>>(p), pid: 999999803 }));
+	}
+	const settled = await ops({ action: "settle_run", factory_id: published.factory_id, authority: auth });
+	assert.equal(settled.proven_not_released, true);
+	{
+		const dmDb = new DatabaseSync(statePath);
+		const dmRow = buildDaemonMemberRow({ factory_id: published.factory_id, added_at: new Date().toISOString() });
+		dmDb.prepare("INSERT INTO factory_daemon_members (factory_id, added_at, record_digest) VALUES (?, ?, ?)").run(dmRow.factory_id, dmRow.added_at, dmRow.record_digest);
+		dmDb.close();
+	}
+	const reader = createViewerReader({ statePath, coordinationPath, blockedPaths: [f.cwd, f.root, f.home] });
+	const daemon = {
+		running: true,
+		socket_path: join(f.root, "daemon.sock"),
+		pid: process.pid + 600,
+		manager_pid: process.pid,
+		held_runs: [{
+			factory_id: published.factory_id,
+			factory_name: "retry-na-fac",
+			input_id: submitted.input_id,
+			attempt_id: failedAtt.attempt_id,
+			task_id: failedAtt.task_id,
+			state: "proven_not_released",
+			release_authorized: false,
+			kind: "proven_non_release" as const,
+			execution_settlement: "unknown" as const,
+			reason: "attempt is durably fenced from release",
+			cancellation: { intent: "none" as const },
+			clearance_eligible: true,
+			retry_eligible: true,
+		}],
+	};
+	const detail = readFactoryStatusDetail(reader, published.factory_id, daemon);
+	const expectedRetry = `pi-factory retry ${published.factory_id} ${submitted.input_id} ${failedAtt.attempt_id}`;
+	assert.equal(detail.next_action?.kind, "retry");
+	assert.equal(detail.next_action?.command, expectedRetry);
+	// Existing retryCommand metadata preserved!
+	const retryAttn = detail.attention?.items.find(i => i.attemptId === failedAtt.attempt_id && i.retryCommand);
+	assert.equal(retryAttn?.retryCommand, expectedRetry);
+	const text = formatStatusDetail(detail);
+	assert.match(text, /Action needed \(1\)/);
+	assert.equal(text.split(expectedRetry).length - 1, 1, `retry command must appear once:\n${text}`);
+	assert.doesNotMatch(text, /pi-factory cancel|pi-factory clear|\/factory clear|\/factory settle/);
+});
+
+test("classifyDaemonHeldRun handles healthy agent/command/delegate runs, normal launch, foreign problems, real unknowns, failed_before_release hints, cancelling, and clear eligibility from real Inspection data", { timeout: 90_000 }, async t => {
+	const f = serviceFixture(t, ["builder"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	let failBeforeRelease = false;
+	const ops = factoryOperations(statePath, f.service, {
+		coordinationPath,
+		atLaunchCommit: phase => {
+			if (failBeforeRelease && phase === "release_before_commit") {
+				throw new Error("launch-boom-classifier");
+			}
+		},
+	});
+	const blockedPaths = [f.cwd, f.root, f.home];
+	const auth = createManagerAuthority({ pi_session_id: "sess-classify", pid: process.pid });
+	t.after(() => revokeManagerAuthority(auth));
+	const reader = createViewerReader({ statePath, coordinationPath, blockedPaths });
+	const daemonBase = { running: true, socket_path: join(f.root, "daemon.sock"), pid: process.pid + 700, manager_pid: process.pid };
+
+	const published = ops({
+		action: "publish",
+		name: "classify-fac",
+		draft: {
+			project_cwd: f.cwd,
+			topology: "graph",
+			task: "Classifier test",
+			agents: [{ node_id: "build", persona: "builder", sub_task: "Build" }],
+		},
+		sessionModel,
+	});
+	ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+	const submitted = ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "cls-1", brief: "Run work" });
+	const run = await ops({ action: "launch", factory_id: published.factory_id, authority: auth });
+	const buildEntry = run.manifest.pane_manifest[0]!;
+	const proc = directionProcess(process.pid);
+	atomicJson(readyPath(run.manifest.session_dir, buildEntry.instance_id), {
+		version: 2 as const,
+		task_id: run.task_id,
+		token: run.manifest.token,
+		instance_id: buildEntry.instance_id,
+		session_id: `sess-${buildEntry.instance_id}`,
+		direction_incarnation: "inc-cls-1",
+		pid: process.pid,
+		start_time: proc.start,
+		recorded_at: new Date().toISOString(),
+	});
+	atomicJson(join(run.manifest.session_dir, `${buildEntry.instance_id}.progress.json`), {
+		token: run.manifest.token,
+		state: "working",
+		attempt_id: buildEntry.attempt_id,
+		updated_at: Date.now(),
+		started_at: Date.now(),
+	});
+
+	// 1. Healthy running agent run (real Inspection -> classifyDaemonHeldRun).
+	const agentInspection = ops({ action: "inspect", factory_id: published.factory_id });
+	const agentHeld = classifyDaemonHeldRun(agentInspection, blockedPaths);
+	assert.ok(agentHeld);
+	assert.equal(agentHeld.kind, "healthy", JSON.stringify(agentHeld));
+	assert.equal(agentHeld.execution_settlement, "unsettled");
+	const agentDetail = readFactoryStatusDetail(reader, published.factory_id, { ...daemonBase, held_runs: [agentHeld] });
+	assert.equal(agentDetail.next_action, undefined);
+	assert.doesNotMatch(formatStatusDetail(agentDetail), /Action needed|pi-factory cancel|pi-factory clear/);
+
+	// 2. Healthy running command and delegate runs (live local execution, and delegate pending_start with live runner).
+	const baseSettlementInput = {
+		manifestStatus: "applied",
+		sessionDirRemoved: false,
+		cancel: {},
+		agents: [{ node_id: "build", resource: "planned", execution: "running", state: "working", ownership_status: "admitted" as const, process_state: "alive" as const }],
+		outcome: { state: "incomplete" as const, terminal: false },
+		pending: [],
+		workerErrors: [],
+		deliveryErrors: [],
+	};
+	const withSettlement = (settlement: ReturnType<typeof observeSettlement>, extra?: { viewUncertainty?: string[]; attemptUncertainty?: string[]; clearance?: { eligible: boolean; reason: string; evidence_problems: string[] }; runWorkerErrors?: string[] }) => {
+		const hold = agentInspection.capacity.blocking_hold!;
+		return {
+			...agentInspection,
+			uncertainty: extra?.viewUncertainty ?? agentInspection.uncertainty,
+			attempts: agentInspection.attempts.map(att => att.attempt_id !== hold.attempt_id ? att : {
+				...att,
+				uncertainty: extra?.attemptUncertainty,
+				...(extra?.runWorkerErrors && att.run ? { run: { ...att.run, worker_errors: extra.runWorkerErrors } } : {}),
+				settlement: { ...settlement, capacity_release: "held" as const },
+				...(extra?.clearance && att.clearance_eligibility ? {
+					clearance_eligibility: {
+						...att.clearance_eligibility,
+						eligible: extra.clearance.eligible,
+						reason: extra.clearance.reason,
+						evidence_problems: extra.clearance.evidence_problems,
+					},
+				} : {}),
+			}),
+		};
+	};
+	for (const [label, localObs] of [
+		["live command", [{ label: "cmd", state: "live" as const }]],
+		["live delegate", [{ label: "del", state: "live" as const }]],
+		["pending_start delegate", [{ label: "del", state: "unknown" as const, pending_start: true as const }]],
+	] as const) {
+		const settlement = observeSettlement({ ...baseSettlementInput, localExecution: localObs });
+		assert.equal(settlement.execution_settlement.state, "unknown", label);
+		assert.equal(settlement.local_execution_active_only, true, label);
+		const held = classifyDaemonHeldRun(withSettlement(settlement), blockedPaths)!;
+		assert.equal(held.kind, "healthy", `${label}: ${JSON.stringify(held)}`);
+		const detail = readFactoryStatusDetail(reader, published.factory_id, { ...daemonBase, held_runs: [held] });
+		assert.equal(detail.next_action, undefined, label);
+		assert.doesNotMatch(formatStatusDetail(detail), /Action needed|pi-factory cancel|pi-factory clear/, label);
+	}
+
+	// 3. Real unknowns remain stuck (never masked as healthy).
+	const workerErrSettlement = observeSettlement({ ...baseSettlementInput, localExecution: [{ label: "del", state: "live" }], workerErrors: ["worker exploded"] });
+	assert.equal(workerErrSettlement.local_execution_active_only, undefined);
+	const workerErrHeld = classifyDaemonHeldRun(withSettlement(workerErrSettlement, { runWorkerErrors: ["worker exploded"] }), blockedPaths)!;
+	assert.equal(workerErrHeld.kind, "stuck");
+	assert.match(workerErrHeld.reason, /worker exploded/);
+
+	const detachedSettlement = observeSettlement({
+		...baseSettlementInput,
+		localExecution: [{ label: "del", state: "live" }],
+		agents: [{ ...baseSettlementInput.agents[0]!, detached_without_outcome: true }],
+	});
+	assert.equal(detachedSettlement.local_execution_active_only, undefined);
+	assert.equal(classifyDaemonHeldRun(withSettlement(detachedSettlement), blockedPaths)?.kind, "stuck");
+
+	const corruptHandleSettlement = observeSettlement({ ...baseSettlementInput, localExecution: [{ label: "del", state: "unknown" }] });
+	assert.equal(corruptHandleSettlement.local_execution_active_only, undefined);
+	assert.equal(classifyDaemonHeldRun(withSettlement(corruptHandleSettlement), blockedPaths)?.kind, "stuck");
+
+	const unreadableHeld = classifyDaemonHeldRun(withSettlement({
+		evidence_unreadable: true,
+		cancellation: { intent: "unknown", error: "unreadable" },
+		resource_closure: { state: "unknown", recorded_closed: [], not_recorded_closed: [] },
+		execution_settlement: { state: "unknown", reason: "settlement evidence is unreadable" },
+		outcome: "incomplete",
+		resume_risk: ["del has surviving local execution processes"],
+		attention: [],
+	}), blockedPaths)!;
+	assert.equal(unreadableHeld.kind, "stuck");
+	assert.match(unreadableHeld.reason, /unreadable/);
+
+	// 4. Another factory's checkout problem does not mark a healthy run stuck or suggest cancel.
+	const foreignProblemHeld = classifyDaemonHeldRun(withSettlement(
+		observeSettlement(baseSettlementInput),
+		{
+			viewUncertainty: ["Orphaned coordination managed_run record(s) for checkout other-fac"],
+			attemptUncertainty: [],
+			clearance: { eligible: false, reason: "run is still working", evidence_problems: [] },
+		},
+	), blockedPaths)!;
+	assert.equal(foreignProblemHeld.kind, "healthy", JSON.stringify(foreignProblemHeld));
+	assert.equal(readFactoryStatusDetail(reader, published.factory_id, { ...daemonBase, held_runs: [foreignProblemHeld] }).next_action, undefined);
+
+	// 5. Already-settled run blocked only by uncertainty never suggests cancel.
+	const settledBlocked = observeSettlement({
+		...baseSettlementInput,
+		agents: [{ node_id: "build", resource: "closed", execution: "succeeded", state: "done", process_state: "exited" }],
+		outcome: { state: "succeeded", terminal: true },
+	});
+	const settledBlockedHeld = classifyDaemonHeldRun(withSettlement(settledBlocked, {
+		clearance: { eligible: false, reason: "blocked by checkout conflict", evidence_problems: ["foreign checkout conflict"] },
+	}), blockedPaths)!;
+	assert.equal(settledBlockedHeld.kind, "stuck");
+	assert.equal(settledBlockedHeld.execution_settlement, "settled");
+	const settledBlockedDetail = readFactoryStatusDetail(reader, published.factory_id, { ...daemonBase, held_runs: [settledBlockedHeld] });
+	assert.equal(settledBlockedDetail.next_action?.kind, "wait");
+	assert.doesNotMatch(formatStatusDetail(settledBlockedDetail), /pi-factory cancel|pi-factory clear/);
+
+	// 6. Normal launch in progress (!release_authorized, state "reserved", settlement undefined) is healthy.
+	const hold = agentInspection.capacity.blocking_hold!;
+	const launchingInspection = {
+		...agentInspection,
+		capacity: {
+			...agentInspection.capacity,
+			blocking_hold: { ...hold, state: "reserved" as const, release_authorized: false },
+		},
+		attempts: agentInspection.attempts.map(att => att.attempt_id !== hold.attempt_id ? att : {
+			...att,
+			state: "reserved",
+			release_authorized: false,
+			uncertainty: undefined,
+			settlement: undefined,
+			clearance_eligibility: att.clearance_eligibility
+				? { ...att.clearance_eligibility, eligible: false, evidence_problems: [] }
+				: undefined,
+		}),
+	};
+	const launchingHeld = classifyDaemonHeldRun(launchingInspection, blockedPaths)!;
+	assert.equal(launchingHeld.kind, "healthy", JSON.stringify(launchingHeld));
+	assert.equal(launchingHeld.reason, "launch is in progress");
+	assert.equal(readFactoryStatusDetail(reader, published.factory_id, { ...daemonBase, held_runs: [launchingHeld] }).next_action, undefined);
+
+	// 7. Cancelled but unsettled run -> kind "cancelling", cancel time before wait, no second cancel.
+	const cancelAt = "2027-01-01T14:00:00.000Z";
+	const cancellingSettlement = observeSettlement({
+		...baseSettlementInput,
+		cancel: { record: { reason: "operator cancelled", requested_at: cancelAt } },
+		agents: [{ ...baseSettlementInput.agents[0]!, cancelling: true }],
+	});
+	const cancellingHeld = classifyDaemonHeldRun(withSettlement(cancellingSettlement, {
+		clearance: { eligible: false, reason: "build is still cancelling", evidence_problems: [] },
+	}), blockedPaths)!;
+	assert.equal(cancellingHeld.kind, "cancelling");
+	assert.equal(cancellingHeld.cancellation.intent, "requested");
+	assert.equal(cancellingHeld.cancellation.requested_at, cancelAt);
+	const cancellingDetail = readFactoryStatusDetail(reader, published.factory_id, { ...daemonBase, held_runs: [cancellingHeld] });
+	assert.equal(cancellingDetail.next_action?.kind, "wait");
+	assert.match(formatStatusDetail(cancellingDetail), new RegExp(`Cancel requested at ${cancelAt}[\\s\\S]*Waiting:`));
+	assert.doesNotMatch(formatStatusDetail(cancellingDetail), /pi-factory cancel|pi-factory clear/);
+
+	// 8. Eligible vs ineligible released holds with unknown liveness.
+	const unknownLive = observeSettlement({
+		...baseSettlementInput,
+		cancel: { record: { reason: "stop", requested_at: cancelAt } },
+		agents: [{ node_id: "build", resource: "planned", execution: "needs_attention", state: "error", process_state: "unknown" }],
+		outcome: { state: "needs_attention", terminal: false },
+	});
+	const eligibleHeld = classifyDaemonHeldRun(withSettlement(unknownLive, {
+		clearance: { eligible: true, reason: "operator clearance is available", evidence_problems: [] },
+	}), blockedPaths)!;
+	assert.equal(eligibleHeld.kind, "stuck");
+	assert.equal(eligibleHeld.clearance_eligible, true);
+	const eligibleDetail = readFactoryStatusDetail(reader, published.factory_id, { ...daemonBase, held_runs: [eligibleHeld] });
+	assert.equal(eligibleDetail.next_action?.kind, "clear");
+	assert.equal(eligibleDetail.next_action?.command, `pi-factory clear ${published.factory_id}`);
+
+	const ineligibleHeld = classifyDaemonHeldRun(withSettlement(unknownLive, {
+		clearance: { eligible: false, reason: "waiting for evidence", evidence_problems: [] },
+	}), blockedPaths)!;
+	const ineligibleDetail = readFactoryStatusDetail(reader, published.factory_id, { ...daemonBase, held_runs: [ineligibleHeld] });
+	assert.equal(ineligibleDetail.next_action?.kind, "wait");
+	assert.doesNotMatch(formatStatusDetail(ineligibleDetail), /pi-factory clear|pi-factory cancel/);
+
+	// 9. Unreported reserved hold does not advise restarting the daemon.
+	const f2 = serviceFixture(t, ["builder"]);
+	const state2 = join(f2.root, "factories.sqlite");
+	const coord2 = join(f2.root, "factory-coordination.sqlite");
+	const ops2 = factoryOperations(state2, f2.service, {
+		coordinationPath: coord2,
+		atLaunchCommit: phase => {
+			if (failBeforeRelease && phase === "release_before_commit") {
+				throw new Error("launch-boom-unproven");
+			}
+		},
+	});
+	const pub2 = ops2({
+		action: "publish",
+		name: "unproven-fac",
+		draft: {
+			project_cwd: f2.cwd,
+			topology: "graph",
+			task: "Unproven test",
+			agents: [{ node_id: "build", persona: "builder", sub_task: "Work" }],
+		},
+		sessionModel,
+	});
+	const auth2 = createManagerAuthority({ pi_session_id: "sess-unproven", pid: process.pid });
+	t.after(() => revokeManagerAuthority(auth2));
+	ops2({ action: "resume", factory_id: pub2.factory_id, authority: auth2 });
+	ops2({ action: "submit", factory_id: pub2.factory_id, authority: auth2, reference: "up-1", brief: "brief" });
+	failBeforeRelease = true;
+	await assert.rejects(() => ops2({ action: "launch", factory_id: pub2.factory_id, authority: auth2 }), /launch-boom-unproven/);
+	{
+		const dmDb = new DatabaseSync(state2);
+		const dmRow = buildDaemonMemberRow({ factory_id: pub2.factory_id, added_at: new Date().toISOString() });
+		dmDb.prepare("INSERT INTO factory_daemon_members (factory_id, added_at, record_digest) VALUES (?, ?, ?)").run(dmRow.factory_id, dmRow.added_at, dmRow.record_digest);
+		dmDb.close();
+	}
+	const fbrInspection = ops2({ action: "inspect", factory_id: pub2.factory_id });
+	const fbrHeld = classifyDaemonHeldRun(fbrInspection, [f2.cwd, f2.root, f2.home])!;
+	assert.equal(fbrHeld.kind, "unproven_non_release", JSON.stringify(fbrHeld));
+	const reader2 = createViewerReader({ statePath: state2, coordinationPath: coord2, blockedPaths: [f2.cwd, f2.root, f2.home] });
+	const fbrDaemon = { running: true, socket_path: join(f2.root, "daemon.sock"), pid: process.pid + 800, manager_pid: process.pid, held_runs: [fbrHeld] };
+	const fbrDetail = readFactoryStatusDetail(reader2, pub2.factory_id, fbrDaemon);
+	assert.equal(fbrDetail.next_action?.kind, "wait");
+	const fbrText = formatStatusDetail(fbrDetail);
+	assert.doesNotMatch(fbrDetail.next_action?.reason ?? "", /\/factory\s+(settle|retry|takeover|discard|resume|clear)\b/i);
+	assert.doesNotMatch(fbrDetail.daemon?.held_runs?.[0]?.reason ?? "", /\/factory\s+(settle|retry|takeover|discard|resume|clear)\b/i);
+	assert.doesNotMatch(fbrDetail.daemon?.held_runs?.[0]?.retry_reason ?? "", /\/factory\s+(settle|retry|takeover|discard|resume|clear)\b/i);
+	assert.doesNotMatch(fbrText, /\/factory\s+(settle|retry|takeover|discard|resume|clear)\b/i);
+
+	// 10. Stopped pending-restart hint rewrites /factory resume and /factory discard for daemon-managed factories.
+	const resumeRewriteHeld = {
+		...fbrHeld,
+		kind: "proven_non_release" as const,
+		reason: `Restart 1/2 pending; factory is stopped and will launch after /factory resume ${pub2.factory_id}; call off with /factory discard ${pub2.factory_id} ${submitted.input_id}`,
+		retry_reason: undefined,
+	};
+	const resumeRewriteDetail = readFactoryStatusDetail(reader2, pub2.factory_id, { ...fbrDaemon, held_runs: [resumeRewriteHeld] });
+	assert.doesNotMatch(resumeRewriteDetail.next_action?.reason ?? "", /\/factory\s+(resume|discard)\b/i);
+	assert.match(resumeRewriteDetail.next_action?.reason ?? "", new RegExp(`pi-factory resume ${pub2.factory_id}`));
+	assert.match(resumeRewriteDetail.next_action?.reason ?? "", new RegExp(`pi-factory discard ${pub2.factory_id}`));
+	assert.doesNotMatch(resumeRewriteDetail.daemon?.held_runs?.[0]?.reason ?? "", /\/factory\s+(resume|discard)\b/i);
+	assert.match(resumeRewriteDetail.daemon?.held_runs?.[0]?.reason ?? "", new RegExp(`pi-factory resume ${pub2.factory_id}`));
+	assert.match(resumeRewriteDetail.daemon?.held_runs?.[0]?.reason ?? "", new RegExp(`pi-factory discard ${pub2.factory_id}`));
+
+	// 11. Unreported reserved launch avoids advising a daemon restart.
+	{
+		const resDb = new DatabaseSync(state2);
+		const row = resDb.prepare("SELECT * FROM factory_attempts WHERE factory_id = ? LIMIT 1").get(pub2.factory_id) as unknown as StoredAttempt;
+		const holdRow = resDb.prepare("SELECT * FROM factory_holds WHERE factory_id = ?").get(pub2.factory_id) as unknown as StoredFactoryHold;
+		const updatedAtt = buildAttemptRow({
+			attempt_id: row.attempt_id,
+			factory_id: row.factory_id,
+			input_id: row.input_id,
+			bound_version: row.bound_version,
+			request_id: row.request_id,
+			task_id: row.task_id,
+			canonical_checkout: row.canonical_checkout,
+			checkout_key: row.checkout_key,
+			state: "reserved",
+			release_authorized: 0,
+			release_authorized_at: null,
+			release_token_digest: row.release_token_digest,
+			release_nonce_digest: row.release_nonce_digest,
+			error: null,
+			created_at: row.created_at,
+			updated_at: row.updated_at,
+		});
+		const updatedHold = buildFactoryHoldRow({
+			factory_id: holdRow.factory_id,
+			attempt_id: holdRow.attempt_id,
+			input_id: holdRow.input_id,
+			request_id: holdRow.request_id,
+			task_id: holdRow.task_id,
+			state: "reserved",
+			held_at: holdRow.held_at,
+			updated_at: holdRow.updated_at,
+		});
+		resDb.prepare("UPDATE factory_attempts SET state = ?, error = ?, record_digest = ? WHERE attempt_id = ?").run(updatedAtt.state, updatedAtt.error, updatedAtt.record_digest, row.attempt_id);
+		resDb.prepare("UPDATE factory_holds SET state = ?, record_digest = ? WHERE factory_id = ?").run(updatedHold.state, updatedHold.record_digest, pub2.factory_id);
+		resDb.close();
+		const coordDb = new DatabaseSync(coord2);
+		const chRow = coordDb.prepare("SELECT * FROM checkout_holds WHERE factory_id = ?").get(pub2.factory_id) as unknown as StoredCheckoutHold;
+		const updatedCh = buildCheckoutHoldRow({
+			checkout_key: chRow.checkout_key,
+			canonical_checkout: chRow.canonical_checkout,
+			factory_id: chRow.factory_id,
+			factory_name: chRow.factory_name,
+			factory_db_path: chRow.factory_db_path,
+			attempt_id: chRow.attempt_id,
+			input_id: chRow.input_id,
+			request_id: chRow.request_id,
+			task_id: chRow.task_id,
+			state: "reserved",
+			held_at: chRow.held_at,
+			updated_at: chRow.updated_at,
+		});
+		coordDb.prepare("UPDATE checkout_holds SET state = ?, record_digest = ? WHERE factory_id = ?").run(updatedCh.state, updatedCh.record_digest, pub2.factory_id);
+		coordDb.close();
+	}
+	const resDetail = readFactoryStatusDetail(reader2, pub2.factory_id, { ...fbrDaemon, held_runs: [] });
+	assert.equal(resDetail.next_action?.kind, "unknown");
+	assert.match(resDetail.next_action?.reason ?? "", /launch is in progress.*wait for the next pass/i);
+	assert.doesNotMatch(resDetail.next_action?.reason ?? "", /restart the daemon/i);
 });

@@ -7,6 +7,8 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { clipGraphText } from "./graph-view.ts";
+import { formatStatusDetail, formatStatusList, monitorDetail, monitorList } from "../factory/status-view.ts";
+import { CLEAR_SAFETY_REMINDER, type StatusDetailResult, type StatusListResult } from "../factory/status.ts";
 import { createManagerAuthority, factoryOperations, revokeManagerAuthority, type ClearanceDecision } from "../factory/operations.ts";
 import { buildInputRow } from "./factory-records.ts";
 import { createRequest, directionProcess, inTransaction, openRequestDatabase } from "./factory-requests.ts";
@@ -14,7 +16,7 @@ import type { GenerateRequest } from "./lifecycle.ts";
 import { claimOutcome } from "./cancellation.ts";
 import { claimHandoff, offerHandoff } from "./handoff.ts";
 import { finalizeReview, reserveRevision, reviewLoopFor, revisionExhaustionReason } from "./review-loop.ts";
-import { atomicJson, completionRecord, readJson, readyPath, resultPath, type WorkerConfig } from "./session-store.ts";
+import { atomicJson, completionRecord, dispositionPath, dispositionRecord, readJson, readyPath, resultPath, type WorkerConfig } from "./session-store.ts";
 import { serviceFixture } from "./test-support/chain-fixture.ts";
 import { assertStateDirUnchanged, snapshotStateDir } from "./test-support/factory-viewer-fixture.ts";
 
@@ -1327,6 +1329,317 @@ test("pi-factory monitor shows exhausted review loop as needs you without uncert
 	assert.doesNotMatch(afterDetail, /Evidence: uncertain|Uncertainty:|DAMAGED EVIDENCE/i);
 	assert.doesNotMatch(afterDetail, /Respond:|pi-factory respond/i);
 	assert.match(afterDetail.replace(/\s+/g, " "), /review needs you:.*no pending request.*\/factory requests/i);
+});
+
+test("monitor shows recorded error once beside failed node after review-loop cancel and shows real damage detail", { timeout: 90_000 }, async t => {
+	const f = serviceFixture(t, ["builder", "reviewer"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(statePath, f.service, { coordinationPath });
+	const draft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Monitor node error diagnostics",
+		agents: [
+			{ node_id: "build", persona: "builder", sub_task: "Build" },
+			{
+				node_id: "review",
+				persona: "reviewer",
+				sub_task: "Review",
+				depends_on: ["build"],
+				decision: { field: "verdict", approve: "approve", reject: "reject", on_reject: "build", max_revisions: 1, on_exhausted: "needs_attention" },
+			},
+		],
+	};
+	const published = ops({ action: "publish", name: "mon-diag", draft, sessionModel });
+	const auth = createManagerAuthority({ pi_session_id: "sess-mon-diag" });
+	ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+	ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "mon-diag-1", brief: "Show error" });
+	const run = await ops({ action: "launch", factory_id: published.factory_id, authority: auth });
+	const buildEntry = run.manifest.pane_manifest.find(e => e.node_id === "build")!;
+	writeFileSync(join(run.manifest.session_dir, `${buildEntry.instance_id}.error.json`), JSON.stringify({ error: "\u001b[31mModel endpoint offline\nretrying\u0007" }), "utf8");
+	await ops({
+		action: "cancel_run",
+		factory_id: published.factory_id,
+		input_id: run.input_id,
+		attempt_id: run.attempt_id,
+		task_id: run.task_id,
+		authority: auth,
+		confirm: async () => true,
+	});
+	revokeManagerAuthority(auth);
+
+	const env = makeEnv(f.root);
+	env.HOME = f.home;
+	env.PI_BOOTSTRAP_STATE_DIR = join(f.home, ".pi", "agent", "bootstrap-sessions");
+	env.PI_FACTORY_STATE_DIR = f.root;
+	env.PI_FACTORY_COORDINATION_DIR = f.root;
+	env.PI_FACTORY_DAEMON_SOCKET = join(f.root, "absent.sock");
+
+	const monitorFrame = (width = 120, rows = 30) => {
+		const res = runInPty(["monitor", "mon-diag", "--interval", "0.1"], env, 0.1, width, rows);
+		assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+		assertPtyRestored(res.stdout);
+		const frame = firstScreenFrame(res.stdout);
+		assertLinesFit(frame, width);
+		return frame;
+	};
+
+	const snapBefore = snapshotStateDir(f.root);
+	const frame = monitorFrame(120, 30);
+	assertStateDirUnchanged(f.root, snapBefore, "monitor must be read-only");
+	const flat = frame.replace(/\s+/g, " ");
+	assert.equal(flat.split("Model endpoint offline").length - 1, 1, frame);
+	assert.match(flat, /\(recorded error, unconfirmed\)/);
+	assert.doesNotMatch(flat, /Damaged evidence:/);
+	assert.doesNotMatch(flat, /Uncertainty: Node build:/);
+
+	// Tight height keeps the high-priority diagnostic row visible.
+	const tight = monitorFrame(100, 14).replace(/\s+/g, " ");
+	assert.match(tight, /Model endpoint offline/);
+
+	// Truly damaged result file reports specific cause in monitor.
+	writeFileSync(resultPath(run.manifest.session_dir, `${buildEntry.instance_id}.1`), "{bad-json", "utf8");
+	const dmgFrame = monitorFrame(120, 30).replace(/\s+/g, " ");
+	assert.match(dmgFrame, /Damaged evidence: malformed node result/i);
+	assert.doesNotMatch(dmgFrame, /Uncertainty: Node build:/);
+});
+
+test("monitor shows needs_attention disposition error once as unconfirmed and exited worker reason once without error file", { timeout: 90_000 }, async t => {
+	// 1. Review-loop needs_attention disposition + legacy .error.json
+	{
+		const f = serviceFixture(t, ["builder", "reviewer"]);
+		const statePath = join(f.root, "factories.sqlite");
+		const coordinationPath = join(f.root, "factory-coordination.sqlite");
+		const ops = factoryOperations(statePath, f.service, { coordinationPath });
+		const draft: GenerateRequest = {
+			project_cwd: f.cwd,
+			topology: "graph",
+			task: "Monitor needs_attention disposition error",
+			agents: [
+				{ node_id: "build", persona: "builder", sub_task: "Build" },
+				{
+					node_id: "review",
+					persona: "reviewer",
+					sub_task: "Review",
+					depends_on: ["build"],
+					decision: { field: "verdict", approve: "approve", reject: "reject", on_reject: "build", max_revisions: 1, on_exhausted: "needs_attention" },
+				},
+			],
+		};
+		const published = ops({ action: "publish", name: "mon-na-err", draft, sessionModel });
+		const auth = createManagerAuthority({ pi_session_id: "sess-mon-na" });
+		ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+		ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "mna-1", brief: "Show disposition error" });
+		const run = await ops({ action: "launch", factory_id: published.factory_id, authority: auth });
+		revokeManagerAuthority(auth);
+
+		const buildEntry = run.manifest.pane_manifest.find(e => e.node_id === "build")!;
+		const attempt1Key = `${buildEntry.instance_id}.1`;
+		const dispReason = "Handoff rejected from review: bad digest";
+		atomicJson(dispositionPath(run.manifest.session_dir, attempt1Key), dispositionRecord(
+			{ ...buildEntry, attempt_id: attempt1Key, task_id: run.task_id },
+			"needs_attention",
+			dispReason,
+			[{ node_id: "build", state: "needs_attention", reason: dispReason }],
+			new Date().toISOString(),
+		));
+		atomicJson(join(run.manifest.session_dir, `${buildEntry.instance_id}.error.json`), {
+			error: "Handoff validation failed",
+		});
+
+		const env = makeEnv(f.root);
+		env.HOME = f.home;
+		env.PI_BOOTSTRAP_STATE_DIR = join(f.home, ".pi", "agent", "bootstrap-sessions");
+		env.PI_FACTORY_STATE_DIR = f.root;
+		env.PI_FACTORY_COORDINATION_DIR = f.root;
+		env.PI_FACTORY_DAEMON_SOCKET = join(f.root, "absent.sock");
+
+		const res = runInPty(["monitor", "mon-na-err", "--interval", "0.1"], env, 0.1, 120, 30);
+		assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+		assertPtyRestored(res.stdout);
+		const frame = firstScreenFrame(res.stdout);
+		assertLinesFit(frame, 120);
+		const flat = frame.replace(/\s+/g, " ");
+		assert.equal(flat.split(dispReason).length - 1, 1, frame);
+		assert.equal(flat.split("Handoff validation failed").length - 1, 1, frame);
+		assert.match(flat, /Handoff rejected from review: bad digest; Handoff validation failed \(recorded error, unconfirmed\)/);
+		assert.doesNotMatch(flat, /Uncertainty: Node build:/);
+	}
+
+	// 2. Exited worker with NO error file and NO disposition
+	{
+		const f = serviceFixture(t, ["builder"]);
+		const statePath = join(f.root, "factories.sqlite");
+		const coordinationPath = join(f.root, "factory-coordination.sqlite");
+		const ops = factoryOperations(statePath, f.service, { coordinationPath });
+		const draft: GenerateRequest = {
+			project_cwd: f.cwd,
+			topology: "graph",
+			task: "Monitor exited worker without error file",
+			agents: [{ node_id: "build", persona: "builder", sub_task: "Build" }],
+		};
+		const published = ops({ action: "publish", name: "mon-exit-no-err", draft, sessionModel });
+		const auth = createManagerAuthority({ pi_session_id: "sess-mon-exit" });
+		ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+		ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "mene-1", brief: "Worker exits" });
+		const run = await ops({ action: "launch", factory_id: published.factory_id, authority: auth });
+		revokeManagerAuthority(auth);
+
+		const buildEntry = run.manifest.pane_manifest[0]!;
+		const proc = directionProcess(process.pid);
+		atomicJson(readyPath(run.manifest.session_dir, buildEntry.instance_id), {
+			version: 2 as const,
+			task_id: run.task_id,
+			token: run.manifest.token,
+			instance_id: buildEntry.instance_id,
+			session_id: `sess-${buildEntry.instance_id}`,
+			direction_incarnation: "inc-mon-exit-1",
+			pid: 999999800,
+			start_time: proc.start,
+			recorded_at: new Date().toISOString(),
+		});
+
+		const env = makeEnv(f.root);
+		env.HOME = f.home;
+		env.PI_BOOTSTRAP_STATE_DIR = join(f.home, ".pi", "agent", "bootstrap-sessions");
+		env.PI_FACTORY_STATE_DIR = f.root;
+		env.PI_FACTORY_COORDINATION_DIR = f.root;
+		env.PI_FACTORY_DAEMON_SOCKET = join(f.root, "absent.sock");
+
+		const res = runInPty(["monitor", "mon-exit-no-err", "--interval", "0.1"], env, 0.1, 120, 30);
+		assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+		assertPtyRestored(res.stdout);
+		const frame = firstScreenFrame(res.stdout);
+		assertLinesFit(frame, 120);
+		const flat = frame.replace(/\s+/g, " ");
+		const reason = "The worker exited without a verified result.";
+		assert.equal(flat.split(reason).length - 1, 1, frame);
+		assert.doesNotMatch(flat, /Uncertainty: Node build:/);
+	}
+});
+
+test("monitor keeps clear command paired atomically with its safety reminder across truncation and narrow panes", () => {
+	const factoryId = "11111111-2222-4333-8444-555555555555";
+	const cancelAt = "2027-01-01T12:34:56.000Z";
+	const clearCmd = `pi-factory clear ${factoryId}`;
+	const nextAction = {
+		kind: "clear" as const,
+		command: clearCmd,
+		safety_reminder: CLEAR_SAFETY_REMINDER,
+		cancel_requested: { at: cancelAt },
+		reason: "Execution settlement is unknown; operator clearance is eligible.",
+		hold: {
+			factory_id: factoryId,
+			input_id: "sub-1",
+			attempt_id: "att-1",
+			task_id: "task-1",
+			state: "released",
+			release_authorized: true,
+		},
+	};
+	const detail: StatusDetailResult = {
+		daemon: { running: true, socket_path: "/tmp/test.sock", pid: 42 },
+		factory: {
+			factory_id: factoryId,
+			name: "stuck-mon",
+			current_version: "v1",
+			management: "managed",
+			stopped: false,
+			deleted: false,
+			deletion: null,
+			control_error: null,
+			current_error: null,
+		},
+		state: "uncertain",
+		reason: "Execution settlement is unknown",
+		needs_you: false,
+		needs_you_items: [],
+		uncertain: true,
+		uncertainty: ["Execution settlement is unknown"],
+		summary: {
+			evidence: "available",
+			state: "uncertain",
+			queue_depth: 0,
+			attention_count: 0,
+		},
+		last_run: null,
+		attention: { deleted: false, readable: true, total: 0, items: [] },
+		queue: null,
+		live: null,
+		graph: { evidence: "unavailable", absence: "evidence unavailable", explanation: "unknown" },
+		nodes: [],
+		pending_requests: [],
+		request_errors: [],
+		node_errors: [],
+		next_action: nextAction,
+	};
+	const list: StatusListResult = {
+		daemon: { running: true, socket_path: "/tmp/test.sock", pid: 42 },
+		factories: [
+			{
+				factory_id: factoryId,
+				name: "stuck-mon",
+				current_version: "v1",
+				management: "managed",
+				stopped: false,
+				needs_you: false,
+				uncertain: true,
+				uncertainty: ["Execution settlement is unknown"],
+				control_error: null,
+				current_error: null,
+				summary: { evidence: "available", state: "uncertain", queue_depth: 0, attention_count: 0 },
+				run_attempt_id: "att-1",
+				last_run: null,
+				next_action: nextAction,
+			},
+			{
+				factory_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+				name: "healthy-mon",
+				current_version: "v1",
+				management: "managed",
+				stopped: false,
+				needs_you: false,
+				uncertain: false,
+				uncertainty: [],
+				control_error: null,
+				current_error: null,
+				summary: { evidence: "available", state: "running", queue_depth: 0, attention_count: 0, progress: { total: 1, finished: 0, active: [] } },
+				run_attempt_id: "att-2",
+				last_run: null,
+			},
+		],
+		damaged: [],
+		deleted: [],
+	};
+
+	// Full detail and list render cancel time first, bare clear, and adjacent safety reminder.
+	const fullDetail = formatStatusDetail(detail, { width: 100 });
+	assert.ok(fullDetail.indexOf(cancelAt) < fullDetail.indexOf(clearCmd), fullDetail);
+	assert.ok(fullDetail.indexOf(clearCmd) < fullDetail.indexOf(CLEAR_SAFETY_REMINDER), fullDetail);
+	const fullList = formatStatusList(list, { width: 100 });
+	assert.match(fullList, /Action needed \(1\)/);
+	assert.ok(fullList.indexOf(cancelAt) < fullList.indexOf(clearCmd), fullList);
+	assert.ok(fullList.indexOf(clearCmd) < fullList.indexOf(CLEAR_SAFETY_REMINDER), fullList);
+
+	// Sweep small heights and narrow widths: clear MUST NEVER appear without its reminder!
+	const clearCompact = clearCmd.replace(/\s+/g, "");
+	for (const width of [28, 50, 80, 120]) {
+		for (const height of [1, 2, 3, 4, 5, 6, 8, 12]) {
+			const detailFrame = monitorDetail(detail, { width }, height).join("\n");
+			const detailFlat = detailFrame.replace(/\s+/g, " ");
+			if (detailFlat.includes("pi-factory clear")) {
+				assert.ok(detailFrame.replace(/\s+/g, "").includes(clearCompact), `width=${width} height=${height} clipped clear cmd:\n${detailFrame}`);
+				assert.ok(detailFlat.includes(CLEAR_SAFETY_REMINDER), `width=${width} height=${height} dropped safety reminder:\n${detailFrame}`);
+			}
+			const listFrame = monitorList(list, { width }, height).join("\n");
+			const listFlat = listFrame.replace(/\s+/g, " ");
+			if (listFlat.includes("pi-factory clear")) {
+				assert.ok(listFrame.replace(/\s+/g, "").includes(clearCompact), `list width=${width} height=${height} clipped clear cmd:\n${listFrame}`);
+				assert.ok(listFlat.includes(CLEAR_SAFETY_REMINDER), `list width=${width} height=${height} dropped safety reminder:\n${listFrame}`);
+			}
+		}
+	}
 });
 
 test("pi-factory monitor refuses non-terminal output and points to status without changing storage", () => {
