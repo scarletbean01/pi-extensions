@@ -1,3 +1,10 @@
+# Clearer `pi-factory` help
+
+## What is new
+
+- **Overview and command pages:** `pi-factory --help` explains what factories are and lists each command by purpose. `pi-factory help <command>` and `pi-factory <command> --help` describe one command, its options and examples.
+- **Manual:** `pi-factory help --man | man -l -` shows everything as a man page, generated from the same text.
+
 # Faster status polling
 
 ## What is new

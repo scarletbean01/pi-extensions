@@ -114,7 +114,7 @@ Run `./pi-factory serve` (or `pi-factory serve` if installed). It needs no syste
 
 ## `pi-factory` command reference
 
-`pi-factory --help` prints usage. A `<factory>` is an exact, case-sensitive name or a factory UUID. Commands that control work require a running daemon and its management authority; `add` and `apply` have separate ownership rules, and `run` uses its own private manager. `install`, `uninstall`, and `viewer` do not require a daemon.
+`pi-factory --help` lists the commands, and `pi-factory help <command>` (or `<command> --help`) describes one. `pi-factory help --man | man -l -` shows the full manual; to have `man pi-factory` find it, save it once with `mkdir -p ~/.local/share/man/man1 && pi-factory help --man > ~/.local/share/man/man1/pi-factory.1`, and again after an update. A `<factory>` is an exact, case-sensitive name or a factory UUID. Commands that control work require a running daemon and its management authority; `add` and `apply` have separate ownership rules, and `run` uses its own private manager. `install`, `uninstall`, and `viewer` do not require a daemon.
 
 | Subcommand | What it does | Confirmation |
 | --- | --- | --- |
