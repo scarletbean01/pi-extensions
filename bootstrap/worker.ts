@@ -413,6 +413,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	pi.on("message_end", async (event) => {
 		if (!config || !released || !admitted || completed || holdForAttention || detached) return;
 		attemptUsage.recordEvent(event);
+		captureAssistant(event.message);
 	});
 	const clearSteeringTimer = () => {
 		if (steeringTimer) { clearInterval(steeringTimer); steeringTimer = undefined; }
@@ -4474,7 +4475,6 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		failureTrace.provider_error = assistant.stopReason === "error" && typeof assistant.errorMessage === "string"
 			? sanitizeOperatorText(assistant.errorMessage, 1024, paths) : undefined;
 	};
-	pi.on("message_end", event => { captureAssistant(event.message); });
 	pi.on("agent_start", () => {
 		settledModelEvidence = undefined;
 		if (failureTrace) delete failureTrace.provider_error;

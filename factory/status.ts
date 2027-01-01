@@ -424,7 +424,7 @@ function buildNodeDiagnostics(
 		if (!obs) continue;
 		const diag: StatusNodeDiagnostic = projectFailureTrace(obs, blockedPaths);
 		const failure = nodeFailureSummary(obs, blockedPaths);
-		if (failure) diag.failure = failure;
+		if (failure && (obs.has_result || obs.error_source || failure.detail || failure.error_class || failure.last_response || failure.provider_error)) diag.failure = failure;
 		if (obs.error_source && typeof obs.error_message === "string" && obs.error_message.trim()) {
 			const message = stripTerminalControl(sanitizeOperatorText(obs.error_message, DIAGNOSTIC_MAX_CHARS, blockedPaths));
 			if (message) {

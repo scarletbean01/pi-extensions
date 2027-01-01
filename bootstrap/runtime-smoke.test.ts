@@ -656,7 +656,9 @@ test("real Pi parked loop worker receives unparked tools, skills, and explicit r
 
 	// Persistent plain text must still fail closed with no attempt-2 result and the exact error, keeping the accepted claim intact.
 	assert.equal(existsSync(resultPath(run.root, "a1-n1.2")), false);
-	assert.deepEqual(readJson<{ error: string }>(join(run.root, "a1-n1.2.error.json")), { error: "Worker settled without calling bootstrap_complete" });
+	assert.deepEqual(readJson<{ error: string; last_response: string }>(join(run.root, "a1-n1.2.error.json")), {
+		error: "Worker settled without calling bootstrap_complete", last_response: "Task is still complete.",
+	});
 	assert.equal(readJson<HandoffClaim>(handoffClaimPath(run.root, "a1-n1.2", "a2-n2")).handoff_id, run.offer.handoff_id);
 	assert.deepEqual(run.iso.homeLeaks(), []);
 });

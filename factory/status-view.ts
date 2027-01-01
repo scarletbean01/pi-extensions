@@ -355,7 +355,7 @@ function nodeRow(node: LiveGraphNode, needsYou: ReadonlySet<string>, verbose: bo
 	}
 	const excerpt = (value: string) => clean(verbose || Array.from(value).length <= 160 ? value : `${Array.from(value).slice(0, 160).join("")}…`);
 	const failure = diag?.failure;
-	if (failure?.summary && ![diag?.recorded_error?.message, diag?.disposition_reason, diag?.provider_error, diag?.last_response].some(value => value && diagnosticContains(value, failure.summary))) {
+	if (failure?.summary && ![diag?.recorded_error?.message, diag?.disposition_reason, diag?.provider_error, diag?.last_response].some(value => value && (diagnosticContains(value, failure.summary) || diagnosticContains(failure.summary, value)))) {
 		diagParts.push(excerpt(failure.summary));
 	}
 	for (const [label, value] of [["Detail", failure?.detail], ["Delegate error", failure?.error_class], ["Provider error", diag?.provider_error], ["Last response", diag?.last_response]] as const) {

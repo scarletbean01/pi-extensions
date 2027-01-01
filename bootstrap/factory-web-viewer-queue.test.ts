@@ -1538,7 +1538,7 @@ test("Queue, Receipt, and Inspect pin exact field-set allowlists and share consi
 				if (row.disposition === "settled") assert.equal(typeof row.run_outcome, "string", `settled ${row.reference} reports its result`);
 				if (noAttempt) assert.equal(row.run_outcome, undefined, `${row.reference} has no attempt, so no result`);
 				const optionalKeys = [
-					...(typeof row.run_outcome === "string" ? ["run_outcome"] : []),
+					...(typeof row.run_outcome === "string" ? ["run_outcome", "attempt_id"] : []),
 					...(finished && row.disposition !== "discarded" ? ["finished_at"] : []),
 				];
 				const expectedRowKeys = [...(row.reference === "al-damaged-v2" ? QUEUE_ROW_DAMAGED_KEYS : QUEUE_ROW_BASE_KEYS), ...optionalKeys].sort();

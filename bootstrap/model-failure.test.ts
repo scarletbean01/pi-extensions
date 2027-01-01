@@ -20,19 +20,24 @@ async function begin(t: test.TestContext) {
 for (const [error, cause, phrase] of [
 	[`Connection error.: connect ECONNREFUSED 127.0.0.1:1234`, "connection", "Could not connect to the model provider"],
 	[rejectedCredential, "authentication", "Model provider authentication failed"],
-	[`429: {"message":"You exceeded your current quota: ${rawSecret}","code":"insufficient_quota"}`, "quota", "Model provider usage quota or rate limit reached"],
+	[`429: {"message":"You exceeded your current quota: API_KEY=${rawSecret}","code":"insufficient_quota"}`, "quota", "Model provider usage quota or rate limit reached"],
 ] as const) {
 	test(`terminal ${cause} failure is recorded without changing settlement`, async t => {
 		const f = await begin(t);
 		await f.worker.hooks.get("agent_end")!({ messages: [assistant("error", error)] });
 		await f.worker.hooks.get("agent_settled")!({ aborted: false });
-		assert.deepEqual(JSON.parse(readFileSync(f.failurePath, "utf8")), { error: phrase, model_failure_cause: cause });
+		const record = JSON.parse(readFileSync(f.failurePath, "utf8"));
+		assert.equal(record.error, phrase);
+		assert.equal(record.model_failure_cause, cause);
+		assert.ok(record.provider_error);
+		assert.doesNotMatch(record.provider_error, /test-only-secret/);
 		const status = f.service.status(f.run.task_id, f.cwd);
 		assert.equal(status.outcome.state, "needs_attention", "a missing result must retain its existing outcome");
 		assert.equal(status.agents[0].result_status, undefined);
 		assert.equal(status.agents[0].model_failure_cause, cause);
 		assert.ok(formatAgentStates(status.agents).includes(phrase));
-		assert.doesNotMatch(JSON.stringify(status), /test-only-secret|ECONNREFUSED|invalid_api_key|insufficient_quota/);
+		assert.equal(status.agents[0].provider_error, record.provider_error);
+		assert.doesNotMatch(JSON.stringify(status), /test-only-secret/);
 		const report = await f.service.report(f.run.task_id, undefined, true, buildMarkdownReport, f.cwd);
 		assert.equal(report.results[0].status, "needs_attention", "the report must not pretend the Agent submitted a result");
 		assert.equal(report.results[0].execution_state, "needs_attention");
@@ -40,7 +45,8 @@ for (const [error, cause, phrase] of [
 		assert.ok(formatReportDigest(report.results).includes(phrase));
 		assert.ok(readFileSync(report.report_md!, "utf8").includes(phrase));
 		assert.ok(readFileSync(report.report_json, "utf8").includes(phrase));
-		assert.doesNotMatch(JSON.stringify(report.results), /test-only-secret|ECONNREFUSED|invalid_api_key|insufficient_quota/);
+		assert.equal(report.results[0].provider_error, record.provider_error);
+		assert.doesNotMatch(JSON.stringify(report.results), /test-only-secret/);
 	});
 }
 
@@ -64,8 +70,16 @@ for (const [label, evidence, aborted] of [
 		const f = await begin(t);
 		await f.worker.hooks.get("agent_end")!({ messages: [evidence] });
 		await f.worker.hooks.get("agent_settled")!({ aborted });
-		assert.deepEqual(JSON.parse(readFileSync(f.failurePath, "utf8")), { error: aborted ? "Worker was aborted before recording a result" : "Worker settled without calling bootstrap_complete" });
-		await assert.rejects(f.report(), /Run is not complete/);
+		const record = JSON.parse(readFileSync(f.failurePath, "utf8"));
+		assert.equal(record.error, aborted ? "Worker was aborted before recording a result" : "Worker settled without calling bootstrap_complete");
+		assert.equal(record.model_failure_cause, undefined);
+		if (evidence.role === "assistant") {
+			assert.ok(record.provider_error);
+			assert.equal((await f.report()).results[0].provider_error, record.provider_error);
+		} else {
+			assert.equal(record.provider_error, undefined);
+			await assert.rejects(f.report(), /Run is not complete/);
+		}
 	});
 }
 
@@ -161,6 +175,7 @@ for (const [label, errorMessage] of [
 		assert.deepEqual(JSON.parse(readFileSync(f.failurePath, "utf8")), {
 			error: "Model provider usage quota or rate limit reached",
 			model_failure_cause: "quota",
+			provider_error: errorMessage,
 		});
 		assert.equal(f.status().agents[0].model_failure_cause, "quota");
 	});
@@ -181,7 +196,7 @@ for (const [label, api, errorMessage] of [
 		});
 		await f.worker.hooks.get("agent_settled")!({ aborted: false });
 		assert.deepEqual(JSON.parse(readFileSync(f.failurePath, "utf8")), {
-			error: "Worker settled without calling bootstrap_complete",
+			error: "Worker settled without calling bootstrap_complete", provider_error: errorMessage,
 		});
 	});
 }
@@ -211,7 +226,7 @@ for (const [label, errorMessage] of [
 		await f.worker.hooks.get("agent_end")!({ messages: [assistant("error", errorMessage)] });
 		await f.worker.hooks.get("agent_settled")!({ aborted: false });
 		assert.deepEqual(JSON.parse(readFileSync(f.failurePath, "utf8")), {
-			error: "Worker settled without calling bootstrap_complete",
+			error: "Worker settled without calling bootstrap_complete", provider_error: errorMessage,
 		});
 	});
 }

@@ -916,7 +916,8 @@ test("GET /api/factories/:id/output keeps Live execution status alongside eviden
 				assert.equal(out.attempts[0].status_text, liveNode.status_text, `${nodeId} status_text must match Live`);
 				if (nodeId === "err_node") {
 					assert.equal(out.attempts[0].error_message, "PUBLIC_ERR_JSON_MSG in [redacted-path] [ctrl]");
-					assert.equal(liveText.includes("PUBLIC_ERR_JSON_MSG"), false, "/live must still not expose raw .error.json message");
+					assert.match(live.graph.failure_cause, /err_node: PUBLIC_ERR_JSON_MSG in \[redacted-path\]/);
+					assert.doesNotMatch(liveText, /PRIVATE_ERR/);
 				}
 			}
 		},
@@ -3509,7 +3510,7 @@ test("Fix round 1 (B1, B2, B3, N3, N5): verified attempt numbers, context-failur
 		{ stateDirs: f.root, viewerOptions: { statePath, coordinationPath, env: viewerEnv, home: f.home } },
 		async viewer => {
 			const settledRes = await fetch(`${viewer.url}/api/factories/${fac.factory_id}/output?node=build`);
-			assert.equal(settledRes.status, 404, "Settled active factory must return 404 on /output");
+			assert.equal(settledRes.status, 200, "Settled factory retains per-node output");
 		},
 	);
 

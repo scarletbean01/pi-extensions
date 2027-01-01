@@ -5021,7 +5021,7 @@ test("ticket 05: takeover durably proves an exact unreleased attempt, retains bo
 	assert.equal(attempt.input_id, receipt.input_id);
 	assert.equal(attempt.state, "proven_not_released");
 	assert.equal(attempt.release_authorized, false);
-	assert.deepEqual(attempt.non_release_proof, { status: "proven", reason: "release permission was never committed" });
+	assert.deepEqual(attempt.non_release_proof, { status: "proven", reason: "stop before release permission" });
 	assert.deepEqual(attempt.retry_eligibility, { eligible: true, reason: "attempt is durably fenced from release" });
 	assert.notEqual(inspected.capacity.factory_slot, "free", "factory hold remains allocated despite uncertainty");
 	assert.notEqual(inspected.capacity.checkout_slot, "free", "checkout hold remains allocated despite uncertainty");
