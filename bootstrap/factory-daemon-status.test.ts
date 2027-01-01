@@ -960,7 +960,7 @@ test("pi-factory status detail prints attention summaries matching the shared vi
 	// Settle 6 failed runs (one beyond ATTENTION_RESULT_WINDOW = 5) so the oldest failure is evicted from attention.
 	const inputIds: string[] = [];
 	for (let i = 1; i <= 6; i += 1) {
-		const submitted = ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: `attn-ref-${i}`, brief: `Fail ${i}` });
+		const submitted = ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: i === 6 ? "-attn-ref-6" : `attn-ref-${i}`, brief: `Fail ${i}` });
 		inputIds.push(submitted.input_id);
 		const run = await ops({ action: "launch", factory_id: published.factory_id, authority: auth });
 		const buildEntry = run.manifest.pane_manifest[0]!;
@@ -1003,7 +1003,18 @@ test("pi-factory status detail prints attention summaries matching the shared vi
 	assert.match(detailText, /^Attention \(5\)$/m);
 	assert.match(detailText, /Failed run/i);
 	assert.match(detailText, /6 closed omitted.*pi-factory receipt/);
-	assert.match(detailText, /^  More: pi-factory receipt \S+ attn-ref-6/m);
+	assert.match(detailText, /^  More: pi-factory receipt -- \S+ -attn-ref-6$/m);
+	const hinted = runCli(["receipt", "--", published.factory_id, "-attn-ref-6"], env);
+	assert.equal(hinted.status, 0, hinted.stderr);
+	assert.match(hinted.stdout, /Reference: -attn-ref-6/);
+
+	const unsafe = readFactoryStatusDetail(createViewerReader({ statePath, coordinationPath, env }), published.factory_id, {
+		running: false, socket_path: join(f.root, "absent.sock"),
+	});
+	const last = unsafe.attention?.items.at(-1);
+	assert.ok(last);
+	last.reference = "not a shell-safe reference";
+	assert.ok(formatStatusDetail(unsafe).split("\n").includes(`  More: pi-factory receipt ${published.factory_id}`));
 	assert.equal(detailText.includes(inputIds[0]!), false, "evicted oldest failure must not appear in attention text");
 
 	const healthyText = runCli(["status", "attn-healthy"], env).stdout;
@@ -1082,6 +1093,25 @@ test("receipt browses all retained inputs offline, newest first, with brief and 
 		assert.equal(nonTty.stdout, "");
 	}
 	assertStateDirUnchanged(f.root, before);
+
+	const damageQueue = (id: string) => {
+		const db = new DatabaseSync(join(f.root, "factories.sqlite"));
+		try { db.prepare("UPDATE factory_inputs SET record_digest = ? WHERE factory_id = ?").run("0".repeat(64), id); }
+		finally { db.close(); }
+	};
+	damageQueue(other);
+	const healthy = await pty([], [{ expect: "Select an input", send: "indigo\r" }]);
+	assert.equal(healthy.status, 0, healthy.output);
+	assert.match(healthy.output, /Warning: Skipping.*other-history/);
+	assert.match(healthy.output, /Reference: dropped-ref/);
+	const damaged = await pty(["other-history"], []);
+	assert.equal(damaged.status, 1, damaged.output);
+	assert.doesNotMatch(damaged.output, /Filter:|has no receipts/);
+	damageQueue(factory_id);
+	const unavailable = await pty([], []);
+	assert.equal(unavailable.status, 1, unavailable.output);
+	assert.match(unavailable.output, /Warning: Skipping.*primary-history/);
+	assert.doesNotMatch(unavailable.output, /No factories have receipts/);
 });
 
 /** A list row is a state symbol, then the factory name. */
@@ -1287,6 +1317,12 @@ test("pi-factory status shows last run outcomes, running overlap, pending restar
 		PI_FACTORY_COORDINATION_DIR: f.root,
 	});
 
+	const clearedChoice = await runCliPty(PI_FACTORY_BIN, ["receipt", "lr-cleared"], env, [
+		{ expect: "Select an input", send: "cleared\r" },
+	]);
+	assert.equal(clearedChoice.status, 0, clearedChoice.output);
+	assert.match(clearedChoice.output, /#1 \[cleared[^\]]*\]/);
+	assert.match(clearedChoice.output, /Reference: ref-cleared/);
 	const clearedReceipt = runCli(["receipt", "lr-cleared", "ref-cleared"], env);
 	assert.equal(clearedReceipt.status, 0, clearedReceipt.stderr);
 	assert.match(clearedReceipt.stdout, /^State: cleared$/m);
@@ -1759,11 +1795,24 @@ test("pending launch_not_released restart shows cause with no retry command, and
 	assert.equal(pendingText.includes("pi-factory retry"), false, `pending restart must show no retry command:\n${pendingText}`);
 	assert.equal(pendingText.includes(secret), false);
 
+	const pendingChoice = await runCliPty(PI_FACTORY_BIN, ["receipt", "restart-attn-factory"], env, [
+		{ expect: "Select an input", send: "restart 1/1\r" },
+	]);
+	assert.equal(pendingChoice.status, 0, pendingChoice.output);
+	assert.match(pendingChoice.output, /#1 \[restart 1\/1[^\]]*\]/);
+	assert.match(pendingChoice.output, /Reference: rst-ref-1/);
+
 	// Launch the pending restart (and fail before release again) -> restart limit is exhausted, retry command is now shown.
 	await assert.rejects(() => ops({ action: "launch", factory_id: published.factory_id, authority: auth }), /hc-restart-boom/);
 	markLatestExited();
 	const settled2 = await ops({ action: "settle_run", factory_id: published.factory_id, authority: auth });
 	assert.equal(settled2.proven_not_released, true);
+	const failedLaunchChoice = await runCliPty(PI_FACTORY_BIN, ["receipt", "restart-attn-factory"], env, [
+		{ expect: "Select an input", send: "failed launch\r" },
+	]);
+	assert.equal(failedLaunchChoice.status, 0, failedLaunchChoice.output);
+	assert.match(failedLaunchChoice.output, /#1 \[failed launch[^\]]*\]/);
+	assert.match(failedLaunchChoice.output, /Reference: rst-ref-1/);
 	const exhaustedJsonRes = runCli(["status", "restart-attn-factory", "--json"], env);
 	assert.equal(exhaustedJsonRes.status, 0, exhaustedJsonRes.stderr);
 	const exhaustedJson = JSON.parse(exhaustedJsonRes.stdout) as {

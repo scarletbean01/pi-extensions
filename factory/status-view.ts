@@ -236,7 +236,7 @@ function failureHint(detail: StatusDetailResult, items: StatusAttentionItem[]): 
 	const item = items.findLast(entry => (entry.source === "failed_run" || entry.source === "result") && !entry.retryCommand);
 	if (!item) return undefined;
 	const ref = item.reference ?? item.linkReference;
-	if (!ref || !/^[A-Za-z0-9._:-]{1,128}$/u.test(ref)) return "More: pi-factory receipt";
+	if (!ref || !/^[A-Za-z0-9._:-]{1,128}$/u.test(ref)) return `More: pi-factory receipt ${detail.factory.factory_id}`;
 	const endOptions = ref.startsWith("-") ? "-- " : "";
 	return `More: pi-factory receipt ${endOptions}${detail.factory.factory_id} ${ref}`;
 }

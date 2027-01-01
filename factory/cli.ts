@@ -45,7 +45,7 @@ import { formatReceipt } from "./receipt.ts";
 import { getFactoryViewerStatus, startFactoryViewer, stopFactoryViewer } from "./viewer-command.ts";
 import { createViewerReader } from "./viewer/server.ts";
 import {
-	deriveRunOutcome,
+	buildQueueView,
 	formatDiscardFactoryChoice,
 	formatFactoryChoiceItem,
 	formatRemovableInputChoice,
@@ -57,6 +57,7 @@ import {
 	isFactoryChoices,
 	isRespondChoices,
 	isRetryChoices,
+	queueRowStateLabel,
 	sanitizeBriefPreview,
 } from "./queue.ts";
 import { runChooser } from "./chooser.ts";
@@ -137,25 +138,40 @@ async function chooseReceipt(reader: ReturnType<typeof createViewerReader>, targ
 	const factories = target === undefined
 		? reader.op({ action: "identities" }).map(row => ({ factoryId: row.factory_id, factoryName: row.name }))
 		: [resolveFactoryTarget(reader, target)];
-	const choices = factories.map(factory => {
-		const { queue, outcomes } = reader.op({ action: "inspect", factory_id: factory.factoryId });
-		return { ...factory, queue, outcomes };
-	}).filter(factory => factory.queue.length > 0);
+	let skipped = false;
+	const choices = factories.flatMap(factory => {
+		try {
+			const view = reader.op({ action: "inspect", factory_id: factory.factoryId });
+			return view.queue.length > 0 ? [{ ...factory, view }] : [];
+		} catch (error) {
+			if (target !== undefined) throw error;
+			skipped = true;
+			const diagnostic = `${factory.factoryName} (${factory.factoryId}): ${formatCommandError(error).message}`;
+			process.stderr.write(`Warning: Skipping ${stripTerminalControl(diagnostic)}\n`);
+			return [];
+		}
+	});
 	if (choices.length === 0) {
+		if (skipped) throw new Error("Could not browse receipts from any factory.");
 		process.stderr.write(target === undefined ? "No factories have receipts.\n" : "This factory has no receipts.\n");
 		return undefined;
 	}
 	const factoryIndex = choices.length === 1 ? 0 : await runChooser("Select a factory with receipts",
-		choices.map(factory => `${factory.factoryName} (${factory.queue.length} inputs) [${factory.factoryId}]`));
+		choices.map(factory => `${factory.factoryName} (${factory.view.queue.length} inputs) [${factory.factoryId}]`));
 	if (factoryIndex === undefined) return undefined;
-	const { factoryId, factoryName, queue, outcomes } = choices[factoryIndex]!;
-	const recordedOutcomes = new Map(outcomes?.map(row => [row.input_id, row.current.outcome]));
-	const newestFirst = [...queue].sort((a, b) => b.queue_position - a.queue_position);
-	const labels = newestFirst.map(item => {
-		const state = item.disposition === "discarded" ? item.disposition : deriveRunOutcome(item.attempt) ?? item.disposition;
-		const recorded = recordedOutcomes.get(item.input_id);
-		const brief = sanitizeBriefPreview(item.brief, Infinity) || "(empty brief)";
-		return `#${item.queue_position} [${state}${recorded ? `; ${recorded}` : ""}] ${brief}`;
+	const { factoryId, factoryName, view } = choices[factoryIndex]!;
+	const recordedOutcomes = new Map(view.outcomes?.map(row => [row.input_id, row.current.outcome]));
+	const briefs = new Map(view.queue.map(item => [item.input_id, item.brief]));
+	const newestFirst = buildQueueView(view).inputs.toReversed();
+	const labels = newestFirst.map(row => {
+		const state = queueRowStateLabel(row);
+		const outcome = row.run_outcome?.replaceAll("_", " ");
+		const details = [state];
+		if (outcome && !state.includes(outcome)) details.push(outcome);
+		const recorded = recordedOutcomes.get(row.input_id);
+		if (recorded) details.push(recorded);
+		const brief = sanitizeBriefPreview(briefs.get(row.input_id) ?? "", Infinity) || "(empty brief)";
+		return `#${row.queue_position} [${details.join("; ")}] ${brief}`;
 	});
 	const index = await runChooser(`Select an input from ${factoryName}`, labels);
 	if (index === undefined) return undefined;
