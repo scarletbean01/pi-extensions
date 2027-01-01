@@ -58,6 +58,10 @@ _Avoid_: Run launch, node admission
 An identifier for one intended submission to a factory, reused when checking or retrying that submission.
 _Avoid_: Input ID, run ID
 
+**Queue number**:
+The permanent number a factory input gets within its factory when it is admitted. It does not change as other inputs leave the queue.
+_Avoid_: Queue position, waiting position, acceptance ordinal
+
 **Factory intake**:
 A human-confirmed command that turns an external issue, pull request, or failed CI run into a **Factory input** with a content-addressed **Submission reference**.
 _Avoid_: Import, sync, webhook ingestion
