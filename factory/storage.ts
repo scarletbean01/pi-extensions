@@ -192,8 +192,9 @@ export type Identities = { action: "identities" };
 export type Inspect = { action: "inspect"; factory_id: string; version?: string; assessCheckout?: boolean };
 export type PublicationTarget = { action: "publication_target"; factory_id: string };
 export type ReceiptLookup =
-	| { action: "receipt"; factory_id: string; reference: string; input_id?: never }
-	| { action: "receipt"; factory_id: string; input_id: string; reference?: never };
+	| { action: "receipt"; factory_id: string; reference: string; input_id?: never; input?: never }
+	| { action: "receipt"; factory_id: string; input_id: string; reference?: never; input?: never }
+	| { action: "receipt"; factory_id: string; input: string; reference?: never; input_id?: never };
 export type VerifyManager = { action: "verify_manager"; factory_id: string; authority: ManagerAuthority; subject?: string };
 export type Publish = { action: "publish"; name: string; draft: unknown; sessionModel?: SessionModel };
 /**
@@ -497,6 +498,16 @@ export interface ReceiptRunView {
 	};
 	evidence?: "unavailable";
 	evidence_error?: string;
+	error?: string;
+	nodes?: {
+		node_id: string;
+		state: string;
+		summary?: string;
+		reason?: string;
+		recorded_error?: { message: string; source: "file" | "launch"; verification: "unconfirmed" };
+		command?: { exit_code: number | null; signal: string | null; duration_ms: number };
+		evidence_error?: string;
+	}[];
 }
 
 export interface RestartExhaustedInfo {
@@ -553,6 +564,9 @@ export interface InputReceipt {
 	restart_called_off?: boolean;
 	restarts?: RestartRecordView[];
 	runs?: ReceiptRunView[];
+	/** Recorded operator outcome, falling back to the last run outcome. */
+	outcome?: string;
+	outcome_evidence_error?: string;
 	attempt?: AttemptSummary;
 }
 

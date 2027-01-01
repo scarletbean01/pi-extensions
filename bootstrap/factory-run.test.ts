@@ -8,6 +8,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { createManagerAuthority } from "../factory/operations.ts";
 import { hasPi, processesUsing, publishAsking, publishGated, runCli, setupRun, startCli, waitFor } from "./test-support/factory-run-fixture.ts";
+import { assertStateDirUnchanged, snapshotStateDir } from "./test-support/factory-viewer-fixture.ts";
 
 test("pi-factory run returns the succeeded result, then leaves the factory released and nothing running", { timeout: 120_000 }, async t => {
 	const { env, runCwd, stateDir, brief, publish, ops } = setupRun(t);
@@ -78,6 +79,48 @@ test("pi-factory run waits through an automatic Restart and reports it", { timeo
 	assert.equal(output.run_ids.length, 2);
 	assert.match(result.stderr, /launched restart 1\/1/);
 	assert.match(result.stderr, /ended: failed[\s\S]*ended: succeeded/);
+});
+
+test("pi-factory receipt reads both settled runs of a restarted input after the daemon stops", { timeout: 120_000 }, async t => {
+	const { f, env, runCwd, stateDir, coordinationPath, brief, publish, ops } = setupRun(t);
+	if (!await hasPi(t, env)) return;
+	const marker = JSON.stringify(join(f.root, "receipt-restart"));
+	const { factory_id } = publish("receipt-history",
+		`const fs = require('node:fs'); if (!fs.existsSync(${marker})) { fs.writeFileSync(${marker}, ''); process.exit(3); }`,
+		{ restart: { max_restarts: 1 } });
+	const serve = startCli(["serve"], env, runCwd, 110_000);
+	t.after(async () => { serve.child.kill("SIGTERM"); await serve.done; });
+	await waitFor(() => runCli(["status"], env, runCwd), result => /Daemon: running/.test(result.stdout));
+	const added = await runCli(["add", factory_id, "--yes"], env, runCwd);
+	assert.equal(added.status, 0, added.stderr);
+	const result = await runCli(["run", "receipt-history", "--file", brief, "--reference", "retrying-check", "--json"], env, runCwd);
+	assert.equal(result.status, 0, result.stderr);
+	const { input_id, run_ids } = JSON.parse(result.stdout);
+	serve.child.kill("SIGTERM");
+	assert.equal((await serve.done).status, 0);
+	const coordDir = join(coordinationPath, "..");
+	const stateBefore = snapshotStateDir(stateDir);
+	const coordBefore = snapshotStateDir(coordDir);
+	const runBefore = snapshotStateDir(join(f.cwd, ".pi", "agent-sessions"));
+	const shown = await runCli(["receipt", factory_id, "retrying", "--json"], env, runCwd);
+	assert.equal(shown.status, 0, shown.stderr);
+	const receipt = JSON.parse(shown.stdout);
+	assert.equal(receipt.input_id, input_id);
+	assert.equal(receipt.disposition, "settled");
+	assert.equal(receipt.outcome, "succeeded");
+	assert.deepEqual(receipt.runs.map((run: any) => run.task_id), run_ids);
+	assert.deepEqual(receipt.runs.map((run: any) => run.outcome), ["failed", "succeeded"]);
+	assert.deepEqual(receipt.runs.map((run: any) => run.nodes.map((node: any) => [node.node_id, node.state])), [[["check", "failed"]], [["check", "succeeded"]]]);
+	assert.equal(receipt.runs[0].nodes[0].command.exit_code, 3);
+	assertStateDirUnchanged(stateDir, stateBefore);
+	assertStateDirUnchanged(coordDir, coordBefore);
+	assertStateDirUnchanged(join(f.cwd, ".pi", "agent-sessions"), runBefore);
+
+	ops({ action: "record_outcome", factory_id, input_id, outcome: "merged", caller: "human", recorded_by: "human:test" });
+	const text = await runCli(["receipt", "receipt-history", "1"], env, runCwd);
+	assert.equal(text.status, 0, text.stderr);
+	assert.match(text.stdout, /^Outcome: merged$/m);
+	assert.match(text.stdout, /check: failed.*exit code 3/);
 });
 
 test("pi-factory run refuses a factory it must not touch, says why and changes nothing", { timeout: 150_000 }, async t => {

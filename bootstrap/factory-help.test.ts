@@ -15,7 +15,7 @@ function cli(...args: string[]) {
 }
 
 test("every dispatched pi-factory command is in the overview, the usage list, its own page and the manual", () => {
-	assert.equal(new Set(COMMANDS).size, 18);
+	assert.equal(new Set(COMMANDS).size, 19);
 	for (const name of COMMANDS) {
 		assert.match(overviewText(), new RegExp(`^  ${name} +\\S`, "m"));
 		assert.match(usageText(), new RegExp(`^  pi-factory ${name}\\b`, "m"));
@@ -42,6 +42,15 @@ test("help, --help and -h show the same command page without running the command
 	}
 	// After --, --help is an argument and not a request for help.
 	assert.equal(cli("status", "--", "a", "--help").status, 2);
+});
+
+test("receipt help explains historical selectors and daemon-independent reads", () => {
+	const result = cli("receipt", "--help");
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(result.stdout, cli("help", "receipt").stdout);
+	assert.match(result.stdout, /finished and discarded inputs/);
+	assert.match(result.stdout, /works with the daemon down/);
+	assert.match(result.stdout, /queue number[\s\S]*unique prefix/);
 });
 
 test("help without a topic, --man and bad topics", () => {

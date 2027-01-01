@@ -1,5 +1,6 @@
-import { isInputFinal } from "../bootstrap/factory-records.ts";
-import { heldReleasedAttempt, type AttemptSummary, type FactoryDeletionInfo, type HeadStatus, type Inspection, type InputDisposition, type PendingRestartView } from "./operations.ts";
+import { isInputFinal, type InputDisposition } from "../bootstrap/factory-records.ts";
+import { heldReleasedAttempt } from "./settlement.ts";
+import type { AttemptSummary, FactoryDeletionInfo, HeadStatus, Inspection, PendingRestartView } from "./storage.ts";
 
 const BRIEF_PREVIEW_MAX = 60;
 const SHORT_TASK_ID_MAX = 16;

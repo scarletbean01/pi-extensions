@@ -254,7 +254,7 @@ test("formatRemovableInputChoice includes queue number, reference, cleaned brief
 	assert.equal(label, "#7 sub-abc — Fix bug [queued]");
 });
 
-test("/factory discard accepts queue number, reference, prefix, and shows permanent queue number + cleaned brief", async t => {
+test("/factory discard and receipt accept short selectors, including receipts after discard", async t => {
 	const h = setupHandlerHarness(t);
 	const factoryCmd = h.commands.get("factory");
 	assert.ok(factoryCmd);
@@ -322,6 +322,22 @@ test("/factory discard accepts queue number, reference, prefix, and shows perman
 	assert.match(byPrefix.confirmations[0]![1], /queue number 1/i);
 	assert.match(byPrefix.confirmations[0]![1], /First task brief/);
 	assert.equal(JSON.parse(byPrefix.notifications.at(-1)![0]).input_id, i1.input_id);
+
+	// Receipt uses those same selectors after work leaves the open queue.
+	for (const token of ["2", "ref-alpha-2", i2.input_id, i2.input_id.slice(0, 12)]) {
+		const result = h.makeCtx();
+		await factoryCmd.handler(`receipt ${fac.factory_id} ${token}`, result.ctx);
+		assert.equal(result.notifications.at(-1)?.[1], "info", result.notifications.at(-1)?.[0]);
+		const receipt = JSON.parse(result.notifications.at(-1)![0]);
+		assert.equal(receipt.input_id, i2.input_id);
+		assert.equal(receipt.disposition, "discarded");
+		assert.equal(receipt.brief, "Second `clean_var` brief");
+		assert.equal(result.confirmations.length, 0);
+	}
+	const ambiguousReceipt = h.makeCtx();
+	await factoryCmd.handler(`receipt ${fac.factory_id} ref-alpha`, ambiguousReceipt.ctx);
+	assert.equal(ambiguousReceipt.notifications.at(-1)?.[1], "error");
+	assert.match(ambiguousReceipt.notifications.at(-1)![0], /#1 ref-alpha-1[\s\S]*#2 ref-alpha-2/);
 });
 
 test("/factory retry accepts short input forms, explains why when nothing is retryable, and enforces attempt ID in exact mode", async t => {

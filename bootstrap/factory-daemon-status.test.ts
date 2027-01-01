@@ -65,6 +65,55 @@ function runCli(args: string[], env: NodeJS.ProcessEnv, bin = PI_FACTORY_BIN) {
 	});
 }
 
+test("pi-factory receipt reads historical inputs and recorded node errors without a daemon or writes", async t => {
+	const f = serviceFixture(t, ["builder"]);
+	const ops = factoryOperations(join(f.root, "factories.sqlite"), f.service, { coordinationPath: join(f.root, "factory-coordination.sqlite") });
+	const published = ops({ action: "publish", name: "receipt-test", draft: {
+		project_cwd: f.cwd, topology: "graph", task: "Report a failed node",
+		agents: [{ node_id: "build", persona: "builder", sub_task: "Build" }],
+	}, sessionModel });
+	const auth = createManagerAuthority({ pi_session_id: "receipt-session" });
+	t.after(() => revokeManagerAuthority(auth));
+	const factory_id = published.factory_id;
+	ops({ action: "resume", factory_id, authority: auth });
+	const dropped = ops({ action: "submit", factory_id, authority: auth, reference: "case-dropped", brief: "Discard this brief" });
+	await ops({ action: "discard", factory_id, authority: auth, input_id: dropped.input_id, confirm: async () => true });
+	const input = ops({ action: "submit", factory_id, authority: auth, reference: "case-failed", brief: "First line\nSecond line" });
+	const run = await ops({ action: "launch", factory_id, authority: auth });
+	const node = run.manifest.pane_manifest[0]!;
+	writeFileSync(join(run.manifest.session_dir, `${node.instance_id}.error.json`), JSON.stringify({ error: "\x1b[31mprovider unavailable\x1b[0m" }));
+	const env = makeEnv(f.root, { HOME: f.home, PI_FACTORY_STATE_DIR: f.root,
+		PI_BOOTSTRAP_STATE_DIR: join(f.home, ".pi", "agent", "bootstrap-sessions"),
+		PI_FACTORY_COORDINATION_DIR: f.root, PI_FACTORY_DAEMON_SOCKET: join(f.root, "absent.sock") });
+	const before = snapshotStateDir(f.root);
+	const text = runCli(["receipt", "receipt-test", "2"], env);
+	assert.equal(text.status, 0, text.stderr);
+	assert.match(text.stdout, /First line\nSecond line/);
+	assert.ok(text.stdout.includes(run.manifest.task_id));
+	assert.match(text.stdout, /build.*provider unavailable.*unconfirmed/);
+	assert.doesNotMatch(text.stdout, /\x1b/);
+	for (const token of [input.input_id, "case-failed", "case-f", "2"]) {
+		const result = runCli(["receipt", factory_id, token, "--json"], env);
+		assert.equal(result.status, 0, result.stderr);
+		const receipt = JSON.parse(result.stdout);
+		assert.equal(receipt.input_id, input.input_id);
+		assert.equal(receipt.brief, "First line\nSecond line");
+		assert.equal(receipt.runs[0].nodes[0].recorded_error.message, "provider unavailable");
+	}
+	const discarded = runCli(["receipt", factory_id, "1", "--json"], env);
+	assert.equal(discarded.status, 0, discarded.stderr);
+	assert.equal(JSON.parse(discarded.stdout).disposition, "discarded");
+	const ambiguous = runCli(["receipt", factory_id, "case-"], env);
+	assert.notEqual(ambiguous.status, 0);
+	assert.match(ambiguous.stderr, /#1 case-dropped/);
+	assert.match(ambiguous.stderr, /#2 case-failed/);
+	const missing = runCli(["receipt", factory_id, "--json"], env);
+	assert.notEqual(missing.status, 0);
+	assert.match(missing.stderr, /Usage: pi-factory receipt/);
+	assert.equal(missing.stdout, "");
+	assertStateDirUnchanged(f.root, before);
+});
+
 test("pi-factory status reports no factories when store is empty (text and --json) without writing storage", () => {
 	const root = mkdtempSync(join(tmpdir(), "pi-factory-status-empty-"));
 	try {

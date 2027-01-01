@@ -1755,9 +1755,9 @@ export default function (pi: ExtensionAPI) {
 					return result;
 				}
 				if (action === "receipt") {
-					if (rest.length !== 2) throw new Error("Usage: /factory receipt <factory> <reference>");
+					if (rest.length !== 2) throw new Error("Usage: /factory receipt <factory> <input>");
 					const { factoryId } = resolveFactoryTarget(rest[0]);
-					const receipt = factory({ action: "receipt", factory_id: factoryId, reference: rest[1] });
+					const receipt = factory({ action: "receipt", factory_id: factoryId, input: rest[1]! });
 					ctx.ui.notify(JSON.stringify(receipt, null, 2), "info");
 					return receipt;
 				}
@@ -3060,7 +3060,7 @@ export default function (pi: ExtensionAPI) {
 					ctx.ui.notify(JSON.stringify(launchPayload, null, 2), "info");
 					return launchPayload;
 				}
-				throw new Error("Usage: /factory [list | inspect <factory> [version] | queue <factory> [--open | --all] [--json] | metrics <factory> [--json] | outcome <factory> <input-id> <merged|reverted|abandoned|escaped-defect> [note] | receipt <factory> <reference> | viewer [stop | status] | publish | update <factory> | restore <factory> <version> | add <factory> | resume <factory> | takeover <factory> | stop <factory> | discard [factory [input-id]] | delete <factory> | submit <factory> [reference] | launch <factory> | retry <factory> <input-id> <previous-attempt-id> | cancel <factory> | settle <factory> | clear <factory> | redeliver <factory> <successor-node> [source-node] | requests <factory> | respond <factory> <request-id> | wake <factory> <request-id> | proposals <factory> | review-proposal <factory> <proposal-id> | retire-constraint <factory> <constraint-id> | resolve-conflict <factory> <proposal-id>]");
+				throw new Error("Usage: /factory [list | inspect <factory> [version] | queue <factory> [--open | --all] [--json] | metrics <factory> [--json] | outcome <factory> <input-id> <merged|reverted|abandoned|escaped-defect> [note] | receipt <factory> <input> | viewer [stop | status] | publish | update <factory> | restore <factory> <version> | add <factory> | resume <factory> | takeover <factory> | stop <factory> | discard [factory [input-id]] | delete <factory> | submit <factory> [reference] | launch <factory> | retry <factory> <input-id> <previous-attempt-id> | cancel <factory> | settle <factory> | clear <factory> | redeliver <factory> <successor-node> [source-node] | requests <factory> | respond <factory> <request-id> | wake <factory> <request-id> | proposals <factory> | review-proposal <factory> <proposal-id> | retire-constraint <factory> <constraint-id> | resolve-conflict <factory> <proposal-id>]");
 	};
 
 	pi.registerCommand("factory", {

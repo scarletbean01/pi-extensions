@@ -2,6 +2,7 @@ import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { stripVTControlCharacters } from "node:util";
 import { cancelPath, readRunCancelRecordSafe } from "../bootstrap/cancellation.ts";
 import { FACTORY_TERMINALS_CLOSED_FILE } from "../bootstrap/checkout-observation.ts";
 import { listProposalRows, proposalView } from "../bootstrap/constraint-proposals.ts";
@@ -12,6 +13,7 @@ import {
 	PROVEN_NON_RELEASE_ERROR,
 	readAndValidateManagedManifest,
 	resolveCheckoutIdentity,
+	validateManagedManifestIdentity,
 	verifyFactoryNonReleaseEvidence,
 	type TerminallySupersededSiblingView,
 } from "../bootstrap/factory-evidence.ts";
@@ -74,9 +76,11 @@ import {
 } from "./admission.ts";
 import { authorityMatches, requireAuthority } from "./authority.ts";
 import { verifyConstraintProposalEligibility } from "./proposals.ts";
+import { resolveInputTarget, type InputMatchCandidate } from "./queue.ts";
 import { isManagedByRun } from "./run-manager.ts";
 import { reconciledRequests } from "./requests.ts";
 import { resolveRestartReportLookup } from "./restart-report.ts";
+import { readBoundedRegularJsonIfExists, resolveRunObservations } from "./viewer/attempt-resolution.ts";
 import { sanitizeOperatorText } from "./viewer/sanitize.ts";
 import {
 	checkSelfSessionPreReleaseNonRelease,
@@ -164,6 +168,7 @@ import {
 	type NonReleaseEvidenceReader,
 	type ProposalsListResult,
 	type ReadCatalog,
+	type ReceiptRunView,
 	type VerifyManager,
 } from "./storage.ts";
 import { deriveAttemptNodeCounts } from "./telemetry.ts";
@@ -1668,6 +1673,67 @@ export interface PassiveInspectionContext {
 	observeReleased?: FactoryOperationsOptions["observeReleased"];
 }
 
+function receiptDiagnostic(value: string | undefined): string | undefined {
+	if (!value) return undefined;
+	return sanitizeOperatorText(stripVTControlCharacters(value), 500) || undefined;
+}
+
+function receiptRunDetails(
+	ctx: Pick<PassiveInspectionContext, "path" | "coordPath">,
+	factory: Identity,
+	attempt: StoredAttempt,
+	definition: Definition | undefined,
+): Pick<ReceiptRunView, "nodes" | "error" | "evidence" | "evidence_error"> {
+	const error = receiptDiagnostic(attempt.error ?? undefined);
+	if (!attempt.release_authorized) return { error };
+	try {
+		if (!definition) throw new Error(`Bound version ${attempt.bound_version} is unavailable`);
+		const sessionDir = join(attempt.canonical_checkout, ".pi", "agent-sessions", attempt.task_id);
+		const saved = readBoundedRegularJsonIfExists(sessionDir, join(sessionDir, "manifest.json"), "run manifest.json");
+		if (!saved.exists) throw new Error("Missing run manifest.json");
+		const manifest = validateManagedManifestIdentity({
+			rawManifest: saved.value, taskId: attempt.task_id, expectedSessionDir: sessionDir,
+			expectedMeta: {
+				version: 1, factory_id: factory.factory_id, factory_name: factory.name,
+				input_id: attempt.input_id, attempt_id: attempt.attempt_id, request_id: attempt.request_id,
+				bound_version: attempt.bound_version, canonical_checkout: attempt.canonical_checkout,
+				checkout_key: attempt.checkout_key, state_db_path: ctx.path, coord_db_path: ctx.coordPath,
+			},
+		});
+		if (digest(manifest.token) !== attempt.release_token_digest) throw new Error("Run manifest token contradicts release authorization");
+		if (manifest.status === "cleaned") throw new Error("Run session evidence was removed");
+		const { observations } = resolveRunObservations(factory.factory_id, {
+			manifest, definition, attempt_id: attempt.attempt_id, bound_version: attempt.bound_version,
+		}, []);
+		return { error, nodes: [...observations].map(([node_id, obs]) => {
+			const message = receiptDiagnostic(obs.error_message);
+			const evidence_error = receiptDiagnostic(obs.damage_detail);
+			return {
+				node_id, state: obs.status,
+				...(obs.command ? { command: obs.command } : {}),
+				...(obs.summary ? { summary: receiptDiagnostic(obs.summary) } : {}),
+				...(message && obs.error_source ? { recorded_error: { message, source: obs.error_source, verification: "unconfirmed" as const } } : {}),
+				...(evidence_error ? { evidence_error } : {}),
+				...(!message && !evidence_error && obs.reason ? { reason: receiptDiagnostic(obs.reason) } : {}),
+			};
+		}) };
+	} catch (failure) {
+		return { error, evidence: "unavailable", evidence_error: receiptDiagnostic(errorMessage(failure)) };
+	}
+}
+
+function receiptOutcome(db: DatabaseSync, factoryId: string, inputId: string): Pick<InputReceipt, "outcome" | "outcome_evidence_error"> {
+	try {
+		if (!hasTable(db, "factory_input_outcomes")) throw new Error(MISSING_OUTCOME_TABLE_ERROR);
+		const row = db.prepare(
+			"SELECT outcome_id, factory_id, input_id, outcome, note, recorded_at, recorded_by, seq, record_digest FROM factory_input_outcomes WHERE factory_id = ? AND input_id = ? ORDER BY seq DESC LIMIT 1",
+		).get(factoryId, inputId) as unknown as StoredInputOutcome | undefined;
+		return row ? { outcome: validateInputOutcomeRow(row).outcome } : {};
+	} catch (error) {
+		return { outcome_evidence_error: receiptDiagnostic(errorMessage(error)) };
+	}
+}
+
 export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: PassiveReadRequest): PassiveReadResult {
 	const { path, coordPath, bootstrap, observeReleased } = ctx;
 	if (request.action !== "list" && request.action !== "identities" && request.action !== "inspect" && request.action !== "publication_target" && request.action !== "receipt" && request.action !== "verify_manager" && request.action !== "binding" && request.action !== "proposals") {
@@ -2559,22 +2625,32 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 		const hasRef = request.reference !== undefined;
 		const hasId = request.input_id !== undefined;
 		if (hasRef && hasId) throw new Error('Receipt lookup accepts either "reference" or "input_id", not both');
-		if (!hasRef && !hasId) throw new Error('Receipt lookup requires "reference" or "input_id"');
+		const selector = request.input;
+		if (selector !== undefined && (hasRef || hasId)) throw new Error('Receipt lookup accepts only one input selector');
+		if (!hasRef && !hasId && selector === undefined) throw new Error('Receipt lookup requires "reference" or "input_id"');
 		const lookupRef = hasRef ? validateSubmissionReference(request.reference) : undefined;
 		const lookupId = hasId ? validateToken(request.input_id, "input_id") : undefined;
-		if (version === 1) {
-			throw new Error(`Receipt not found for factory ${factoryId} (${hasRef ? `reference "${lookupRef}"` : `input_id "${lookupId}"`})`);
-		}
+		const notFound = () => new Error(`Receipt not found for factory ${factoryId} (${hasRef ? `reference "${lookupRef}"` : hasId ? `input_id "${lookupId}"` : `input "${selector}"`})`);
+		if (version === 1) throw notFound();
 		const deletionRow = selectDeletion(db, factoryId, version);
 		const deletionFields = deletionRow ? { deleted: true as const, deletion: toDeletionInfo(deletionRow) } : {};
+		let selectedId = lookupId;
+		if (selector !== undefined) {
+			// Match against all input identities, not the open queue. Verify the full selected row below.
+			const candidates = db.prepare("SELECT input_id, reference, queue_position, disposition FROM factory_inputs WHERE factory_id = ? ORDER BY queue_position").all(factoryId);
+			const result = resolveInputTarget(candidates as unknown as InputMatchCandidate[], selector, { verb: "receipt" });
+			if (!result.ok) throw new Error(result.error);
+			selectedId = result.match.input_id;
+		}
 		const stored = (hasRef
 			? db.prepare("SELECT input_id, factory_id, reference, queue_position, bound_version, disposition, brief, brief_bytes, brief_digest, accepted_at, record_digest FROM factory_inputs WHERE factory_id = ? AND reference = ?").get(factoryId, lookupRef!)
-			: db.prepare("SELECT input_id, factory_id, reference, queue_position, bound_version, disposition, brief, brief_bytes, brief_digest, accepted_at, record_digest FROM factory_inputs WHERE factory_id = ? AND input_id = ?").get(factoryId, lookupId!)
+			: db.prepare("SELECT input_id, factory_id, reference, queue_position, bound_version, disposition, brief, brief_bytes, brief_digest, accepted_at, record_digest FROM factory_inputs WHERE factory_id = ? AND input_id = ?").get(factoryId, selectedId!)
 		) as StoredInput | undefined;
-		if (!stored) {
-			throw new Error(`Receipt not found for factory ${factoryId} (${hasRef ? `reference "${lookupRef}"` : `input_id "${lookupId}"`})`);
-		}
-		const receipt = verifyInputRow(stored, maybeCatalog?.currentVersion);
+		if (!stored) throw notFound();
+		const receipt = {
+			...verifyInputRow(stored, maybeCatalog?.currentVersion),
+			...(selector !== undefined && version >= 14 ? receiptOutcome(db, factoryId, stored.input_id) : {}),
+		};
 		const inputRestarts = selectRestartRowsForInput(db, factoryId, receipt.input_id, version);
 		const pendingRestartRow = inputRestarts.find(r => r.state === "pending");
 		if (version >= 4) {
@@ -2605,8 +2681,9 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 			};
 			if (attemptRows.length > 0) {
 				const lastIdx = attemptRows.length - 1;
-				const verifiedAttempt = verifyAttemptRow(attemptRows[lastIdx]!, maybeCatalog?.currentVersion);
-				const toRunView = (att: ReturnType<typeof verifyAttemptRow>, idx: number) => {
+				let verifiedAttempt: ReturnType<typeof verifyAttemptRow> | undefined;
+				if (selector === undefined) verifiedAttempt = verifyAttemptRow(attemptRows[lastIdx]!, maybeCatalog?.currentVersion);
+				const toRunView = (att: ReturnType<typeof verifyAttemptRow>, idx: number): ReceiptRunView => {
 					const launchedBy = restartByLaunchedAttempt.get(att.attempt_id);
 					const fromTaskId = launchedBy ? taskIdByAttempt.get(launchedBy.from_attempt_id) : undefined;
 					const outcome = att.settlement?.outcome ?? att.clearance?.observations.outcome ?? null;
@@ -2622,6 +2699,7 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 						...(outcome ? { outcome } : {}),
 						created_at: att.created_at,
 						updated_at: att.updated_at,
+						...(selector !== undefined ? receiptRunDetails(ctx, row, attemptRows[idx]!, maybeCatalog?.definitionsByVersion.get(att.bound_version)) : {}),
 						...(launchedBy ? {
 							restart: {
 								restart_id: launchedBy.restart_id,
@@ -2636,9 +2714,10 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 					};
 				};
 				const runs = attemptRows.map((attemptRow, idx) => {
-					if (idx === lastIdx) return toRunView(verifiedAttempt, idx);
 					try {
-						return toRunView(verifyAttemptRow(attemptRow, maybeCatalog?.currentVersion), idx);
+						const verified = (idx === lastIdx ? verifiedAttempt : undefined) ?? verifyAttemptRow(attemptRow, maybeCatalog?.currentVersion);
+						if (idx === lastIdx) verifiedAttempt = verified;
+						return toRunView(verified, idx);
 					} catch (error) {
 						return {
 							run_number: idx + 1,
@@ -2656,7 +2735,7 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 						};
 					}
 				});
-				const counts = verifiedAttempt.release_authorized
+				const counts = verifiedAttempt?.release_authorized
 					? deriveAttemptNodeCounts({
 						taskId: verifiedAttempt.task_id,
 						sessionDir: join(verifiedAttempt.canonical_checkout, ".pi", "agent-sessions", verifiedAttempt.task_id),
@@ -2668,11 +2747,14 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 					...restartFields,
 					...deletionFields,
 					runs,
-					attempt: {
-						...verifiedAttempt,
-						...(counts.node_counts ? { node_counts: counts.node_counts } : {}),
-						...(counts.node_counts_error ? { node_counts_error: counts.node_counts_error } : {}),
-					},
+					...(selector !== undefined && !receipt.outcome && runs[lastIdx]?.outcome ? { outcome: runs[lastIdx].outcome } : {}),
+					...(verifiedAttempt ? {
+						attempt: {
+							...verifiedAttempt,
+							...(counts.node_counts ? { node_counts: counts.node_counts } : {}),
+							...(counts.node_counts_error ? { node_counts_error: counts.node_counts_error } : {}),
+						},
+					} : {}),
 				};
 			}
 			return { ...receipt, ...restartFields, ...deletionFields };

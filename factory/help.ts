@@ -111,7 +111,19 @@ const GROUPS: readonly { title: string; commands: readonly CommandHelp[] }[] = [
 					["--verbose", "Show every node, the queue table, full IDs and the model ladder."],
 				],
 				examples: [["pi-factory status check-project --json", "Inspect one factory from a script."]],
-				seeAlso: ["monitor", "viewer"],
+				seeAlso: ["monitor", "receipt", "viewer"],
+			},
+			{
+				name: "receipt",
+				usage: "receipt <factory> <input> [--json]",
+				summary: "Show the brief, state, outcome and runs of one input",
+				details: [
+					"Read-only; works with the daemon down. Includes finished and discarded inputs, with node results and recorded errors when available.",
+					"<input> is a queue number (1–7 digits), full submission reference, full input ID, or unique prefix of either. Exact IDs and references win; ambiguous prefixes list their matches.",
+				],
+				options: [["--json", "Print the stored receipt and run evidence as JSON."]],
+				examples: [["pi-factory receipt check-project 2", "Read the receipt for queue number 2."]],
+				seeAlso: ["status", "submit", "discard"],
 			},
 			{
 				name: "monitor",

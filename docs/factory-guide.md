@@ -142,10 +142,17 @@ Run `./pi-factory serve` (or `pi-factory serve` if installed). It needs no syste
 | `stop [<factory>] [--yes]` | Fence new admissions and launches without cancelling active work or changing queued work, holds or pending requests. Without `<factory>` in a terminal, opens a chooser of unstopped managed factories. | Yes |
 | `resume [<factory>]` | Clear the stop fence. Without `<factory>` in a terminal, always shows a chooser of stopped managed factories (even with one candidate). Does not claim management; use `add` first for an unmanaged factory. | None |
 | `cancel [<factory>] [--yes]` | Request cancellation of the active released run. Without `<factory>` in a terminal, opens a chooser of managed factories with a running input. Check `status <factory>` for progress; acceptance isn't proof that it ended. | Yes |
+| `receipt <factory> <input> [--json]` | [Read an input's receipt](#read-an-inputs-receipt), including finished or discarded work. Works with the daemon down. | None |
 | `discard [<factory> [<input>]] [--yes]` | [Remove work from a managed factory's queue](#discard-work-from-the-terminal): discard a queued input, pending **Restart** or failed launch that never released, or cancel the running input. `<input>` is a queue number (1–7 digits), full reference, full input ID, or unique prefix; with `--yes`, only a full input ID or full reference is accepted. Without `<input>`, pick from a list in a terminal. | Yes |
 | `retry [<factory> [<input> [previous-attempt-id]]] [--yes]` | Retry only a launch durably proven never to have released. Without `<factory>` or `<input>` in a terminal, opens a chooser of retryable launches. `<input>` accepts the same forms as `discard`. Omit `[previous-attempt-id]` interactively to use the latest retryable attempt; `--yes` requires both exact input and attempt ID. This is not a retry of a released run. | Yes |
 | `respond [<factory> [<request-id> [<choice-id>]]] [--decline] [--guidance <text>] [--file <path\|->] [--yes]` | Answer a pending [Direction request](factory-direction.md). Without `<factory>`, `<request-id>`, or `<choice-id>` in a terminal, opens a chooser and prompts for optional guidance (or a replacement brief file for exhaustion `retry`). Ordinary requests can take optional guidance and a decline only where allowed. `--file -` requires `--yes`. | Yes |
 | `clear [<factory>] [--reason <text>] [--evidence <text>] [--acknowledge-unknown-effects] [--yes]` | Record operator [clearance](factory-settlement.md) for an eligible Capacity hold. Checks eligibility before prompting or using flags; without `<factory>` in a terminal, lists eligible holds (and prints reasons for ineligible ones). Prompts only for missing values, with the factory name typed verbatim for acknowledgement. Without a terminal, all flags including `--acknowledge-unknown-effects` are mandatory even with `--yes`. | Yes |
+
+#### Read an input's receipt
+
+Run `pi-factory receipt <factory> <input>` or `/factory receipt <factory> <input>` in Pi. Use the permanent queue number (1–7 digits), the full submission reference or input ID, or a unique prefix of either. Exact IDs and references win over numbers and prefixes. An ambiguous selector lists its matches.
+
+The receipt shows the brief, input state, recorded outcome, and each run with its node results and errors where evidence is available. It includes finished and discarded inputs and never changes the queue, runs or management state, even with the daemon down. For scripts, pass both arguments and `--json`; missing arguments produce a usage error.
 
 #### Discard work from the terminal
 
@@ -236,7 +243,7 @@ For detailed design guarantees per slice, see:
 
 The sections below describe the Pi `/factory` workflow. For interactive management, use a Pi session with a UI, a trusted project, and an available [Host](../bootstrap/HOST.md). For unattended management use the [daemon quick start](#quick-start-run-a-factory-unattended). Opening Pi alone does not take management from the daemon.
 
-- **Opening or inspecting a factory is read-only.** Starting Pi, running `/factory list`, `/factory inspect <factory-id>`, `/factory receipt <factory-id> <reference>`, or calling the `factory_inspect` tool never resumes management, mutates state, or launches a run.
+- **Opening or inspecting a factory is read-only.** Starting Pi, running `/factory list`, `/factory inspect <factory-id>`, `/factory receipt <factory-id> <input>`, or calling the `factory_inspect` tool never resumes management, mutates state, or launches a run.
 - **Worker sessions are fenced.** Factory mutating commands (`/factory publish`, `update`, `restore`, `resume`, `takeover`, `stop`, `discard`, `delete`, `submit`, `launch`, `retry`, `cancel`, `settle`, `clear`, `redeliver`, `respond`, `wake`, `outcome`) refuse to run inside Bootstrap worker sessions (`--bootstrap-worker-config`).
 - **`factory_inspect` is read-only.** It supports `list`, `inspect`, `queue` and `receipt`; it cannot delete a factory or confirm a command. Where a `/factory` command asks for confirmation, it uses Pi's interactive UI. The [CLI confirmation rules](#confirmations-and-exit-codes) are separate.
 
@@ -403,7 +410,7 @@ Establishes exclusive local management authority for the active Pi session incar
    - **Identical retry:** reusing the same `reference` with the exact same brief returns the original receipt and current disposition without consuming queue capacity or rebinding.
    - **Conflicting retry:** reusing the same `reference` with a different brief is rejected.
    - **Intentional repetition:** use a new `reference`.
-   - **Recover a receipt read-only:** `/factory receipt <factory-id> <reference>` or `factory_inspect` with `action: "receipt"`.
+   - **Recover a receipt read-only:** `pi-factory receipt <factory> <input>`, `/factory receipt <factory-id> <input>` or `factory_inspect` with `action: "receipt"`.
 
 ### Launch the FIFO head manually (or let the watcher advance)
 
@@ -474,7 +481,7 @@ Use the live footer for at-a-glance state, and drill down through authoritative 
      - `missing_result_file`: a referenced `*.result.json` file (required for review verdict or command-node outcome) is absent.
      - `corrupt_result_file`: a referenced `*.result.json` file escapes the session directory, is unreadable/malformed, or fails `parseCompletion` / review-verdict validation.
      - `corrupt_steering_evidence`: the run's `steering/` directory or record files could not be read or validated safely.
-4. **Receipt lookup:** `/factory receipt <factory-id> <reference>` (shows bound version, current disposition, every run in `runs` with restart reasons — a damaged earlier run is listed as `evidence unavailable` while the receipt still opens — `restarts`, `pending_restart` when active, `restart_called_off` when a pending restart was called off, latest `attempt`, `settlement`, and `node_counts`).
+4. **Receipt lookup:** `pi-factory receipt <factory> <input> --json` shows each run in `runs` with its restart reason, when present. It also reports `restarts`, an active `pending_restart` or `restart_called_off`, and the latest `attempt` with settlement and node counts when available.
 5. **Run & graph status:** `bootstrap_status({ task_id })` (note: omitted `auto_report` stays `false` and `auto_report: true` is refused on factory-managed runs), `/boot <task-id>`, `/bootgraph <task-id>`, and read-only `bootstrap_report({ task_id })` (note: passing `results` or `write_markdown` to `bootstrap_report` is refused for factory-managed runs).
 6. **Handoff recovery evidence:** `bootstrap_recover({ task_id, action: "inspect" })` (read-only) and `/factory redeliver <factory-id> <successor-node> [source-node]` (resends only a demonstrably unclaimed handoff under managing authority).
 

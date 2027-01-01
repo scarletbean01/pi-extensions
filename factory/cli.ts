@@ -27,6 +27,7 @@ import {
 	FactoryStatusNotFoundError,
 	readFactoryStatusDetail,
 	readFactoryStatusList,
+	resolveFactoryTarget,
 	type StatusDetailResult,
 	type StatusListResult,
 	stripTerminalControl,
@@ -40,6 +41,7 @@ import {
 } from "./service.ts";
 import { commandHelpText, manPage, overviewText, usageText } from "./help.ts";
 import { runRunCommand } from "./run.ts";
+import { formatReceipt } from "./receipt.ts";
 import { getFactoryViewerStatus, startFactoryViewer, stopFactoryViewer } from "./viewer-command.ts";
 import { createViewerReader } from "./viewer/server.ts";
 import {
@@ -96,6 +98,32 @@ async function probeDaemonForStatus(env: NodeJS.ProcessEnv, signal?: AbortSignal
 		};
 	}
 	return probeDaemon(socketPath, undefined, signal);
+}
+
+function runReceipt(rest: string[]): number {
+	const usage = "Usage: pi-factory receipt <factory> <input> [--json]";
+	let parsed;
+	try {
+		parsed = parseArgs({ args: rest, options: { json: { type: "boolean" } }, allowPositionals: true });
+	} catch (error) {
+		process.stderr.write(`${safeCommandText(formatCommandError(error).message)}\n${usage}\n`);
+		return DAEMON_EXIT_CODES.usage;
+	}
+	const [target, input] = parsed.positionals;
+	if (parsed.positionals.length !== 2 || !target?.trim() || !input?.trim()) {
+		process.stderr.write(`${usage}\n`);
+		return DAEMON_EXIT_CODES.usage;
+	}
+	try {
+		const reader = createViewerReader({ statePath: resolveFactoryStatePath(process.env), env: process.env });
+		const { factoryId, factoryName } = resolveFactoryTarget(reader, target);
+		const receipt = reader.op({ action: "receipt", factory_id: factoryId, input });
+		process.stdout.write(`${parsed.values.json ? JSON.stringify(receipt, null, 2) : formatReceipt(factoryName, receipt)}\n`);
+		return DAEMON_EXIT_CODES.ok;
+	} catch (error) {
+		process.stderr.write(`${safeCommandText(formatCommandError(error).message)}\n`);
+		return DAEMON_EXIT_CODES.error;
+	}
 }
 
 async function runStatus(rest: string[]): Promise<number> {
@@ -1276,6 +1304,7 @@ async function main(argv: string[]): Promise<number> {
 		return runMonitor(resolveFactoryStatePath(process.env), options);
 	}
 	if (subcommand === "status") return runStatus(rest);
+	if (subcommand === "receipt") return runReceipt(rest);
 	if (subcommand === "viewer") return runViewer(rest);
 	if (subcommand === "serve") return runServe(rest);
 	if (subcommand === "install" || subcommand === "uninstall") return runServiceChange(subcommand, rest);
