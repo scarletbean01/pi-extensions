@@ -391,7 +391,8 @@ export async function startViewer(
             const filter = url.searchParams.get("filter") ?? "open";
             if (filter !== "open" && filter !== "all") { json(res, 400, { error: "Invalid queue filter" }); return; }
             const result = op({ action: "inspect", factory_id: id });
-            json(res, 200, queueSnapshot(result, id, filter, blockedPaths)); return;
+            json(res, 200, queueSnapshot(result, id, filter, blockedPaths,
+              reference => op({ action: "receipt", factory_id: id, reference }))); return;
           }
           if (view === "receipts") {
             let reference: string;

@@ -117,6 +117,7 @@ export function queueSnapshot(
 	factoryId: string,
 	filter: QueueFilter,
 	blockedPaths: readonly string[] = [],
+	readReceipt?: (reference: string) => InputReceipt,
 ) {
 	const damagedVersions = new Set(
 		inspection.versions.filter(v => Boolean(v.corrupt_reason)).map(v => v.version),
@@ -154,9 +155,25 @@ export function queueSnapshot(
 		};
 	});
 
-	const entries = filter === "all"
-		? allRows
-		: allRows.filter(row => row.uncertain || !row.is_final);
+	const recentCauses = new Map<string, string>();
+	if (readReceipt && filter === "all" && !inspection.deleted) {
+		const stamp = (row: typeof allRows[number]) => Date.parse(row.finished_at ?? row.accepted_at) || 0;
+		const recent = allRows.filter(row => row.is_final).sort((a, b) => stamp(b) - stamp(a) || b.queue_position - a.queue_position).slice(0, 5);
+		for (const row of recent) {
+			if (row.disposition !== "settled" || (row.run_outcome !== "failed" && row.run_outcome !== "partial")) continue;
+			try {
+				const run = readReceipt(row.reference).runs?.find(item => item.attempt_id === row.attempt_id);
+				if (!run) continue;
+				const node = run.nodes?.find(node => node.failure && ["failed", "partial", "needs_attention"].includes(node.state));
+				const raw = node?.failure ? `${node.node_id}: ${node.failure.summary}` : run.error;
+				if (raw) recentCauses.set(row.input_id, sanitizeOperatorText(raw, 240, blockedPaths));
+			} catch { /* Unavailable diagnostics do not make the queue unreadable. */ }
+		}
+	}
+	const entries = filter === "all" ? allRows.map(row => {
+		const cause = recentCauses.get(row.input_id);
+		return cause ? { ...row, failure_cause: cause } : row;
+	}) : allRows.filter(row => row.uncertain || !row.is_final);
 
 	const anyUncertain = Boolean(
 		inspection.uncertainty.length

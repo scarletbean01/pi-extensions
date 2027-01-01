@@ -2814,6 +2814,10 @@ test("Ticket 05: Live state covers closed set (idle, waiting, blocked, running, 
         assert.equal(live.capacity_release, "released");
         assert.equal(live.graph.evidence, "available");
         assert.equal(live.graph.failure_cause, "build: Build failed");
+        const queue = await (await fetch(`${viewer.url}/api/factories/${fac.factory_id}/queue?filter=all`)).json() as any;
+        assert.equal(queue.entries.find((row: any) => row.attempt_id === run1.attempt_id).failure_cause, "build: Build failed");
+        const receipt = await (await fetch(`${viewer.url}/api/factories/${fac.factory_id}/receipts?reference=t05-ref-1`)).json() as any;
+        assert.equal(receipt.runs[0].nodes[0].failure.summary, "Build failed");
         assert.equal(live.head_status.eligible, false);
         assert.equal(live.head_status.blocking_kind, "empty");
         assert.equal(live.head_status.input.absence, "no records");
