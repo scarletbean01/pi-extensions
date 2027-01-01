@@ -1,4 +1,5 @@
 import type { Inspection, ReleasedFactoryRun } from "../operations.ts";
+import { nodeFailureSummary } from "../failure-summary.ts";
 import { aggregateRun } from "../../bootstrap/outcomes.ts";
 import { inboundEdgesOf } from "../../bootstrap/session-store.ts";
 import {
@@ -143,8 +144,18 @@ function projectGraph(
     ...depEdges,
     ...feedbackEdges.map(({ target_link: _link, ...rest }) => rest),
   ];
+  let failureCause: string | undefined;
+  for (const status of ["failed", "needs_attention", "partial", "blocked"]) {
+    for (const [id, observation] of observations) {
+      if (observation.status !== status) continue;
+      const failure = nodeFailureSummary(observation, resolved.runBlockedPaths);
+      if (failure) { failureCause = sanitizeOperatorText(`${id}: ${failure.summary}`, 240, resolved.runBlockedPaths); break; }
+    }
+    if (failureCause) break;
+  }
   return {
     evidence: "available" as const,
+    ...(failureCause ? { failure_cause: failureCause } : {}),
     bound_version,
     topology: definition.topology,
     nodes,

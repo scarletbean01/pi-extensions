@@ -159,6 +159,7 @@ export function isLastRunSummary(value: LastRunValue): value is LastRunSummary {
 }
 
 export interface StatusFactoryRow {
+	failure_cause?: string;
 	factory_id: string;
 	name: string;
 	current_version: string;
@@ -1181,6 +1182,7 @@ export function readFactoryStatusList(reader: ViewerReader, daemon?: DaemonStatu
 				summary,
 				run_attempt_id: ev.liveRunAttemptId,
 				last_run: ev.lastRun,
+				...(ev.live.graph.evidence === "available" && ev.live.graph.failure_cause ? { failure_cause: ev.live.graph.failure_cause } : {}),
 				...(ev.managedByRun ? { managed_by_run: true } : {}),
 				...(nextAction ? { next_action: nextAction } : {}),
 			});

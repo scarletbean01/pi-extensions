@@ -3388,8 +3388,8 @@ function attentionReason(item) {
   if (item.source === "restart_skipped") return T.attention_restart_skipped_reason(item.reason, item.skipAction);
   if (item.source === "restart_exhausted") return T.attention_restart_exhausted_reason;
   if (item.source === "previous_report_unavailable") return T.attention_previous_report_unavailable_reason(item.reason);
-  if (item.source === "failed_run") return T.attention_failed_run_reason;
-  if (item.source === "result") return T.attention_result_reason;
+  if (item.source === "failed_run") return item.reason || T.attention_failed_run_reason;
+  if (item.source === "result") return item.reason || T.attention_result_reason;
   return T.attention_notice_reason;
 }
 

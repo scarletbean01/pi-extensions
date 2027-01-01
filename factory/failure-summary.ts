@@ -17,7 +17,7 @@ export function nodeFailureSummary(obs: ResolvedNodeObservation, blockedPaths: r
 	const result = obs.result_record?.result;
 	const disp = obs.disposition_record;
 	const command = result?.command_evidence ?? disp?.command_evidence;
-	const delegate = result?.delegate_evidence ?? disp?.delegate_evidence;
+	const delegate = obs.result_record?.delegate_evidence ?? disp?.delegate_evidence;
 	const tokens = collectArtifactPathTokens(result?.artifacts, blockedPaths[0]);
 	const safe = (raw: string | undefined | null, limit: number) => raw ? sanitizeOperatorText(raw, limit, blockedPaths, tokens) : "";
 	const trace = projectFailureTrace(obs, blockedPaths, tokens);

@@ -2114,6 +2114,8 @@
     const proposals = [];
     const failedRuns = [];
     const results = [];
+    const failureFor = (attemptId) => attemptId && live?.run?.attempt_id === attemptId
+      ? attentionText(live.graph?.failure_cause) : undefined;
     const pendingRestarts = [];
     const restartSkipped = [];
     const restartExhausted = [];
@@ -2251,7 +2253,7 @@
               source: "failed_run",
               view: "work",
               linkReference: attentionText(entryByInput.get(ids.inputId)?.reference),
-              reason: attentionText(item.reason),
+              reason: failureFor(ids.attemptId) || attentionText(item.reason),
               ...(retryCommand ? { retryCommand } : {}),
               ...ids,
             });
@@ -2264,7 +2266,7 @@
         if (entry.disposition === "cleared" || entry.disposition === "discarded" || (entry.run_outcome !== "failed" && entry.run_outcome !== "partial")) continue;
         const inputId = attentionText(entry.input_id);
         if (inputId && reported.has(inputId)) continue;
-        results.push({ key: `result:${inputId || entry.reference}`, tier: "failure", source: "result", view: "work", outcome: entry.run_outcome, reference: attentionText(entry.reference), linkReference: attentionText(entry.reference), inputId });
+        results.push({ key: `result:${inputId || entry.reference}`, tier: "failure", source: "result", view: "work", outcome: entry.run_outcome, reference: attentionText(entry.reference), linkReference: attentionText(entry.reference), inputId, reason: failureFor(entry.attempt_id) });
       }
     }
     const notices = unconfirmed ? [{ key: "notice:uncertain", tier: "notice", source: "uncertain", view: "work" }] : [];

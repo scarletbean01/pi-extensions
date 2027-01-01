@@ -139,7 +139,7 @@ export function queueSnapshot(
 			is_final: isFinal,
 			uncertain,
 			accepted_at: entry.accepted_at,
-			...(runOutcome ? { run_outcome: runOutcome } : {}),
+			...(runOutcome ? { run_outcome: runOutcome, attempt_id: entry.attempt?.attempt_id } : {}),
 			...(endedAt ? { finished_at: endedAt } : {}),
 			is_head: inspection.head_status.input_id === entry.input_id,
 			...receiptLinks(factoryId, entry.reference),

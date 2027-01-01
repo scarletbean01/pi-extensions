@@ -2813,6 +2813,7 @@ test("Ticket 05: Live state covers closed set (idle, waiting, blocked, running, 
         assert.equal(live.settlement, "settled");
         assert.equal(live.capacity_release, "released");
         assert.equal(live.graph.evidence, "available");
+        assert.equal(live.graph.failure_cause, "build: Build failed");
         assert.equal(live.head_status.eligible, false);
         assert.equal(live.head_status.blocking_kind, "empty");
         assert.equal(live.head_status.input.absence, "no records");

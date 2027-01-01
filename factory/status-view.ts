@@ -267,7 +267,7 @@ function queueRows(detail: StatusDetailResult, verbose: boolean, width: number):
 }
 
 function graphBlock(detail: StatusDetailResult, options: Required<Pick<ViewOptions, "width" | "color" | "verbose">>): Row[] {
-	if (!options.verbose && detail.state === "ended" && detail.live?.outcome === "succeeded" && detail.live.settlement === "settled") return [];
+	if (!options.verbose && detail.state === "ended" && detail.live && "outcome" in detail.live && detail.live.outcome === "succeeded" && detail.live.settlement === "settled") return [];
 	if (detail.graph.evidence !== "available") {
 		const label = detail.graph.evidence === "unavailable" ? "evidence unavailable" : "not applicable";
 		// "Not applicable" is the normal state between runs and says nothing the badge does not.
@@ -759,7 +759,7 @@ function factoryEntry(row: StatusFactoryRow, refused: boolean, advancePhase: Dae
 			: row.needs_you_reason ?? summary?.reason ?? "";
 	const target = /^[A-Za-z0-9._:-]{1,128}$/u.test(row.name) ? row.name : row.factory_id;
 	const next = attention > 0 ? `see pi-factory status ${target}` : "";
-	const note = action ? "" : (problem ? clean(reason || next) : "");
+	const note = row.failure_cause ? clean(row.failure_cause) : action ? "" : (problem ? clean(reason || next) : "");
 	// A narrow pane keeps as much of the name as it can, so the state there is the shortest form.
 	const ended = summary?.state === "ended" ? formatFactoryEndedWord(row) : null;
 	const state = marker || (uncertain ? "uncertain" : row.needs_you ? "needs you" : ended ? `ended/${ended}` : label);
