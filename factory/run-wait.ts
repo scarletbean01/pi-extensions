@@ -15,16 +15,19 @@ import { sanitizeOperatorText } from "./viewer/sanitize.ts";
 
 const WAIT_POLL_MS = 500;
 const MAX_CONSECUTIVE_READ_FAILURES = 40;
-/**
- * How long a condition must last before `run` stops for it, besides the watcher passes it must outlast
- * (`PASSES_TO_ACT`), so that what the watcher or a node is about to change does not end the wait.
+/*
+ * `run` gives up only on what the records show cannot move without help. A run that is merely quiet may be waiting its
+ * turn for the checkout, for a model to start or for another node, so it waits for it; `--timeout` bounds that.
+ *
+ * How long such a condition must last, besides the watcher passes it must outlast (`PASSES_TO_ACT`), so that what the
+ * watcher is about to change does not end the wait.
  */
 const LAUNCH_BLOCKED_MS = 7_000;
 const NEEDS_YOU_MS = 10_000;
 const STILL_HELD_MS = 15_000;
 const NON_RELEASE_PROOF_MS = 20_000;
-/** With nothing running and nothing changing for this long, no other rule is going to apply. */
-const QUIET_MS = 60_000;
+/** With no node able to move for this long, no rule with a cause of its own is going to apply. */
+const STUCK_MS = 60_000;
 /** Watcher passes that must complete while a condition lasts: one may already be under way when it appears. */
 const PASSES_TO_ACT = 2;
 /** Head blockers that do not clear by waiting. A held factory or checkout is judged by what its holder does. */
@@ -109,40 +112,94 @@ function nodeStates(detail: StatusDetailResult): ReadonlyArray<{ id: string; sta
 	return graph?.evidence === "available" ? graph.nodes : [];
 }
 
-/** Whether a node is doing work now, so that the run can still change without anybody's help. */
-function nodeRunning(detail: StatusDetailResult): boolean {
-	return nodeStates(detail).some(node => node.status === "running");
+interface Outlook {
+	/** Some node is working, or nothing shows that it cannot. */
+	canMove: boolean;
+	/** No node can, and at least one has failed or needs a person: finished nodes alone do not show it. */
+	stuck: boolean;
 }
 
-interface Holder {
-	/** It is doing work now, or its manager is about to. */
-	moving: boolean;
-	/** Why it will not free the factory or checkout by itself. */
-	stall?: string;
+/** Whether the nodes of a run can still move without anybody's help. */
+function outlook(detail: StatusDetailResult): Outlook {
+	const graph = detail.live?.graph;
+	if (graph?.evidence !== "available") return { canMove: false, stuck: false };
+	const nodes = new Map(graph.nodes.map(node => [node.id, node]));
+	const asking = new Set(detail.needs_you_items.map(item => item.node_id));
+	/** It has failed, or waits for a person. */
+	const failed = (id: string) => nodes.get(id)?.status === "needs_attention" || (nodes.get(id)?.status !== "running" && asking.has(id));
+	/** Every node it depends on has failed or is itself waiting only on failed ones. */
+	const starved = (id: string): boolean => {
+		const sources = graph.edges.filter(edge => edge.kind === "dependency" && edge.to === id).map(edge => edge.from);
+		return sources.length > 0 && sources.every(source => failed(source) || starved(source));
+	};
+	/** A parked node moves again only on its review loop's verdict, which a failed member of the loop holds up. */
+	const loopFailed = (id: string) => graph.feedback_edges.some(edge => {
+		const members = [edge.from, edge.to, ...edge.loop_body];
+		return members.includes(id) && members.some(failed);
+	});
+	const movable = graph.nodes.some(node => {
+		if (node.status === "running") return true;
+		if (failed(node.id) || (node.status !== "waiting" && node.status !== "pending")) return false;
+		return node.parked ? !loopFailed(node.id) : !starved(node.id);
+	});
+	return { canMove: movable, stuck: !movable && graph.nodes.some(node => failed(node.id)) };
+}
+
+/** Whether an automatic **Restart** may still follow this launch once its non-release is proven. */
+function mayRestart(reader: ViewerReader, factoryId: string, attempt: Attempt): boolean {
+	try {
+		const { definition } = reader.op({ action: "inspect", factory_id: factoryId, version: attempt.bound_version });
+		return !definition || (definition.restart?.max_restarts ?? 0) > 0;
+	} catch {
+		return true;
+	}
 }
 
 /** The run that holds the factory or checkout for another input than ours. */
+interface Holder {
+	/** Why the records show that it will not free them by itself; absent while it may. */
+	stall?: string;
+	/** What `stall` was concluded from, so that a change starts the wait again. */
+	signature: string;
+}
+
+/**
+ * Judge a holder by its records alone: another process's watcher may manage it, whose passes `run` cannot see, so that
+ * a failed node it has yet to move, or a settlement it has yet to make, shows nothing.
+ */
 function observeHolder(context: WaitContext, hold: Hold): Holder {
 	const { reader } = context;
+	const signature = [hold.task_id];
+	const judge = (stall?: string): Holder => ({ ...(stall ? { stall } : {}), signature: signature.join() });
 	try {
 		const view = reader.op({ action: "inspect", factory_id: hold.factory_id });
-		const { detail } = readFactoryRunStatus(reader, hold.factory_id);
+		const { detail, nodeFailures } = readFactoryRunStatus(reader, hold.factory_id);
 		const attempt = view.attempts.find(item => item.attempt_id === hold.attempt_id);
 		const managed = view.factory.management === "managed";
-		const released = attempt?.release_authorized === true;
-		if (released && nodeRunning(detail)) return { moving: true };
-		if (attempt && !released) {
-			const restarts = view.queue.some(entry => entry.input_id === hold.input_id && entry.has_pending_restart);
-			return managed && (attempt.state === "reserved" || restarts) ? { moving: true } : { moving: false, stall: "its launch failed" };
+		// Our private manager watches this factory, so its passes and its being the only launcher count.
+		const ours = hold.factory_id === context.factoryId;
+		signature.push(String(attempt?.state), JSON.stringify(nodeStates(detail).map(node => [node.id, node.status])));
+		if (attempt && !attempt.release_authorized) {
+			if (view.queue.some(entry => entry.input_id === hold.input_id && entry.has_pending_restart) && managed) return judge();
+			if (attempt.state === "reserved") return judge(ours ? "its launch was left unfinished" : managed ? undefined : "no process manages it");
+			const unproven = attempt.state === "failed_before_release";
+			return judge(unproven && managed && mayRestart(reader, hold.factory_id, attempt) ? undefined : "its launch failed");
 		}
-		const stall = detail.needs_you_items.length ? "it needs a person"
-			: detail.uncertain ? "its evidence is uncertain"
-			: !managed ? "no process manages it"
-			: detail.state === "ended" ? "its run has ended and the capacity was not released"
-			: undefined;
-		return { moving: false, ...(stall ? { stall } : {}) };
+		const { canMove, stuck } = outlook(detail);
+		if (canMove) return judge();
+		const asks = detail.needs_you_items.length > 0;
+		if (detail.state === "ended") {
+			if (!managed) return judge(asks ? "it needs a person" : "no process manages it");
+			const unknown = attempt?.settlement?.execution_settlement.state === "unknown";
+			return judge(unknown ? "its run has ended and the capacity cannot be released" : undefined);
+		}
+		if (asks) return judge("it needs a person");
+		if (detail.uncertainty.some(item => !nodeFailures.has(item))) return judge("its evidence is uncertain");
+		if (!managed) return judge("no process manages it");
+		return judge(ours && stuck ? "none of its nodes can move" : undefined);
 	} catch {
-		return { moving: false, stall: "its records cannot be read" };
+		// A store that cannot be read just now shows nothing about the holder.
+		return judge();
 	}
 }
 
@@ -247,13 +304,11 @@ function holderStop(context: WaitContext, { input }: Observation, hold: Hold, wh
 	};
 }
 
-/** Nothing runs, nothing is about to, and no rule with a cause of its own applies. */
-function quietStop(context: WaitContext, observation: Observation, watching: boolean): RunStop {
+/** Nothing can move it and no rule with a cause of its own applies. */
+function stuckStop(context: WaitContext, observation: Observation, watching: boolean): RunStop {
 	const { factoryId, inputId } = context;
 	const { view, detail } = observation;
-	const why = watching
-		? `nothing of it is running and nothing has changed for ${QUIET_MS / 1000} s`
-		: "the private manager stopped watching the factory";
+	const why = watching ? "none of its nodes can move" : "the private manager stopped watching the factory";
 	const head = view.head_status.input_id === inputId && !view.head_status.eligible ? view.head_status.reason : undefined;
 	if (!holdsCapacity(view, inputId)) return notStartedStop(context, observation, head ?? why);
 	const states = nodeStates(detail).filter(node => node.status !== "succeeded").map(node => `${node.id} ${node.status}`);
@@ -356,7 +411,7 @@ export async function waitForStop(context: WaitContext): Promise<RunStop | undef
 			const restartPending = Boolean(input.has_pending_restart);
 			if (cancelling) context.requestCancel(restartPending);
 
-			const running = nodeRunning(detail);
+			const { canMove, stuck } = outlook(detail);
 			const unreleased = attempt && !attempt.release_authorized && (attempt.state === "failed_before_release" || attempt.state === "proven_not_released")
 				? attempt : undefined;
 			const released = Boolean(attempt?.release_authorized) && !restartPending;
@@ -364,8 +419,11 @@ export async function waitForStop(context: WaitContext): Promise<RunStop | undef
 			const proven = unreleased?.state === "proven_not_released";
 			const willRestart = proven && restartPending && !unreleased?.retry_eligibility?.replaces_pending_restart;
 			const unprovenTooLong = lasted("unproven", Boolean(unreleased) && !proven, NON_RELEASE_PROOF_MS, unreleased?.attempt_id);
-			if (unreleased && !cancelling && ((proven && !willRestart) || unprovenTooLong)) return launchFailedStop(context, unreleased);
-			// A launch is made within one watcher pass, so a reservation that outlasts passes is not going to move.
+			// While the proof is outstanding a Restart may still follow, unless the factory never makes one.
+			if (unreleased && !cancelling && (proven ? !willRestart : unprovenTooLong && !mayRestart(context.reader, factoryId, unreleased))) {
+				return launchFailedStop(context, unreleased);
+			}
+			// Our watcher is the only launcher and launches within a pass, so a reservation that outlasts passes is orphaned.
 			const reserved = attempt && !attempt.release_authorized && attempt.state === "reserved" ? attempt : undefined;
 			if (lasted("reserved", Boolean(reserved), NON_RELEASE_PROOF_MS, reserved?.attempt_id)) {
 				return launchFailedStop(context, reserved!, { error: errors.find(entry => entry.factory_id === factoryId)?.reason });
@@ -377,16 +435,18 @@ export async function waitForStop(context: WaitContext): Promise<RunStop | undef
 				const blocked = !released && (!unreleased || willRestart) && head.input_id === inputId && !head.eligible
 					&& LASTING_HEAD_BLOCKERS.has(head.blocking_kind ?? "");
 				if (lasted("blocked", blocked, LAUNCH_BLOCKED_MS)) return notStartedStop(context, observation, head.reason ?? "");
-				const needsYou = released && !running && detail.needs_you_items.some(item => !item.request_id);
+				const needsYou = released && !canMove && (stuck || detail.state === "ended") && detail.needs_you_items.some(item => !item.request_id);
 				if (lasted("needs-you", needsYou, NEEDS_YOU_MS)) return needsYouStop(context, detail);
 			}
-			// A failed node waits for the watcher and for the other nodes; damaged evidence does not get better.
-			const damaged = !detail.uncertainty.length || detail.uncertainty.some(item => !nodeFailures.has(item));
-			if (lasted("uncertain", detail.uncertain && (damaged || !running), STILL_HELD_MS, detail.uncertainty.join("\n"))) {
+			// A failed node waits for the watcher and for the nodes that can move; damaged evidence does not get better.
+			const damaged = detail.uncertainty.some(item => !nodeFailures.has(item));
+			if (lasted("uncertain", detail.uncertain && (damaged || stuck), STILL_HELD_MS, detail.uncertainty.join("\n"))) {
 				return { state: "uncertain", reason: detail.uncertainty.join("; ") || "The run's evidence is uncertain.", nextSteps: [inspectStep(factoryId), handOver(factoryId)] };
 			}
 			// With a Restart pending too: settling its predecessor frees the capacity, so a lasting hold is stuck.
-			const endedButHeld = Boolean(attempt?.release_authorized) && holdsCapacity(view, inputId) && detail.state === "ended";
+			// An unsettled execution names something that may still finish; a settled or unreadable one does not.
+			const settlement = attempt?.release_authorized ? attempt.settlement?.execution_settlement.state : undefined;
+			const endedButHeld = holdsCapacity(view, inputId) && detail.state === "ended" && settlement !== undefined && settlement !== "unsettled";
 			if (lasted("ended-held", endedButHeld, STILL_HELD_MS)) {
 				const why = attempt?.settlement?.execution_settlement.reason;
 				return { state: "held", reason: `The run ended but its capacity is still held${why ? `: ${why}` : "."}`, nextSteps: [inspectStep(factoryId), handOver(factoryId)] };
@@ -394,17 +454,14 @@ export async function waitForStop(context: WaitContext): Promise<RunStop | undef
 			const hold = view.capacity.blocking_hold;
 			const foreign = hold && hold.input_id !== inputId ? hold : undefined;
 			const holder = foreign && observeHolder(context, foreign);
-			if (lasted("holder", Boolean(holder?.stall) && !cancelling, STILL_HELD_MS, foreign?.task_id)) {
+			if (lasted("holder", Boolean(holder?.stall) && !cancelling, STILL_HELD_MS, holder?.signature)) {
 				return holderStop(context, observation, foreign!, holder!.stall!);
 			}
-			const signature = JSON.stringify([
-				input.disposition, restartPending, attempt?.attempt_id, attempt?.state, hold?.task_id, detail.state,
-				view.head_status.blocking_kind, view.head_status.reason, detail.uncertainty,
-				nodeStates(detail).map(node => [node.id, node.status]),
-			]);
-			const idle = !running && !holder?.moving;
-			if (lasted("quiet", idle, watcher.watching ? QUIET_MS : LAUNCH_BLOCKED_MS, signature)) {
-				return quietStop(context, observation, watcher.watching);
+			// With nobody watching, nothing is launched or settled; otherwise the run itself has to be stuck.
+			const idle = watcher.watching ? released && holdsCapacity(view, inputId) && stuck : !canMove;
+			const signature = JSON.stringify(nodeStates(detail).map(node => [node.id, node.status]));
+			if (lasted("stuck", idle, watcher.watching ? STUCK_MS : LAUNCH_BLOCKED_MS, signature)) {
+				return stuckStop(context, observation, watcher.watching);
 			}
 		}
 		if (deadline && Date.now() >= deadline.at) return timedOutStop(context, observation, deadline.seconds);

@@ -3,7 +3,8 @@
  * seam. These tests sit out the grace periods, so they run side by side.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test, type TestContext } from "node:test";
 import type { GenerateRequest } from "./lifecycle.ts";
@@ -22,7 +23,7 @@ const sessionDirOf = (setup: Setup, factoryId: string) =>
  * A Command node `a` that works until its gate opens, beside agent nodes that only acknowledge readiness. Their
  * persona has one model per entry of `rungs`, so that a test can fail them the way an unreachable model does.
  */
-function publishLadders(setup: Setup, agents: GenerateRequest["agents"], { rungs, holdStart }: { rungs: number; holdStart?: string }): { factoryId: string; openGate: () => void } {
+function publishLadders(setup: Setup, agents: GenerateRequest["agents"], { rungs, holdStart, first }: { rungs: number; holdStart?: string; first?: string }): { factoryId: string; openGate: () => void } {
 	const { f, ops, agentDir, stubAgentNodes } = setup;
 	const models = ["cheap", "strong"].slice(-rungs);
 	writeFileSync(join(agentDir, "bootstrap.json"), JSON.stringify({
@@ -31,7 +32,7 @@ function publishLadders(setup: Setup, agents: GenerateRequest["agents"], { rungs
 	mkdirSync(join(f.cwd, ".pi", "agents"), { recursive: true });
 	writeFileSync(join(f.cwd, ".pi", "agents", "laddered.md"), `---\nname: laddered\ndescription: d\nmodels: ${models.map(name => `${name} x1`).join(", ")}\n---\nx\n`);
 	// The Command node `a` (instance `a1-a`) keeps its own script; a node's later models get new instances.
-	stubAgentNodes({ only: "*/a[23]-*", holdStart });
+	stubAgentNodes({ only: "*/a[23]-*", holdStart, first });
 	const gatePath = join(f.root, "gate-a");
 	const script = `const fs = require("node:fs"); const wait = () => fs.existsSync(${JSON.stringify(gatePath)}) || !fs.existsSync(${JSON.stringify(f.root)}) ? process.exit(0) : setTimeout(wait, 50); wait();`;
 	const draft: GenerateRequest = {
@@ -122,7 +123,7 @@ describe("pi-factory run that waits", { concurrency: 5 }, () => {
 		await waitFor(() => nodeStatuses(setup, factoryId), nodes => nodes.a === "succeeded");
 	});
 
-	test("pi-factory run ends when its run stays with nothing running and nothing changing", { timeout: 180_000 }, async t => {
+	test("pi-factory run keeps waiting while a node has not started, until --timeout", { timeout: 180_000 }, async t => {
 		const setup = setupRun(t);
 		const { env, runCwd, brief, f, ops, stubAgentNodes } = setup;
 		if (!await hasPi(t, env)) return;
@@ -133,14 +134,15 @@ describe("pi-factory run that waits", { concurrency: 5 }, () => {
 		};
 		const factoryId = ops({ action: "publish", name: "idle", draft, sessionModel }).factory_id;
 
-		const run = startCli(["run", "idle", "--file", brief, "--json"], env, runCwd, 150_000);
+		const run = startCli(["run", "idle", "--file", brief, "--timeout", "75", "--json"], env, runCwd, 150_000);
 		t.after(() => { run.child.kill("SIGKILL"); });
 		const result = await run.done;
 
 		assert.equal(result.status, 7, result.stdout + result.stderr);
 		const output = JSON.parse(result.stdout);
-		assert.equal(output.state, "held");
-		assert.match(output.reason, /nothing has changed for 60 s\. Nodes: build pending/);
+		// Nothing shows that the node cannot start: only the operator's own limit ends the wait.
+		assert.equal(output.state, "timed_out");
+		assert.match(output.reason, /Timed out after 75 s\. Run .* still holds capacity/);
 		assertReleasedAndHeld(setup, factoryId, "released");
 	});
 
@@ -148,13 +150,14 @@ describe("pi-factory run that waits", { concurrency: 5 }, () => {
 	 * Start `run` on a second factory of the same checkout and hold its launch back until `first` has taken the
 	 * checkout, so that the checkout is held only once the second input is accepted.
 	 */
-	async function startBehind(t: TestContext, setup: Setup, first: () => Promise<void>, { agents = false } = {}) {
+	async function startBehind(t: TestContext, setup: Setup, first: () => Promise<void>, { agents = false, prepare }: { agents?: boolean; prepare?: (hc: string) => void } = {}) {
 		const { env, runCwd, brief, f, publish, interceptHc, stubAgentNodes } = setup;
 		const second = publish("second", "console.log('second')").factory_id;
 		const gate = join(f.root, "preflight-gate");
 		writeFileSync(gate, "");
 		const hold = `[ "$HOLD_PREFLIGHT" = 1 ] && [ "$1" = server ] && while [ -e "${gate}" ] && [ -d "${f.root}" ]; do sleep 0.1; done`;
-		if (agents) stubAgentNodes({ first: hold });
+		if (prepare) prepare(hold);
+		else if (agents) stubAgentNodes({ first: hold });
 		else interceptHc(hold);
 		const run = startCli(["run", second, "--file", brief, "--json"], { ...env, HOLD_PREFLIGHT: "1" }, runCwd, 150_000);
 		t.after(() => { run.child.kill("SIGKILL"); });
@@ -289,5 +292,87 @@ describe("pi-factory run that waits", { concurrency: 5 }, () => {
 		assert.equal(again.status, 7, again.stderr);
 		assert.equal(JSON.parse(again.stdout).state, "launch_failed");
 		assert.equal(JSON.parse(again.stdout).input_id, JSON.parse(first.stdout).input_id);
+	});
+
+	test("pi-factory run waits as long as its node waits for another run's checkout lease", { timeout: 200_000 }, async t => {
+		const setup = setupRun(t);
+		const { env, runCwd, brief, f, publish } = setup;
+		if (!await hasPi(t, env)) return;
+		const factoryId = publish("demo", "console.log('ok')").factory_id;
+		// Another Bootstrap run, outside any factory, has the checkout to itself until it is told to let go.
+		const held = join(f.root, "lease-held");
+		const letGo = join(f.root, "lease-release");
+		const script = join(f.root, "lease.mjs");
+		writeFileSync(script, [
+			`import { existsSync, writeFileSync } from "node:fs";`,
+			`import { acquireCheckoutObservation } from ${JSON.stringify(new URL("./checkout-observation.ts", import.meta.url).href)};`,
+			`const lease = await acquireCheckoutObservation({ projectCwd: ${JSON.stringify(f.cwd)}, runId: "other", nodeId: "other", instanceId: "other", attemptId: "other.1", mode: "exclusive", waitMs: 2000 });`,
+			`writeFileSync(${JSON.stringify(held)}, "");`,
+			`while (!existsSync(${JSON.stringify(letGo)}) && existsSync(${JSON.stringify(f.root)})) await new Promise(wake => setTimeout(wake, 100));`,
+			`lease.release();`,
+		].join("\n"));
+		const holder = spawn(process.execPath, ["--experimental-strip-types", script], { env, stdio: "ignore" });
+		t.after(() => { holder.kill("SIGKILL"); });
+		await waitFor(async () => existsSync(held), Boolean);
+
+		const run = startCli(["run", "demo", "--file", brief, "--json"], env, runCwd, 170_000);
+		t.after(() => { run.child.kill("SIGKILL"); });
+		// Longer than any limit `run` puts on a run that cannot be seen to move.
+		await pause(75_000);
+
+		assert.equal(run.child.exitCode, null, run.progress());
+		assert.deepEqual(await nodeStatuses(setup, factoryId), { check: "waiting" });
+		writeFileSync(letGo, "");
+		const result = await run.done;
+		assert.equal(result.status, 0, result.stdout + result.stderr);
+	});
+
+	test("pi-factory run waits for a holder that has a failed node while its watcher is busy", { timeout: 180_000 }, async t => {
+		const setup = setupRun(t);
+		const { env, runCwd, brief, f } = setup;
+		if (!await hasPi(t, env)) return;
+		const holdStart = join(f.root, "hold-start");
+		let laddered: ReturnType<typeof publishLadders>;
+		let holder: ReturnType<typeof startCli>;
+		const { run } = await startBehind(t, setup, async () => {
+			holder = startCli(["run", laddered.factoryId, "--file", brief], env, runCwd, 150_000);
+			t.after(() => { holder.child.kill("SIGKILL"); });
+			await holdsRelease(setup, laddered.factoryId);
+		}, { prepare: first => { laddered = publishLadders(setup, [agentNode("b"), agentNode("c")], { rungs: 2, holdStart, first }); } });
+		const { factoryId, openGate } = laddered!;
+		openGate();
+		await waitFor(() => nodeStatuses(setup, factoryId), nodes => nodes.a === "succeeded");
+
+		writeFileSync(holdStart, "");
+		failModel(setup, factoryId, "a2-b");
+		await pause(6_000);
+		failModel(setup, factoryId, "a3-c");
+		await pause(25_000);
+
+		assert.equal(run.child.exitCode, null, run.progress());
+		assert.equal(holder!.child.exitCode, null, holder!.progress());
+		rmSync(holdStart);
+		await waitFor(() => nodeStatuses(setup, factoryId), nodes => nodes.c !== "needs_attention");
+		holder!.child.kill("SIGTERM");
+		await holder!.done;
+	});
+
+	test("pi-factory run ends when the only unfinished nodes wait on a failed one", { timeout: 150_000 }, async t => {
+		const setup = setupRun(t);
+		const { env, runCwd, brief } = setup;
+		if (!await hasPi(t, env)) return;
+		const { factoryId, openGate } = publishLadders(setup, [agentNode("b"), { ...agentNode("c"), depends_on: ["b"] }], { rungs: 1 });
+		const run = startCli(["run", "ladders", "--file", brief, "--json"], env, runCwd, 120_000);
+		t.after(() => { run.child.kill("SIGKILL"); });
+		await holdsRelease(setup, factoryId);
+		openGate();
+		await waitFor(() => nodeStatuses(setup, factoryId), nodes => nodes.a === "succeeded");
+
+		failModel(setup, factoryId, "a2-b");
+		const result = await run.done;
+
+		assert.equal(result.status, 7, result.stdout + result.stderr);
+		assert.equal(JSON.parse(result.stdout).state, "uncertain");
+		assertReleasedAndHeld(setup, factoryId, "released");
 	});
 });
