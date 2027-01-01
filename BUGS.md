@@ -820,6 +820,41 @@ Priorities:
 - **What happens:** with no `hc` core running, `hc` starts one during preflight and it stays up after `run` exits (seen with a real `hc`).
 - **Fix:** say so, for CI users.
 
+### BUG-241: `pi-factory discard` drops the daemon's messages when the reply has data
+- **Where:** `factory/cli.ts` (reply printing). **Found:** `pi-factory discard` ticket 10 review 1. **Owner:** none yet.
+- **What happens:** after cancelling a running input the operator sees only JSON, not that it is not instant, that capacity stays held, or to use `pi-factory status`. `pi-factory cancel` already behaves this way.
+- **Fix:** print the info messages alongside the data.
+
+### BUG-242: The `discard` confirmation and warnings are not passed through `safeCommandText`
+- **Where:** `factory/cli.ts`. **Found:** `pi-factory discard` ticket 10 review 1. **Owner:** none yet.
+- **What happens:** the list is cleaned but the prompt is not. References reject C0 controls but not C1 (U+0080 to U+009F), so those could reach the terminal. Found by reading.
+- **Fix:** add `discard` to the `display` condition.
+
+### BUG-243: One `discard` refusal omits the "could not be inspected" note
+- **Where:** `bootstrap.ts` (no-factory control branch). **Found:** `pi-factory discard` ticket 10 review 1. **Owner:** none yet.
+- **What happens:** when only unmanaged factories have work and some factory could not be inspected, the error does not say so.
+- **Fix:** include the note in that error.
+
+### BUG-244: The stuck-run discard test accepts either exit status
+- **Where:** `bootstrap/factory-daemon-discard.test.ts` (last test). **Found:** `pi-factory discard` ticket 10 review 1. **Owner:** none yet.
+- **What happens:** the exit status of cancelling a run that cannot settle is not asserted.
+- **Fix:** assert it.
+
+### BUG-245: Another copy of the worker-session refusal text
+- **Where:** `factory/cli.ts`. **Found:** `pi-factory discard` ticket 10 review 1. **Owner:** none yet.
+- **What happens:** the same text is repeated in several places.
+- **Fix:** share one constant or helper.
+
+### BUG-246: `isDiscardChoices` does not require `attempt_id` on a running entry
+- **Where:** `factory/queue.ts`. **Found:** `pi-factory discard` ticket 10 review 1. **Owner:** none yet.
+- **What happens:** without one the CLI would send no pick and the daemon would treat the request as a plain input ID. Not reachable today.
+- **Fix:** require it in the guard.
+
+### BUG-247: Daemon commands call a factory managed by `pi-factory run` a "live Pi session"
+- **Where:** `bootstrap.ts` (`assertDaemonManagesFactory`). **Found:** merge of one-shot run tickets 10 and 11. **Owner:** none yet.
+- **What happens:** `pi-factory discard`, `stop`, `cancel` and other daemon commands refuse correctly, but advise closing that session or running `/factory` in it. The helper does not check `isManagedByRun`. Found by reading.
+- **Fix:** say that a `pi-factory run` is managing the factory.
+
 ## Known limits (no fix requested)
 
 - A model with no credential configured at all is rejected before the run starts, so no cause is recorded. The README says so. (03 review 1)
