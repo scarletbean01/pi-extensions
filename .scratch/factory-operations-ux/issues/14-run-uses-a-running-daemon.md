@@ -4,11 +4,11 @@
 
 **Blocked by:** 11 (Run one input without a daemon).
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] With the daemon managing the factory, `run` starts no private manager, and the factory stays managed by the daemon afterwards.
-- [ ] Other queued inputs do not cause a refusal: the input joins the queue and `run` waits for its own.
-- [ ] A stopped factory is refused without submitting.
-- [ ] Output, `--json`, `--reference` and exit codes are the same as for a private run.
-- [ ] Interrupting `run` never releases the factory from the daemon.
-- [ ] Where waiting for a person, timeouts or cancelling on Ctrl-C are already built, they behave the same on this path; whichever ticket lands second covers it.
+- [x] With the daemon managing the factory, `run` starts no private manager, and the factory stays managed by the daemon afterwards.
+- [x] Other queued inputs do not cause a refusal: the input joins the queue and `run` waits for its own.
+- [x] A stopped factory is refused without submitting.
+- [x] Output, `--json`, `--reference` and exit codes are the same as for a private run.
+- [x] Interrupting `run` never releases the factory from the daemon.
+- [x] Where waiting for a person, timeouts or cancelling on Ctrl-C are already built, they behave the same on this path; whichever ticket lands second covers it.

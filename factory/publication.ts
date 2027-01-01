@@ -82,6 +82,8 @@ interface ApplyFacts {
 export interface ApplyPublication {
 	assertConfirmed: (facts: ApplyFacts) => void;
 	force: boolean;
+	/** Whether a newly created factory starts managed and enrolled in the daemon (default: true). */
+	enrollOnCreate?: boolean;
 	authority: ManagerAuthority;
 	assertAuthority: () => void;
 	name: string;
@@ -155,7 +157,8 @@ function publishDraft(ctx: PublicationContext, request: Publish, apply?: ApplyPu
 		}
 		apply?.assertConfirmed(createFacts);
 		ensureCurrentSchema(db);
-		const authority = apply ? requireAuthority(apply.authority) : undefined;
+		const publisher = apply ? requireAuthority(apply.authority) : undefined;
+		const authority = apply?.enrollOnCreate === false ? undefined : publisher;
 		db.prepare("INSERT INTO factories (factory_id, name, definition, digest) VALUES (?, ?, ?, ?)").run(identity.factory_id, name, definition, definitionDigest);
 		const nowIso = new Date().toISOString();
 		insertInitialControl(db, identity.factory_id, nowIso);

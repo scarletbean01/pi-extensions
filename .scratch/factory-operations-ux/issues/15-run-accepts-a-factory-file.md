@@ -4,12 +4,12 @@
 
 **Blocked by:** 11 (Run one input without a daemon).
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Given a file for a new factory or a changed definition, `run` shows `apply`'s confirmation, publishes on approval and runs the input on that version.
-- [ ] Without a terminal it needs `--yes`, and otherwise changes nothing.
-- [ ] An unchanged file publishes nothing and asks nothing.
-- [ ] A change that `apply` would refuse without `--force` is refused by `run`.
-- [ ] Publishing this way does not make the factory a daemon member.
-- [ ] No temporary store is used.
-- [ ] Usage text and the operating guide describe it.
+- [x] Given a file for a new factory or a changed definition, `run` shows `apply`'s confirmation, publishes on approval and runs the input on that version.
+- [x] Without a terminal it needs `--yes`, and otherwise changes nothing.
+- [x] An unchanged file publishes nothing and asks nothing.
+- [x] A change that `apply` would refuse without `--force` is refused by `run`.
+- [x] Publishing this way does not make the factory a daemon member.
+- [x] No temporary store is used.
+- [x] Usage text and the operating guide describe it.

@@ -41,17 +41,20 @@ const GROUPS: readonly { title: string; commands: readonly CommandHelp[] }[] = [
 			},
 			{
 				name: "run",
-				usage: "run <factory> [--file <path|->] [--reference <ref>] [--takeover] [--timeout <seconds>] [--json]",
+				usage: "run <factory|factory-file> [--file <path|->] [--reference <ref>] [--yes] [--force] [--takeover] [--timeout <seconds>] [--json]",
 				summary: "Run one brief without the daemon and wait for its outcome",
 				details: [
-					"Starts a private manager for this one factory, submits the brief, waits for the input to become final (through automatic restarts), releases the factory and exits. Intended for scripts and CI. It needs pi, a reachable Host backend and a trusted working directory, but not `pi-factory serve`.",
-					"Refuses, without changing the factory, when the factory is stopped, already has a manager (use `submit` if that is the daemon), has other queued inputs, or its capacity or checkout is held.",
+					"Runs one brief, waits for the input to become final (through automatic restarts) and exits with the outcome. If the daemon already manages the factory, `run` submits through the daemon and leaves management unchanged. Otherwise it starts a private manager for this one factory and releases it afterwards; it needs pi, a reachable Host backend and a trusted working directory, but not `pi-factory serve`.",
+					"Pass a Factory file (use `./` or an absolute path to disambiguate) to publish it into the persistent store as `apply` does before running the brief. A new or changed definition asks for confirmation (or needs --yes without a terminal) and is not enrolled in the daemon. An unchanged file publishes nothing and asks nothing.",
+					"Refuses, without changing the factory, when the factory is stopped, managed by a live Pi session or another process, has other queued inputs (on the private path), or its capacity or checkout is held.",
 					"Progress goes to stderr and one result to stdout. In a terminal, `run` asks you to answer a pending Direction request; pass the brief with --file so that stdin stays free for that.",
 					"Ctrl-C cancels the input and waits for it to settle. A second Ctrl-C leaves at once: nodes already started keep running. Run the same brief with the same --reference to wait for that input again.",
 				],
 				options: [
 					FILE,
 					["--reference <ref>", "Your name for this input. The same reference and identical brief reach the same input again instead of repeating the work. Default: run-<uuid>."],
+					["-y, --yes", "Approve publishing a new or changed Factory file without asking. Required when stdin or stderr is not a terminal. Only for Factory file targets."],
+					["--force", "Allow a Factory file to replace a version made interactively in Pi. Still asks for confirmation. Only for Factory file targets."],
 					["--takeover", "Take over a factory left managed by a process that is gone. Never replaces a live manager."],
 					["--timeout <seconds>", "Stop waiting after this long, with exit code 7. Work already started keeps running."],
 					["--json", "Print the result as JSON, including state, outcome and next_steps."],
@@ -59,12 +62,16 @@ const GROUPS: readonly { title: string; commands: readonly CommandHelp[] }[] = [
 				exitCodes: [
 					["0", "The input is final and its run succeeded."],
 					["1", "Refused, or failed before the input was accepted, or the launch could not start and holds nothing."],
+					["2", "Usage error, or a Factory file change needed --yes without a terminal."],
 					["5", "The input is final but its run did not succeed."],
 					["6", "The run needs you: answer its request, or look where the result points."],
 					["7", "A launch failed, work is still held or uncertain, --timeout passed, or run was interrupted."],
 				],
-				examples: [["pi-factory run check-project --file brief.txt --reference ci-42 --timeout 3600 --json", "Run one brief in CI, bounded to an hour."]],
-				seeAlso: ["submit", "respond", "add"],
+				examples: [
+					["pi-factory run check-project --file brief.txt --reference ci-42 --timeout 3600 --json", "Run one brief in CI, bounded to an hour."],
+					["pi-factory run ./factory.json --file brief.txt --reference ci-43 --yes --json", "Publish a Factory file without the daemon and run one brief."],
+				],
+				seeAlso: ["submit", "apply", "respond", "add"],
 			},
 			{
 				name: "respond",
@@ -303,7 +310,7 @@ const FILES: readonly Entry[] = [
 ];
 
 const NOTES: readonly string[] = [
-	"Commands that change a factory, except `submit`, `run` and `resume`, show what will change and ask first. The daemon and its clients must use the same store and socket settings.",
+	"Commands that change a factory, except `submit`, `run` by name or ID, and `resume`, show what will change and ask first. The daemon and its clients must use the same store and socket settings.",
 	"Changing commands are refused inside Bootstrap worker sessions. That is a guard against accidents, not a security boundary.",
 ];
 

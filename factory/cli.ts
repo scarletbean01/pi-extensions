@@ -165,7 +165,7 @@ async function runConfirmedDaemonCommand(
 	confirmedTimeoutMs?: number,
 	answers?: DaemonRequest["answers"],
 	/** `pi-factory run` sends to its own private manager, and keeps stdout for its one result. */
-	route: { socketPath?: string; out: NodeJS.WriteStream; abandon?: AbortSignal } = { out: process.stdout },
+	route: { socketPath?: string; out: NodeJS.WriteStream; abandon?: AbortSignal; onData?: (data: unknown) => void } = { out: process.stdout },
 ): Promise<number> {
 	if (isBootstrapWorkerSession(process.env)) {
 		process.stderr.write(`Refusing to run changing command "${action}" from inside a Bootstrap worker session.\n`);
@@ -175,7 +175,24 @@ async function runConfirmedDaemonCommand(
 	const request = { action, args, answers };
 	const decision = action === "respond" || action === "clear";
 	const display = decision || action === "apply" ? safeCommandText : (text: string) => text;
-	let res = await sendDaemonRequest(socketPath, { ...request, confirmed: false });
+	const send = async (confirmed: boolean, digest?: string) => {
+		try {
+			return await sendDaemonRequest(socketPath, {
+				...request, confirmed, ...(digest === undefined ? {} : { confirmation_digest: digest }),
+			}, confirmed ? confirmedTimeoutMs : undefined);
+		} catch (error) {
+			// Apply with an explicit route is run's private manager, not the public daemon.
+			if (action !== "apply" || route.socketPath === undefined) throw error;
+			if (error instanceof DaemonConnectionLostError && confirmed) {
+				throw new Error("Lost the private manager after sending the confirmed publication. The outcome is unclear; check `pi-factory status` before retrying.", { cause: error });
+			}
+			if (error instanceof DaemonDownError || error instanceof DaemonConnectionLostError) {
+				throw new Error("Lost the private manager before publication was confirmed. No input was started.", { cause: error });
+			}
+			throw error;
+		}
+	};
+	let res = await send(false);
 	for (let attempt = 0; !res.ok && res.confirmation_required; attempt++) {
 		const rawPrompt = res.confirmation_required;
 		const prompt = {
@@ -183,17 +200,14 @@ async function runConfirmedDaemonCommand(
 			title: display(rawPrompt.title),
 			message: display(rawPrompt.message),
 		};
+		if (route.abandon?.aborted) return DAEMON_EXIT_CODES.error;
 		if (yes) {
 			if (attempt > 0) {
 				process.stderr.write(`${prompt.title}\n${prompt.message}\n`);
 				process.stderr.write("Target changed before confirmation completed; re-run with --yes to confirm the updated facts.\n");
 				return DAEMON_EXIT_CODES.usage;
 			}
-			res = await sendDaemonRequest(socketPath, {
-				...request,
-				confirmed: true,
-				confirmation_digest: prompt.digest,
-			}, confirmedTimeoutMs);
+			res = await send(true, prompt.digest);
 			continue;
 		}
 		if (!process.stdin.isTTY || !process.stderr.isTTY) {
@@ -209,15 +223,11 @@ async function runConfirmedDaemonCommand(
 			process.stderr.write("The target changed since the previous prompt. Please review the updated facts:\n");
 		}
 		const accepted = await promptConfirmation(prompt, route.abandon);
-		if (!accepted) {
+		if (!accepted || route.abandon?.aborted) {
 			process.stderr.write("Cancelled; nothing changed.\n");
 			return DAEMON_EXIT_CODES.error;
 		}
-		res = await sendDaemonRequest(socketPath, {
-			...request,
-			confirmed: true,
-			confirmation_digest: prompt.digest,
-		}, confirmedTimeoutMs);
+		res = await send(true, prompt.digest);
 	}
 	if (!res.ok) {
 		writeMessages(res.messages, process.stderr, display);
@@ -226,7 +236,8 @@ async function runConfirmedDaemonCommand(
 	}
 	writeMessages(res.messages, process.stderr, display);
 	if (res.data !== undefined && !decision) {
-		process.stdout.write(`${JSON.stringify(res.data, null, 2)}\n`);
+		if (route.onData) route.onData(res.data);
+		else route.out.write(`${JSON.stringify(res.data, null, 2)}\n`);
 	} else if (res.messages.length > 0) {
 		for (const msg of res.messages) {
 			if (msg.level === "info") route.out.write(`${display(msg.text)}\n`);
@@ -1335,6 +1346,13 @@ async function main(argv: string[]): Promise<number> {
 	if (subcommand === "submit") return runSubmit(rest);
 	if (subcommand === "run") return runRunCommand(rest, {
 		env: process.env, cwd: process.cwd(), bootstrapPath: BOOTSTRAP_EXTENSION_PATH, readBrief: readSubmitBrief,
+		apply: async (socketPath, path, { yes, force, abandon }) => {
+			let publication: unknown;
+			const code = await runConfirmedDaemonCommand("apply", [path, ...(force ? ["--force"] : [])], yes, undefined, undefined, {
+				socketPath, out: process.stderr, abandon, onData: data => { publication = data; },
+			});
+			return { code, publication };
+		},
 		respond: (socketPath, factoryId, requestId, answers, abandon) => runConfirmedDaemonCommand("respond", [factoryId, requestId], false, undefined, answers, { socketPath, out: process.stderr, abandon }),
 	});
 	if (subcommand === "respond" || subcommand === "clear") return runDecision(subcommand, rest);

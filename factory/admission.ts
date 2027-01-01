@@ -78,6 +78,8 @@ export type Submit = {
 	reference: string;
 	brief: string;
 	authority: ManagerAuthority;
+	/** For a file run, admit only the version returned by publication. */
+	expected_version?: string;
 };
 
 export type DiscardTarget = Readonly<{
@@ -208,12 +210,15 @@ export function verifyQueueSummary(
 }
 
 /** Admit a new immutable input under the caller's already verified manager transaction. */
-export function admitInput(db: DatabaseSync, factoryRow: StoredFactory, state: StoredState, reference: string, brief: ReturnType<typeof validateBrief>): InputReceipt {
+export function admitInput(db: DatabaseSync, factoryRow: StoredFactory, state: StoredState, reference: string, brief: ReturnType<typeof validateBrief>, expectedVersion?: string): InputReceipt {
 	const { factory_id, name } = factoryRow;
 	if (isFactoryStopped(db, factory_id)) throw new Error(`Factory "${name}" (${factory_id}) is stopped; explicitly resume it before admitting new work`);
 	verifyStoredFactory(factoryRow);
 	const version = schemaVersion(db);
 	const currentVersion = loadFactoryVersionCatalog(db, version, factoryRow, { strictHistory: false }).currentVersion;
+	if (expectedVersion !== undefined && currentVersion !== expectedVersion) {
+		throw new Error(`Factory "${name}" changed from ${expectedVersion} to ${currentVersion} before admission; re-run with the Factory file to review it again.`);
+	}
 	const rows = db.prepare("SELECT * FROM factory_inputs WHERE factory_id = ? ORDER BY queue_position ASC").all(factory_id).map(decodeStoredInputRow);
 	const verified = verifyQueueCompleteness(factoryRow, rows, state.last_input_position, currentVersion);
 	const pendingRestarts = selectPendingRestartInputIds(db, factory_id, version);
@@ -282,6 +287,9 @@ export function submitInput(ctx: AdmissionContext, request: Submit): InputReceip
 					`Factory storage corruption detected for "${factoryRow.name}" (${factoryRow.factory_id}): input ${verified.input_id} position ${verified.queue_position} exceeds durable high-water mark ${state.last_input_position}`,
 				);
 			}
+			if (request.expected_version !== undefined && verified.bound_version !== request.expected_version) {
+				throw new Error(`Submission conflict: reference "${reference}" is already bound to ${verified.bound_version}, not ${request.expected_version}. Use a fresh --reference, or run by factory name or ID to resume the old input.`);
+			}
 			if (verified.brief !== brief || existingStored.brief_digest !== brief_digest) {
 				throw new Error(`Submission conflict for factory "${factoryRow.name}" (${factoryRow.factory_id}): reference "${reference}" already exists with a different brief`);
 			}
@@ -291,7 +299,7 @@ export function submitInput(ctx: AdmissionContext, request: Submit): InputReceip
 		}
 		if (/^exhaust_[0-9a-f]{64}$/.test(reference)) throw new Error("That submission reference is reserved for a revision escalation response");
 		ensureCurrentSchema(db);
-		const accepted = admitInput(db, factoryRow, state, reference, { brief, brief_bytes, brief_digest });
+		const accepted = admitInput(db, factoryRow, state, reference, { brief, brief_bytes, brief_digest }, request.expected_version);
 		atCommit?.("before_commit");
 		try {
 			db.exec("COMMIT");

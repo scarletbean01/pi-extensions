@@ -992,6 +992,7 @@ export default function (pi: ExtensionAPI) {
 			const result = applyFactory({ path: factoryStore, bootstrap: service }, {
 				...file,
 				force,
+				enrollOnCreate: !runManagerMode,
 				draft: { ...file.draft, project_cwd: canonicalCheckout },
 				authority,
 				assertAuthority: () => assertLiveAuthority(ctx, authority, capturedBinding),
@@ -1006,7 +1007,7 @@ export default function (pi: ExtensionAPI) {
 					}
 				},
 			});
-			if (result.action === "create") watchRequests(options.watchCtx ?? ctx, result.factory.factory_id, authority);
+			if (!runManagerMode && result.action === "create") watchRequests(options.watchCtx ?? ctx, result.factory.factory_id, authority);
 			return result;
 		}
 		if (action === "add") {
@@ -1092,6 +1093,23 @@ export default function (pi: ExtensionAPI) {
 			ctx.ui.notify(JSON.stringify(removed, null, 2), "info");
 			return removed;
 		}
+		if (daemonMode && !runManagerMode && action === "submit_run") {
+			const [target, reference] = rest;
+			const req = options.controlRequest;
+			if (!req || rest.length !== 2 || !reference?.trim()) throw new Error("A run needs a factory and reference over the daemon control socket");
+			if (req.answers?.manager_pid !== process.pid) throw new Error("The selected Factory daemon changed before admission");
+			const brief = requireControlText(req, "brief");
+			const { factoryId } = resolveFactoryTarget(target);
+			const binding = currentBinding(ctx);
+			const authority = ensureAuthority(ctx);
+			assertLiveAuthority(ctx, authority, binding);
+			factory({ action: "verify_manager", factory_id: factoryId, authority });
+			const view = factory({ action: "inspect", factory_id: factoryId });
+			if (view.deleted || view.stopped) throw new Error(`Cannot run factory ${factoryId}: the factory is ${view.deleted ? "deleted" : "stopped"}.`);
+			const { env, home } = service.getEnvironment();
+			assertProjectTrusted(ctx, piAgentDir(env, home), view.definition?.project_cwd, "Factory run");
+			return factory({ action: "submit", factory_id: factoryId, reference, brief, authority });
+		}
 		if (runManagerMode && action === "start_run") {
 			const [target, reference] = rest;
 			const req = options.controlRequest;
@@ -1100,6 +1118,7 @@ export default function (pi: ExtensionAPI) {
 			const { factoryId } = resolveFactoryTarget(target);
 			const authority = ensureAuthority(ctx);
 			const takeover = req.answers?.takeover === true;
+			const expected_version = req.answers?.expected_version === undefined ? undefined : requireControlText(req, "expected_version");
 			const assertStillRunnable = () => {
 				const view = factory({ action: "inspect", factory_id: factoryId });
 				const conflict = inspectAddManagerConflict(factoryStore, factoryId, authority);
@@ -1116,7 +1135,7 @@ export default function (pi: ExtensionAPI) {
 				// The claim is exclusive, so what is still true here stays true until the input is accepted.
 				assertStillRunnable();
 				writeRunMarker(factoryStore, factoryId);
-				const receipt = factory({ action: "submit", factory_id: factoryId, reference, brief, authority });
+				const receipt = factory({ action: "submit", factory_id: factoryId, reference, brief, authority, expected_version });
 				// Watch only once the input is accepted, so that a refused run launches nothing.
 				watchRequests(options.watchCtx ?? ctx, factoryId, authority);
 				return receipt;
@@ -1126,20 +1145,26 @@ export default function (pi: ExtensionAPI) {
 				throw error;
 			}
 		}
-		if (runManagerMode && action === "cancel_input") {
+		if ((daemonMode || runManagerMode) && action === "cancel_input") {
 			const [target, inputId] = rest;
+			if (!options.controlRequest || rest.length !== 2 || !inputId) throw new Error("Cancellation needs an input ID over the control socket");
+			if (!runManagerMode && options.controlRequest.answers?.manager_pid !== process.pid) throw new Error("The selected Factory daemon changed before cancellation");
 			const { factoryId } = resolveFactoryTarget(target);
+			const binding = currentBinding(ctx);
 			const authority = ensureAuthority(ctx);
+			const assertAuthority = () => assertLiveAuthority(ctx, authority, binding);
+			assertAuthority();
+			factory({ action: "verify_manager", factory_id: factoryId, authority });
 			const view = factory({ action: "inspect", factory_id: factoryId });
 			const entry = listRemovableInputs(view).find(item => item.input_id === inputId);
 			// The operator's Ctrl-C is the confirmation, of a cancellation and of a discard alike.
 			const confirm = async () => true;
 			if (entry?.kind === "running_input") {
-				await factory({ action: "cancel_run", factory_id: factoryId, input_id: inputId, attempt_id: entry.attempt_id!, task_id: entry.task_id!, authority, confirm });
+				await factory({ action: "cancel_run", factory_id: factoryId, input_id: inputId, attempt_id: entry.attempt_id!, task_id: entry.task_id!, authority, assertAuthority, confirm });
 				return { cancelled: "run" };
 			}
 			if (entry) {
-				await factory({ action: "discard", factory_id: factoryId, input_id: inputId, authority, confirm });
+				await factory({ action: "discard", factory_id: factoryId, input_id: inputId, authority, assertAuthority, confirm });
 				return { cancelled: "input" };
 			}
 			if (view.queue.some(item => item.input_id === inputId && !isInputFinal(item))) throw new Error("its launch is still starting");
@@ -1353,9 +1378,9 @@ export default function (pi: ExtensionAPI) {
 		return errors;
 	};
 
-	/** Where the private manager's one watcher is, so that `run` does not judge a run in the middle of a pass. */
-	const getRunWatcherState = (): WatcherState => {
-		const [watch] = watchedFactories.values();
+	/** Let `run` observe passes of the watcher of its factory. */
+	const getRunWatcherState = (factoryId?: string): WatcherState => {
+		const watch = factoryId ? watchedFactories.get(factoryId) : watchedFactories.values().next().value;
 		return watch ? { watching: true, ...watch.scheduler.progress() } : { watching: false, busy: false, passes: 0 };
 	};
 
@@ -1379,7 +1404,7 @@ export default function (pi: ExtensionAPI) {
 					...(daemonStartupPromise ? { starting: true } : {}),
 					...(takeoverFailures.length > 0 ? { takeover_failures: takeoverFailures } : {}),
 					...(advanceErrors.length > 0 ? { advance_errors: advanceErrors } : {}),
-					...(runManagerMode ? { watcher: getRunWatcherState() } : {}),
+					...(runManagerMode || req.args?.[0] ? { watcher: getRunWatcherState(req.args?.[0]) } : {}),
 				},
 				messages: [],
 			};

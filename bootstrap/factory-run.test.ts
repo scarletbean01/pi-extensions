@@ -3,11 +3,11 @@
  * `hc` on PATH and Command nodes, so no model is called. Only what a user can observe is checked.
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { createManagerAuthority } from "../factory/operations.ts";
-import { hasPi, processesUsing, runCli, setupRun, startCli, waitFor } from "./test-support/factory-run-fixture.ts";
+import { hasPi, processesUsing, publishAsking, publishGated, runCli, setupRun, startCli, waitFor } from "./test-support/factory-run-fixture.ts";
 
 test("pi-factory run returns the succeeded result, then leaves the factory released and nothing running", { timeout: 120_000 }, async t => {
 	const { env, runCwd, stateDir, brief, publish, ops } = setupRun(t);
@@ -30,6 +30,17 @@ test("pi-factory run returns the succeeded result, then leaves the factory relea
 	assert.equal(existsSync(join(stateDir, "daemon.sock")), false);
 	assert.equal(existsSync(join(stateDir, "factories.sqlite.daemon.lock")), false);
 	assert.deepEqual(processesUsing(stateDir), []);
+});
+
+test("an unmanaged run does not need a usable daemon socket path", { timeout: 120_000 }, async t => {
+	const { f, env, stateDir, runCwd, brief, publish } = setupRun(t);
+	if (!await hasPi(t, env)) return;
+	publish("demo", "console.log('ok')");
+	const deepStateDir = join(f.root, "deep".repeat(30));
+	renameSync(stateDir, deepStateDir);
+	const result = await runCli(["run", "demo", "--file", brief], { ...env, PI_FACTORY_STATE_DIR: deepStateDir }, runCwd);
+	assert.equal(result.status, 0, result.stderr);
+	assert.match(result.stdout, /^Outcome: succeeded$/m);
 });
 
 test("pi-factory run exits 5 with the outcome when the run finishes without succeeding", { timeout: 120_000 }, async t => {
@@ -127,7 +138,7 @@ test("pi-factory run checks for a worker session and its usage before anything e
 	for (const args of [["run"], ["run", "demo", "extra"], ["run", "demo", "--yes"], ["run", "demo", "--reference"], ["run", "demo", "--file="]]) {
 		const usage = await runCli(args, env, runCwd);
 		assert.equal(usage.status, 2, `${args.join(" ")}: ${usage.stderr}`);
-		assert.match(usage.stderr, /pi-factory run <factory>/);
+		assert.match(usage.stderr, /pi-factory run <factory\|factory-file>/);
 	}
 	const unknown = await runCli(["run", "nothing", "--file", brief], env, runCwd);
 	assert.equal(unknown.status, 1);
@@ -180,11 +191,21 @@ test("pi-factory run takes --reference, and the same reference and brief reach t
 	assert.equal(after.attempts.length, 1);
 });
 
-test("pi-factory run leaves daemon members, the daemon and its factories alone", { timeout: 180_000 }, async t => {
-	const { env, runCwd, stateDir, brief, publish, ops, leaveDeadManager } = setupRun(t);
+test("pi-factory run joins its daemon's queue without taking over management", { timeout: 180_000 }, async t => {
+	const { f, env, runCwd, stateDir, tmpDir, brief, publish, ops, leaveDeadManager } = setupRun(t);
 	if (!await hasPi(t, env)) return;
 	const published = publish("demo", "console.log('ok')");
-	const member = publish("member", "console.log('ok')").factory_id;
+	const predecessorGate = join(f.root, "predecessor-done");
+	const targetGate = join(f.root, "target-done");
+	const startedMarker = join(f.root, "first-started");
+	const member = publish("member", `
+		const fs = require('node:fs');
+		const first = !fs.existsSync(${JSON.stringify(startedMarker)});
+		fs.writeFileSync(${JSON.stringify(startedMarker)}, '');
+		const gate = first ? ${JSON.stringify(predecessorGate)} : ${JSON.stringify(targetGate)};
+		const wait = () => fs.existsSync(gate) || !fs.existsSync(${JSON.stringify(f.root)}) ? process.exit(0) : setTimeout(wait, 50);
+		wait();
+	`).factory_id;
 	leaveDeadManager(member, "add");
 	const managerOf = (factoryId: string) => ops({ action: "publication_target", factory_id: factoryId });
 	const before = managerOf(member);
@@ -200,17 +221,146 @@ test("pi-factory run leaves daemon members, the daemon and its factories alone",
 	t.after(async () => { serve.child.kill("SIGTERM"); await serve.done; });
 	await waitFor(() => runCli(["status"], env, runCwd), result => /Daemon: running/.test(result.stdout));
 
-	// The daemon has now taken over its member, so run must not; it still runs a factory the daemon does not manage.
-	const managed = await runCli(["run", "member", "--file", brief], env, runCwd);
-	assert.equal(managed.status, 1, managed.stderr);
-	assert.match(managed.stderr, /the Factory daemon manages it\. Submit with `pi-factory submit/);
-	// Its left-behind input works on the same checkout; wait for the daemon to finish it.
-	await waitFor(async () => ops({ action: "inspect", factory_id: member }).queue[0]!.disposition, disposition => disposition === "settled");
+	const inspectMember = () => ops({ action: "inspect", factory_id: member });
+	await waitFor(async () => existsSync(startedMarker), Boolean);
+	const daemonOwner = managerOf(member);
+	const predecessor = inspectMember().queue[0]!.input_id;
+	const args = (reference: string) => ["run", "member", "--file", brief, "--reference", reference, "--json"];
+	const waitAccepted = (run: ReturnType<typeof startCli>) => waitFor(async () => run.progress(), text => /Accepted input/.test(text));
+
+	const timed = await runCli([...args("cancel-me"), "--timeout", "1"], env, runCwd);
+	assert.equal(timed.status, 7, timed.stderr);
+	assert.equal(JSON.parse(timed.stdout).state, "timed_out");
+	assert.deepEqual(JSON.parse(timed.stdout).run_ids, []);
+	const cancel = startCli(args("cancel-me"), env, runCwd);
+	await waitAccepted(cancel);
+	cancel.child.kill("SIGINT");
+	const cancelled = await cancel.done;
+	assert.equal(cancelled.status, 5, cancelled.stderr);
+	assert.equal(JSON.parse(cancelled.stdout).outcome, "discarded");
+	assert.equal(inspectMember().capacity.blocking_hold?.input_id, predecessor);
+
+	const target = startCli(args("target"), env, runCwd);
+	await waitAccepted(target);
+	const targetId = inspectMember().queue.find(item => item.reference === "target")!.input_id;
+	assert.equal(inspectMember().capacity.blocking_hold?.input_id, predecessor);
+	assert.deepEqual(readdirSync(tmpDir).filter(name => name.startsWith("pi-run-")), []);
+	writeFileSync(predecessorGate, "");
+	await waitFor(async () => inspectMember().capacity.blocking_hold, hold => hold?.input_id === targetId && hold.release_authorized);
+	assert.equal(target.child.exitCode, null);
+	target.child.kill("SIGTERM");
+	const detached = await target.done;
+	assert.equal(detached.status, 7, detached.stderr);
+	assert.equal(JSON.parse(detached.stdout).input_id, targetId);
+	assert.deepEqual(managerOf(member), daemonOwner);
+
+	writeFileSync(targetGate, "");
+	const managed = await runCli(args("target"), env, runCwd);
+	assert.equal(managed.status, 0, managed.stderr);
+	const completed = inspectMember();
+	assert.equal(JSON.parse(managed.stdout).input_id, targetId);
+	assert.deepEqual(JSON.parse(managed.stdout).run_ids, completed.attempts.filter(item => item.input_id === targetId).map(item => item.task_id));
+	assert.equal(completed.attempts.length, 2);
+	assert.equal(completed.queue.filter(item => item.reference === "target").length, 1);
+	assert.deepEqual(managerOf(member), daemonOwner);
+	const different = join(runCwd, "different.md");
+	writeFileSync(different, "A different brief");
+	const conflict = await runCli(["run", "member", "--file", different, "--reference", "target"], env, runCwd);
+	assert.equal(conflict.status, 1, conflict.stderr);
+	assert.match(conflict.stderr, /already exists with a different brief/);
+
+	const stopped = await runCli(["stop", "member", "--yes"], env, runCwd);
+	assert.equal(stopped.status, 0, stopped.stderr);
+	const stoppedView = inspectMember();
+	assert.ok(stoppedView.stopped);
+	const refused = await runCli(args("refused"), env, runCwd);
+	assert.equal(refused.status, 1, refused.stderr);
+	assert.match(refused.stderr, /stopped/);
+	assert.equal(inspectMember().stopped, stoppedView.stopped);
+	assert.deepEqual(inspectMember().queue, stoppedView.queue);
+	// An unrelated factory still starts its own private manager.
 	const beside = await runCli(["run", published.factory_id, "--file", brief], env, runCwd);
 	assert.equal(beside.status, 0, beside.stderr);
 	assert.equal(serve.child.exitCode, null);
 	assert.equal(existsSync(join(stateDir, "daemon.sock")), true);
 	assert.match((await runCli(["status"], env, runCwd)).stdout, /Daemon: running/);
+});
+
+test("pi-factory run uses daemon watcher progress, cancellation and direction requests", { timeout: 150_000 }, async t => {
+	const setup = setupRun(t);
+	const { f, env, runCwd, brief, ops, publish, breakHost, restoreHc, freezeNode } = setup;
+	if (!await hasPi(t, env)) return;
+	const failure = publish("failure", "process.exit(3)").factory_id;
+	const blocked = publish("blocked", "console.log('ok')").factory_id;
+	const marker = JSON.stringify(join(f.root, "failed-once"));
+	const restarting = publish("restarting", `const fs = require('node:fs'); if (!fs.existsSync(${marker})) { fs.writeFileSync(${marker}, ''); process.exit(1); }`, { restart: { max_restarts: 1 } }).factory_id;
+	const { factoryId: gated } = publishGated(setup);
+	const serve = startCli(["serve"], env, runCwd, 150_000);
+	t.after(async () => { serve.child.kill("SIGTERM"); await serve.done; });
+	await waitFor(() => runCli(["status"], env, runCwd), result => /Daemon: running/.test(result.stdout));
+	for (const id of [failure, blocked, gated, restarting]) {
+		const added = await runCli(["add", id, "--yes"], env, runCwd);
+		assert.equal(added.status, 0, added.stderr);
+	}
+	const args = (id: string) => ["run", id, "--file", brief];
+	const failed = await runCli(args(failure), env, runCwd);
+	assert.equal(failed.status, 5, failed.stderr);
+	assert.match(failed.stdout, /^Outcome: failed$/m);
+	const restarted = await runCli([...args(restarting), "--json"], env, runCwd);
+	assert.equal(restarted.status, 0, restarted.stderr);
+	assert.equal(JSON.parse(restarted.stdout).run_ids.length, 2);
+	assert.match(restarted.stderr, /Released restart 1\/1 .*\(trigger:/);
+
+	breakHost();
+	const queued = await runCli(["submit", blocked, "--file", brief, "--reference", "ahead"], env, runCwd);
+	assert.equal(queued.status, 0, queued.stderr);
+	const inspectBlocked = () => ops({ action: "inspect", factory_id: blocked });
+	const headId = inspectBlocked().queue[0]!.input_id;
+	const cannotStart = await runCli([...args(blocked), "--json", "--timeout", "30"], env, runCwd);
+	assert.equal(cannotStart.status, 1, cannotStart.stderr);
+	assert.equal(JSON.parse(cannotStart.stdout).state, "not_started");
+	assert.match(JSON.parse(cannotStart.stdout).reason, /unreachable|preflight/);
+	assert.ok(JSON.parse(cannotStart.stdout).reason.includes(`Queue head input ${headId}`));
+	assert.deepEqual(inspectBlocked().queue.map(entry => entry.disposition), ["queued", "queued"]);
+
+	const waitBehind = startCli([...args(blocked), "--json", "--timeout", "30"], env, runCwd);
+	await waitFor(async () => waitBehind.progress(), text => /Accepted input/.test(text));
+	const stopped = await runCli(["stop", blocked, "--yes"], env, runCwd);
+	assert.equal(stopped.status, 0, stopped.stderr);
+	restoreHc();
+	const stoppedWait = await waitBehind.done;
+	assert.equal(stoppedWait.status, 1, stoppedWait.stderr);
+	assert.equal(JSON.parse(stoppedWait.stdout).state, "not_started");
+	assert.match(JSON.parse(stoppedWait.stdout).reason, /stopped/);
+	assert.ok(JSON.parse(stoppedWait.stdout).reason.includes(`Queue head input ${headId}`));
+	assert.equal(inspectBlocked().factory.management, "managed");
+	assert.deepEqual(inspectBlocked().queue.map(entry => entry.disposition), ["queued", "queued", "queued"]);
+
+	const active = startCli([...args(gated), "--json"], env, runCwd);
+	await waitFor(() => runCli(["status", gated, "--json"], env, runCwd), result => JSON.parse(result.stdout).state === "running");
+	const before = ops({ action: "publication_target", factory_id: gated });
+	const wake = freezeNode();
+	active.child.kill("SIGINT");
+	await waitFor(async () => active.progress(), text => /Cancellation recorded/.test(text));
+	active.child.kill("SIGINT");
+	const cancelled = await active.done;
+	assert.equal(cancelled.status, 7, cancelled.stderr);
+	assert.equal(JSON.parse(cancelled.stdout).state, "interrupted");
+	assert.deepEqual(ops({ action: "publication_target", factory_id: gated }), before);
+	wake();
+	await waitFor(async () => ops({ action: "inspect", factory_id: gated }).queue[0]?.disposition, disposition => disposition === "settled");
+
+	const asking = publishAsking(setup);
+	const added = await runCli(["add", asking, "--yes"], env, runCwd);
+	assert.equal(added.status, 0, added.stderr);
+	const needsYou = await runCli([...args(asking), "--json", "--timeout", "30"], env, runCwd);
+	assert.equal(needsYou.status, 6, needsYou.stderr);
+	const output = JSON.parse(needsYou.stdout);
+	assert.equal(output.state, "needs_you");
+	assert.equal(output.request_ids.length, 1);
+	assert.match(output.next_steps.join("\n"), /pi-factory respond/);
+	assert.doesNotMatch(output.next_steps.join("\n"), /hand it the factory|\/factory resume/);
+	assert.equal(ops({ action: "inspect", factory_id: asking }).factory.management, "managed");
 });
 
 test("pi-factory status does not advise starting a daemon for a factory while run manages it", { timeout: 150_000 }, async t => {
