@@ -469,9 +469,12 @@ export async function startViewer(
           }
           const { inspection, releases } = inspectLive(id);
           let runObservations: ResolvedRunObservations | undefined;
-          const snapshot = liveSnapshot(inspection, releases, blockedPaths, resolved => { runObservations = resolved; });
-          const steering = runObservations && releases.length === 1
-            ? viewerSteeringForRelease(releases[0], blockedPaths, runObservations)
+          const retained = releases.length === 0 ? loadRetainedRunForOutput(id, undefined, inspection, indexRoot,
+            version => op({ action: "inspect", factory_id: id, version })) : undefined;
+          const snapshot = liveSnapshot(inspection, releases, blockedPaths, resolved => { runObservations = resolved; }, retained);
+          const displayed = releases[0] ?? (retained?.kind === "ready" ? retained.release : undefined);
+          const steering = runObservations && displayed
+            ? viewerSteeringForRelease(displayed, blockedPaths, runObservations)
             : releases.length === 1
               ? { evidence: "unavailable" as const, absence: "evidence unavailable" as const, explanation: "Steering note evidence is unavailable because the active release could not be verified." }
               : steeringForView(id, inspection, releases, indexRoot, blockedPaths);

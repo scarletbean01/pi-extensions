@@ -907,7 +907,7 @@ test("Viewing Live Graph and all viewer routes never repairs, cleans up, or touc
   assert.equal(cleaned.manifest.cleanup_trigger, "auto");
 });
 
-test("Live Graph reports graph.absence as not applicable for a settled historical run", async t => {
+test("Live Graph and output mount a settled historical run", async t => {
   const f = serviceFixture(t, ["builder"]);
   const statePath = join(f.root, "factories.sqlite");
   const coordinationPath = join(f.root, "factory-coordination.sqlite");
@@ -946,8 +946,25 @@ test("Live Graph reports graph.absence as not applicable for a settled historica
       assert.equal(live.outcome, "succeeded");
       assert.equal(live.settlement, "settled");
       assert.equal(live.capacity_release, "released");
-      assert.equal(live.graph.evidence, "not applicable");
-      assert.equal(live.graph.absence, "not applicable");
+      assert.equal(live.graph.evidence, "available");
+      assert.equal(live.graph.nodes[0].id, "build");
+      const output = await fetch(`${viewer.url}/api/factories/${fac.factory_id}/output?node=build`);
+      assert.equal(output.status, 200);
+      assert.equal((await output.json() as any).attempts[0].summary, "Done");
+    },
+  );
+  rmSync(launched.manifest.session_dir, { recursive: true });
+  await verifyReadOnlyViewer(
+    { stateDirs: f.root, viewerOptions: { statePath, coordinationPath, env: { PATH: join(f.root, "bin") }, home: f.home } },
+    async viewer => {
+      const base = `${viewer.url}/api/factories/${fac.factory_id}`;
+      const live = await (await fetch(`${base}/live`)).json() as any;
+      assert.equal(live.state, "ended");
+      assert.equal(live.settlement, "settled");
+      assert.equal(live.graph.evidence, "unavailable");
+      const output = await fetch(`${base}/output?node=build`);
+      assert.equal(output.status, 200);
+      assert.equal((await output.json() as any).evidence, "unavailable");
     },
   );
 });
@@ -2795,7 +2812,7 @@ test("Ticket 05: Live state covers closed set (idle, waiting, blocked, running, 
         assert.equal(live.outcome, "failed");
         assert.equal(live.settlement, "settled");
         assert.equal(live.capacity_release, "released");
-        assert.equal(live.graph.absence, "not applicable");
+        assert.equal(live.graph.evidence, "available");
         assert.equal(live.head_status.eligible, false);
         assert.equal(live.head_status.blocking_kind, "empty");
         assert.equal(live.head_status.input.absence, "no records");
@@ -3050,7 +3067,7 @@ test("Ticket 05: Live state covers closed set (idle, waiting, blocked, running, 
         assert.equal(live.outcome, "failed");
         assert.equal(live.settlement, "unknown");
         assert.equal(live.capacity_release, "released");
-        assert.equal(live.graph.absence, "not applicable");
+        assert.equal(live.graph.evidence, "available");
         assert.equal(live.head_status.blocking_kind, "empty");
         assert.equal(live.launch_blocker, undefined);
         assert.equal(live.reason, "The most recent released run's capacity holds were cleared by an operator.");

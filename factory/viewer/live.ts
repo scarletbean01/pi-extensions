@@ -184,6 +184,7 @@ export function liveSnapshot(
   releases: ReleasedFactoryRun[],
   blockedPaths: readonly string[] = [],
   onRunObservations?: (resolved: ResolvedRunObservations) => void,
+  retained?: { kind: string; release?: ReleasedFactoryRun; explanation?: string },
 ) {
   const { factory, attempts, capacity, head_status } = inspection;
   const deletionFields = deletionMarkerFields(inspection, blockedPaths);
@@ -316,17 +317,19 @@ export function liveSnapshot(
     const baseReason = ended.state === "cleared"
       ? "The most recent released run's capacity holds were cleared by an operator."
       : "The most recent released run has a durable settlement.";
+    let graph: ReturnType<typeof projectGraph> | undefined;
+    if (retained?.release?.attempt_id === ended.attempt_id) {
+      try { graph = projectGraph(factory.factory_id, retained.release, blockedPaths, onRunObservations); } catch { /* Settlement is independent of retained evidence. */ }
+    }
     return {
       ...base,
       state: "ended",
       ...endedHeadExtras(head_status, head, baseReason),
       run: { run_id: ended.task_id, attempt_id: ended.attempt_id, bound_version: ended.bound_version, ...(ended.release_authorized_at ? { started_at: ended.release_authorized_at } : {}) },
-      graph: {
-        evidence: "not applicable" as const,
-        absence: "not applicable" as const,
-        explanation: ended.state === "cleared"
-          ? "Historical cleared run topology is not mounted as a live graph."
-          : "Historical settled run topology is not mounted as a live graph.",
+      graph: graph ?? {
+        evidence: "unavailable" as const,
+        absence: "evidence unavailable" as const,
+        explanation: retained?.explanation ?? "Retained run topology could not be verified.",
       },
       outcome: ended.settlement.outcome,
       settlement: ended.settlement.execution_settlement.state,

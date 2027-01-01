@@ -24,7 +24,9 @@ import { buildQueueView, deriveRunOutcome, type QueueView } from "./queue.ts";
 import { type ResolvedNodeObservation } from "./viewer/attempt-resolution.ts";
 import { liveSnapshot } from "./viewer/live.ts";
 import { queueSnapshot } from "./viewer/queue.ts";
+import { loadRetainedRunForOutput } from "./viewer/output.ts";
 import { projectFailureTrace } from "../bootstrap/failure-trace.ts";
+import { nodeFailureSummary, type NodeFailureSummary } from "./failure-summary.ts";
 import { projectViewerDeletion, sanitizeOperatorText, type ViewerDeletionSummary } from "./viewer/sanitize.ts";
 import { createViewerReader } from "./viewer/server.ts";
 import { factoryAttention, factorySummary, unavailableSummary, type FactorySummary, type SharedAttentionItem, type SharedAttentionSummary } from "./viewer/summary.ts";
@@ -71,6 +73,7 @@ export interface StatusNextAction {
 }
 
 export interface StatusNodeDiagnostic {
+	failure?: NodeFailureSummary;
 	last_response?: string;
 	provider_error?: string;
 	recorded_error?: {
@@ -419,6 +422,8 @@ function buildNodeDiagnostics(
 		const obs = observations.get(node.id);
 		if (!obs) continue;
 		const diag: StatusNodeDiagnostic = projectFailureTrace(obs, blockedPaths);
+		const failure = nodeFailureSummary(obs, blockedPaths);
+		if (failure) diag.failure = failure;
 		if (obs.error_source && typeof obs.error_message === "string" && obs.error_message.trim()) {
 			const message = stripTerminalControl(sanitizeOperatorText(obs.error_message, DIAGNOSTIC_MAX_CHARS, blockedPaths));
 			if (message) {
@@ -438,7 +443,7 @@ function buildNodeDiagnostics(
 				};
 			}
 		}
-		if (!diag.recorded_error && !diag.evidence_damage && !diag.last_response && !diag.provider_error) continue;
+		if (!diag.recorded_error && !diag.evidence_damage && !diag.failure) continue;
 		const dispRaw = obs.has_disposition && obs.disposition_record?.state === "needs_attention"
 			&& typeof obs.disposition_record.reason === "string" && obs.disposition_record.reason.trim()
 			? obs.disposition_record.reason
@@ -950,10 +955,13 @@ function collectFactoryEvidence(reader: ViewerReader, factoryId: string, daemon?
 	const queue = buildQueueView(inspection, false);
 	let runObservations: ReadonlyMap<string, ResolvedNodeObservation> | undefined;
 	let runBlockedPaths: readonly string[] = blockedPaths;
+	const retained = !inspection.deleted && releases.length === 0
+		? loadRetainedRunForOutput(factoryId, undefined, inspection, reader.indexRoot,
+			version => reader.op({ action: "inspect", factory_id: factoryId, version })) : undefined;
 	const live = liveSnapshot(inspection, releases, blockedPaths, resolved => {
 		runObservations = resolved.observations;
 		runBlockedPaths = resolved.runBlockedPaths;
-	});
+	}, retained);
 	const viewerQueue = queueSnapshot(inspection, factoryId, "all", blockedPaths);
 	let rawAttention: SharedAttentionSummary | null = null;
 	try {

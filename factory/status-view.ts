@@ -267,6 +267,7 @@ function queueRows(detail: StatusDetailResult, verbose: boolean, width: number):
 }
 
 function graphBlock(detail: StatusDetailResult, options: Required<Pick<ViewOptions, "width" | "color" | "verbose">>): Row[] {
+	if (!options.verbose && detail.state === "ended" && detail.live?.outcome === "succeeded" && detail.live.settlement === "settled") return [];
 	if (detail.graph.evidence !== "available") {
 		const label = detail.graph.evidence === "unavailable" ? "evidence unavailable" : "not applicable";
 		// "Not applicable" is the normal state between runs and says nothing the badge does not.
@@ -311,7 +312,7 @@ function nodePriority(node: LiveGraphNode): number {
 }
 
 function hasNodeRowDiag(diag: StatusNodeDiagnostic | undefined): boolean {
-	return Boolean(diag?.recorded_error || diag?.disposition_reason || (diag?.evidence_damage && diag.evidence_damage.scope !== "shared"));
+	return Boolean(diag?.failure || diag?.recorded_error || diag?.disposition_reason || (diag?.evidence_damage && diag.evidence_damage.scope !== "shared"));
 }
 
 function nodeRowPrintsReason(
@@ -352,8 +353,13 @@ function nodeRow(node: LiveGraphNode, needsYou: ReadonlySet<string>, verbose: bo
 	if (diag?.evidence_damage && diag.evidence_damage.scope !== "shared") {
 		diagParts.push(`Damaged evidence: ${clean(diag.evidence_damage.detail)}`);
 	}
-	for (const [label, value] of [["Provider error", diag?.provider_error], ["Last response", diag?.last_response]] as const) {
-		if (value) diagParts.push(`${label}: ${clean(verbose ? value : Array.from(value).slice(0, 160).join("") + (Array.from(value).length > 160 ? "…" : ""))}`);
+	const excerpt = (value: string) => clean(verbose || Array.from(value).length <= 160 ? value : `${Array.from(value).slice(0, 160).join("")}…`);
+	const failure = diag?.failure;
+	if (failure?.summary && ![diag?.recorded_error?.message, diag?.disposition_reason, diag?.provider_error, diag?.last_response].some(value => value && diagnosticContains(value, failure.summary))) {
+		diagParts.push(excerpt(failure.summary));
+	}
+	for (const [label, value] of [["Detail", failure?.detail], ["Delegate error", failure?.error_class], ["Provider error", diag?.provider_error], ["Last response", diag?.last_response]] as const) {
+		if (value) diagParts.push(`${label}: ${excerpt(value)}`);
 	}
 	const diagText = diagParts.join("; ");
 	const sharedDamageOnly = !diagText && diag?.evidence_damage?.scope === "shared";
@@ -576,9 +582,11 @@ function detailSections(detail: StatusDetailResult, options: Required<Pick<ViewO
 				blocks.push({ rows: clearRows, priority: 6, minimum: clearRows.length, prose: false, atomic: true });
 			} else if (nextAction.command) {
 				const label = actionCommandLabel(nextAction.kind);
-				if (nextAction.reason) add([{ text: `  ! ${clean(nextAction.reason)}`, marks: [["!", "warning"]] }], 8);
+				const reasonRows: Row[] = nextAction.reason ? [{ text: `  ! ${clean(nextAction.reason)}`, marks: [["!", "warning"]] }] : [];
+				if (nextAction.kind !== "retry") add(reasonRows, 8);
 				const cmdRows = wrapRows([{ text: `      ${label}: ${clean(nextAction.command)}`, tone: "accent" }], options.width);
 				add(cmdRows, 6, cmdRows.length, false);
+				if (nextAction.kind === "retry") add(reasonRows, 8);
 			} else {
 				add([{ text: `  ! Waiting: ${clean(nextAction.reason)}`, marks: [["!", "warning"]] }], 8);
 			}

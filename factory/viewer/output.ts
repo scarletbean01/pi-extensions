@@ -500,8 +500,8 @@ function dropOverflowFieldsFromAttempt(
 		}
 	}
 	const bodyKeys = includeSummary
-		? (["detail", "error_message", "disposition_reason", "summary"] as const)
-		: (["detail", "error_message", "disposition_reason"] as const);
+		? (["detail", "last_response", "provider_error", "error_message", "disposition_reason", "summary"] as const)
+		: (["detail", "last_response", "provider_error", "error_message", "disposition_reason"] as const);
 	for (const strKey of bodyKeys) {
 		dropField(att, strKey);
 		if (measureBody() <= maxBytes) return;
@@ -546,8 +546,8 @@ function trimAttemptBodyFields(
 	includeSummary: boolean,
 ): void {
 	const keys = includeSummary
-		? (["detail", "error_message", "disposition_reason", "summary"] as const)
-		: (["detail", "error_message", "disposition_reason"] as const);
+		? (["detail", "last_response", "provider_error", "error_message", "disposition_reason", "summary"] as const)
+		: (["detail", "last_response", "provider_error", "error_message", "disposition_reason"] as const);
 	for (const strKey of keys) {
 		trimStringFieldForBudget(att, strKey, targetBytes, measure);
 		if (measure() <= targetBytes) return;
@@ -1106,17 +1106,16 @@ export function readVerifiedRetainedIndexManifest(
 }
 
 /**
- * Safely read the retained manifest for a Deleted factory's settled or cleared run
+ * Safely read the retained manifest for a settled or cleared run
  * using non-blocking regular-file checks without modifying or recovering state.
  */
 export function loadRetainedRunForOutput(
 	factoryId: string,
-	nodeId: string,
+	nodeId: string | undefined,
 	inspection: Inspection,
 	indexRoot: string,
 	inspectBoundVersion: (version: string) => Inspection,
 ): { kind: "none" } | { kind: "not_found" } | { kind: "unavailable"; explanation: string } | { kind: "ready"; release: ReleasedFactoryRun } {
-	if (!inspection.deleted) return { kind: "none" };
 	if (assertRunEvidenceConsistent(inspection, []).state !== "no_displayed_run") return { kind: "none" };
 	const ended = findRetainedEndedAttempt(inspection);
 	if (!ended) return { kind: "none" };
@@ -1129,12 +1128,12 @@ export function loadRetainedRunForOutput(
 	const def = boundInsp?.definition;
 	if (!def) {
 		const indexManifest = readVerifiedRetainedIndexManifest(indexRoot, ended, factoryId);
-		if (indexManifest && !indexManifest.pane_manifest.some(entry => entry.node_id === nodeId)) {
+		if (nodeId !== undefined && indexManifest && !indexManifest.pane_manifest.some(entry => entry.node_id === nodeId)) {
 			return { kind: "not_found" };
 		}
 		return { kind: "unavailable", explanation: "Bound run definition could not be verified." };
 	}
-	if (!def.agents.some(entry => entry.node.node_id === nodeId)) {
+	if (nodeId !== undefined && !def.agents.some(entry => entry.node.node_id === nodeId)) {
 		return { kind: "not_found" };
 	}
 	try {
@@ -1143,6 +1142,7 @@ export function loadRetainedRunForOutput(
 		const localManifestFile = join(expectedSessionDir, "manifest.json");
 		const indexFile = join(indexRoot, `${ended.task_id}.json`);
 		const hasLocal = pathEntryExists(localManifestFile);
+		if (!hasLocal) return { kind: "unavailable", explanation: "Retained run session evidence is unavailable." };
 		if (hasLocal) {
 			assertPathInsideDir(expectedSessionDir, localManifestFile, "run manifest.json");
 			assertRegularFileIfExists(localManifestFile, "run manifest.json", MAX_EVIDENCE_FILE_BYTES);
