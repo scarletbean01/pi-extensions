@@ -1545,6 +1545,12 @@ function buildAttemptBodyNodes(att, attKey, ds, existingEntry, nextTrackedDisclo
       dispSec.append(el("div", att.disposition_reason, { class: "output-text" }));
       nodes.push(dispSec);
     }
+    for (const [label, value] of [["Provider error", att.provider_error], ["Last response", att.last_response]]) {
+      if (!value) continue;
+      const trace = el("div", undefined, { class: "section" });
+      trace.append(el("h6", label), el("div", value, { class: "output-text" }));
+      nodes.push(trace);
+    }
     if (att.error_message) {
       const errSec = el("div", undefined, { class: "section" });
       errSec.append(el("h6", T.recorded_error));

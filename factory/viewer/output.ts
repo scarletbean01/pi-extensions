@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { projectFailureTrace } from "../../bootstrap/failure-trace.ts";
 import type { Inspection, ReleasedFactoryRun } from "../operations.ts";
 import type { ExecutionState } from "../../bootstrap/outcomes.ts";
 import { resolveDelegateAuth } from "../../bootstrap/delegate-auth.ts";
@@ -886,6 +887,10 @@ function projectAttemptFromObservation(
 		);
 	}
 
+	const recordedError = {
+		...(obs.error_message ? { error_message: sanitizeOutputText(obs.error_message, OUTPUT_ERROR_MAX_CHARS, blockedPaths, sharedArtifactMatcher) } : {}),
+		...projectFailureTrace(obs, blockedPaths, sharedArtifactMatcher),
+	};
 	if (obs.has_disposition && obs.disposition_record) {
 		const disp = obs.disposition_record;
 		const dispositionReason = sanitizeOutputText(
@@ -899,6 +904,7 @@ function projectAttemptFromObservation(
 		const delegate = projectAttemptDelegate(disp.delegate_evidence, blockedPaths, sharedArtifactMatcher);
 		const recordedAt = validateIsoTimestamp(disp.recorded_at);
 		const extras = {
+			...recordedError,
 			disposition_state: disp.state,
 			disposition_reason: dispositionReason,
 			...(causes ? { causes } : {}),
@@ -1012,14 +1018,11 @@ function projectAttemptFromObservation(
 	}
 
 	if (obs.error_source) {
-		const errorMessage = obs.error_message
-			? sanitizeOutputText(obs.error_message, OUTPUT_ERROR_MAX_CHARS, blockedPaths, sharedArtifactMatcher)
-			: undefined;
 		return unavailable(
 			obs.attempt_status,
 			obs.attempt_status_text,
 			obs.evidence_problem ?? "The attempt recorded an execution error without a verified result.",
-			errorMessage ? { error_message: errorMessage } : {},
+			recordedError,
 		);
 	}
 

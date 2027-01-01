@@ -1,5 +1,6 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
+import { projectFailureTrace, type FailureTrace } from "../../bootstrap/failure-trace.ts";
 import type { Inspection, ReleasedFactoryRun } from "../operations.ts";
 import {
 	cancelPath,
@@ -211,18 +212,18 @@ function readAttemptErrorFile(
 	reviewPlan: BootstrapManifest["review_plan"],
 	targetAttemptNum: number,
 	recordMaxBytes: number,
-): { exists: false } | { exists: true; error_message?: string } {
+): { exists: false } | ({ exists: true; error_message?: string } & FailureTrace) {
 	const scopedErrorFile = join(dir, `${key}.error.json`);
 	const errorFile = reviewPlan && !pathEntryExists(scopedErrorFile) && targetAttemptNum === 1
 		? join(dir, `${actorInstanceId}.error.json`)
 		: scopedErrorFile;
 	assertPathInsideDir(dir, errorFile, "node error");
 	if (!pathEntryExists(errorFile)) return { exists: false };
-	const errRead = readBoundedRegularJsonIfExists<{ error?: unknown }>(dir, errorFile, "node error", recordMaxBytes);
+	const errRead = readBoundedRegularJsonIfExists<{ error?: unknown } & FailureTrace>(dir, errorFile, "node error", recordMaxBytes);
 	const rawErrorMsg = errRead.exists && typeof errRead.value?.error === "string" && errRead.value.error.trim()
 		? errRead.value.error
 		: undefined;
-	return { exists: true, ...(rawErrorMsg ? { error_message: rawErrorMsg } : {}) };
+	return { exists: true, ...(rawErrorMsg ? { error_message: rawErrorMsg } : {}), ...projectFailureTrace(errRead.exists ? errRead.value : undefined, [dir]) };
 }
 
 function readSupplementalAttemptError(
@@ -234,11 +235,11 @@ function readSupplementalAttemptError(
 	recordMaxBytes: number,
 	isLatest: boolean,
 	launchError: string | undefined,
-): { error_message: string; error_source: "file" | "launch" } | undefined {
+): ({ error_message: string; error_source: "file" | "launch" } & FailureTrace) | undefined {
 	try {
 		const fileErr = readAttemptErrorFile(dir, key, actorInstanceId, reviewPlan, targetAttemptNum, recordMaxBytes);
 		if (fileErr.exists && fileErr.error_message) {
-			return { error_message: fileErr.error_message, error_source: "file" };
+			return { error_message: fileErr.error_message, error_source: "file", ...projectFailureTrace(fileErr, [dir]) };
 		}
 	} catch {
 		// Never let an unreadable supplemental error file invalidate a verified disposition.
@@ -459,7 +460,7 @@ interface DependencyEdgeObservation {
 	state: EdgeState;
 }
 
-export interface ResolvedNodeObservation {
+export interface ResolvedNodeObservation extends FailureTrace {
 	attempt_id?: string;
 	attempt_number: number;
 	attempt_number_unverified?: boolean;
@@ -1133,7 +1134,7 @@ function resolveSingleAttemptFromContext(
 				has_result: false,
 				has_disposition: true,
 				disposition_record: disp,
-				...(supplementalError ? { error_message: supplementalError.error_message, error_source: supplementalError.error_source } : {}),
+				...(supplementalError ?? {}),
 				status: disp.state,
 				status_text: STATUS_TEXT[disp.state],
 				attempt_status: disp.state,
@@ -1274,6 +1275,7 @@ function resolveSingleAttemptFromContext(
 				has_result: false,
 				has_disposition: false,
 				...(fileErr.error_message ? { error_message: fileErr.error_message } : {}),
+				...projectFailureTrace(fileErr, [dir]),
 				error_source: "file",
 				evidence_problem: "The attempt recorded an execution error without a verified result.",
 				status: "needs_attention",

@@ -1,6 +1,7 @@
 /** Child-only extension: bind the exact persona, acknowledge readiness, and persist/route results. */
 import { attemptAuthorized, attemptKey, attemptNumber, claimLoopMemberSuccession, commitEscalation, deadLoopMembers, finalizeMemberAfterDecision, finalizeReview, isFallbackInstance, readEscalation, readFinalization, reserveRevision, revisionCapacity, revisionExhaustionReason, revisionSourceForAttempt, reviewLoopFor, reviewRoutes, reviewVerdict, settleReviewFailure, updateEscalation } from "./review-loop.ts";
 import { evaluateEscalationFailureOffer } from "./handoff.ts";
+import { sanitizeOperatorText } from "../factory/viewer/sanitize.ts";
 import { readNodeSuccessions, successionGroupSettled, updateNodeSuccession } from "./succession-store.ts";
 import { collectLadderAttempts, evaluateBuilderRejectionStep, ladderFinalPath, loadLoopReviewHistory, loopAllowsStandingPartial, readNodeCancelCause, readRootWorkerConfigSafe, resolveLadderNodeSpeaker, workerLadderNextStep, writeBuilderLadderFinalFromReview, writeLadderFinal } from "./ladder-state.ts";
 import { resolveBuilderAttemptRecord, resolveLadderRootInstance } from "./ladder-speaker.ts";
@@ -204,6 +205,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 	let firstAdmittedAt: number | undefined;
 	let currentModel: string | undefined;
 	const attemptUsage = createAttemptUsageAccumulator();
+	let failureTrace: ({ key: string; last_response?: string; provider_error?: string }) | undefined;
 	let settledModelEvidence: { key: string; cause: ModelFailureCause } | undefined;
 	const pendingChecks = new Map<string, StartedVerificationCheck>();
 	let writeScopeBeforeKey: string | undefined;
@@ -610,6 +612,21 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 		}
 	};
 
+	const persistAttemptError = (cfg: WorkerConfig, message: string, cause?: ModelFailureCause, traceOnly = false) => {
+		const key = activeKey(cfg);
+		const trace = cfg === config && failureTrace?.key === key ? failureTrace : undefined;
+		const fields = {
+			...(trace?.last_response ? { last_response: trace.last_response } : {}),
+			...(trace?.provider_error ? { provider_error: trace.provider_error } : {}),
+		};
+		if (traceOnly && !Object.keys(fields).length) return;
+		try {
+			if (!existsSync(errorFile(cfg)) && !existsSync(resultPath(cfg.session_dir, key))) {
+				atomicJson(errorFile(cfg), { error: message, ...(cause ? { model_failure_cause: cause } : {}), ...fields });
+			}
+		} catch { /* cleanup may have removed session files */ }
+	};
+
 	const recordCancelled = (reason: string, ctx: { shutdown: () => void }, settled = false, cfg = config, writerMaySurvive = false) => {
 		if (!cfg || (cfg === config && completed)) return;
 		if (cfg === config && started && !checkoutWaitAbort && !settled && reason.startsWith("Cancelled by fail-fast policy")) return;
@@ -641,6 +658,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				}
 			} catch { /* leave unusable or foreign dispositions untouched */ }
 		}
+		persistAttemptError(cfg, visibleReason, undefined, true);
 		settleWriteScopeAbnormal(cfg, visibleReason, writerMaySurvive);
 		const cancelCause = cfg.model_ladder?.length
 			? readNodeCancelCause(cfg.session_dir, cfg.task_id, cfg.node_id, cfg.persona_name, cfg.instance_id)
@@ -716,7 +734,7 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 				}));
 			}
 		} catch { /* ignore escalation update failure on crash */ }
-		try { atomicJson(errorFile(cfg), { error: message, ...(modelFailureCause ? { model_failure_cause: modelFailureCause } : {}) }); } catch { /* cleanup may have removed session files */ }
+		persistAttemptError(cfg, message, modelFailureCause);
 		if (initialized && failurePolicyOf(cfg) === "fail_fast" && !cfg.model_ladder?.length) {
 			try {
 				publishFailFast({
@@ -4442,10 +4460,29 @@ export default function (pi: ExtensionAPI, options: WorkerExtensionOptions = {})
 
 	// Pi can emit several low-level agent runs while retrying. Keep only the current run's
 	// classified evidence in memory and never write a model failure before final settlement.
-	pi.on("agent_start", () => { settledModelEvidence = undefined; });
+	const captureAssistant = (message: unknown) => {
+		if (!config || !released || !started || !admitted || completed || failureRecorded || !message || typeof message !== "object") return;
+		const assistant = message as { role?: string; content?: unknown; stopReason?: string; errorMessage?: unknown };
+		if (assistant.role !== "assistant") return;
+		const key = activeKey(config);
+		if (failureTrace?.key !== key) failureTrace = { key };
+		const text = Array.isArray(assistant.content) ? assistant.content
+			.filter(block => block?.type === "text" && typeof block.text === "string")
+			.map(block => block.text).join("\n").trim() : "";
+		const paths = [config.project_cwd, config.session_dir];
+		if (text) failureTrace.last_response = sanitizeOperatorText(text, 2048, paths);
+		failureTrace.provider_error = assistant.stopReason === "error" && typeof assistant.errorMessage === "string"
+			? sanitizeOperatorText(assistant.errorMessage, 1024, paths) : undefined;
+	};
+	pi.on("message_end", event => { captureAssistant(event.message); });
+	pi.on("agent_start", () => {
+		settledModelEvidence = undefined;
+		if (failureTrace) delete failureTrace.provider_error;
+	});
 	pi.on("agent_end", event => {
 		settledModelEvidence = undefined;
 		if (!config || !released || !started || !admitted || completed || failureRecorded) return;
+		for (const message of event.messages) captureAssistant(message);
 		const cause = classifyModelFailure(event.messages);
 		if (cause) settledModelEvidence = { key: activeKey(config), cause };
 	});

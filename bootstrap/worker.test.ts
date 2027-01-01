@@ -352,6 +352,19 @@ test("a worker that settles without completing records a recoverable failure", a
 	assert.equal(f.shutdowns, 1);
 });
 
+test("settlement keeps the latest assistant text through a tool-only turn and scrubs the provider error", async t => {
+	const f = fixture(t);
+	await f.start();
+	await f.hooks.get("before_agent_start")!({ systemPrompt: "BASE" });
+	await f.hooks.get("message_end")!({ message: { role: "assistant", content: [{ type: "text", text: "Checked /private/work/secret.ts" }] } });
+	await f.hooks.get("agent_end")!({ messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "Context overflow; Authorization: Bearer synthetic-secret-value" }] });
+	await f.hooks.get("agent_settled")!({ aborted: false }, f.context);
+	const error = readJson<any>(join(f.root, `${f.config.instance_id}.error.json`));
+	assert.match(error.last_response, /^Checked /);
+	assert.match(error.provider_error, /Context overflow/);
+	assert.doesNotMatch(JSON.stringify(error), /secret\.ts|synthetic-secret-value/);
+});
+
 test("a Coms wake that arrives after the attempt was recorded as failed does not restart it", async t => {
 	// Coms hands over a held prompt once an aborted run settles, which is where the worker records the failure.
 	const f = fixture(t);

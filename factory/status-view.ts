@@ -352,6 +352,9 @@ function nodeRow(node: LiveGraphNode, needsYou: ReadonlySet<string>, verbose: bo
 	if (diag?.evidence_damage && diag.evidence_damage.scope !== "shared") {
 		diagParts.push(`Damaged evidence: ${clean(diag.evidence_damage.detail)}`);
 	}
+	for (const [label, value] of [["Provider error", diag?.provider_error], ["Last response", diag?.last_response]] as const) {
+		if (value) diagParts.push(`${label}: ${clean(verbose ? value : Array.from(value).slice(0, 160).join("") + (Array.from(value).length > 160 ? "…" : ""))}`);
+	}
 	const diagText = diagParts.join("; ");
 	const sharedDamageOnly = !diagText && diag?.evidence_damage?.scope === "shared";
 	let detail: string;

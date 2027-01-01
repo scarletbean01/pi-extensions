@@ -49,6 +49,8 @@ const reportStatus = (entry: ReportEntry) => {
 	const state = entryState(entry);
 	return state === "succeeded" ? "success" : state === "failed" ? "failure" : state;
 };
+const traceLabel = (entry: { last_response?: string; provider_error?: string }) =>
+	`${entry.provider_error ? ` — Provider error: ${clip(entry.provider_error)}` : ""}${entry.last_response ? ` — Last response: ${clip(entry.last_response)}` : ""}`;
 const reportReason = (entry: ReportEntry) => "execution_reason" in entry ? entry.execution_reason : undefined;
 
 const isNotExecutedEntry = (entry: ReportEntry): entry is Extract<ReportEntry, { status: "blocked" | "skipped" | "cancelled" }> =>
@@ -293,7 +295,7 @@ export function formatAgentStates(agents: AgentState[], topology?: BootstrapMani
 			const detail = holderIdx >= 0 ? agent.checkout_wait_reason.slice(holderIdx).split("; registry:")[0]! : agent.checkout_wait_reason;
 			return ` [checkout wait: ${clip(detail, 240)}]`;
 		})();
-		return `- ${agent.instance_id} (${nodeIdentity(agent)}): ${agent.state}${heartbeat}${liveness}${wait}${duration}${cancelling}${outcome}${delivery}${handoffs}${edgeStates}${joinSummary}${checks}${agent.error ? ` — ${clip(agent.error)}` : ""}${reason} [execution ${agent.execution}${why}]${cmdBadge}${delegateBadge}${ladderBadge}${evidence}${ownership}${attempt}${unreviewed}${agent.last_verdict ? ` [last verdict: ${clip(agent.last_verdict)}]` : ""}${laneBadge}${writeScopeBadge}${checkoutWaitText}${steeringBadge}`;
+		return `- ${agent.instance_id} (${nodeIdentity(agent)}): ${agent.state}${heartbeat}${liveness}${wait}${duration}${cancelling}${outcome}${delivery}${handoffs}${edgeStates}${joinSummary}${checks}${agent.error ? ` — ${clip(agent.error)}` : ""}${traceLabel(agent)}${reason} [execution ${agent.execution}${why}]${cmdBadge}${delegateBadge}${ladderBadge}${evidence}${ownership}${attempt}${unreviewed}${agent.last_verdict ? ` [last verdict: ${clip(agent.last_verdict)}]` : ""}${laneBadge}${writeScopeBadge}${checkoutWaitText}${steeringBadge}`;
 	});
 	const sharedWriteScopeNotes = [...unknownWriteScopeGroups.values()]
 		.filter(entry => entry.nodeIds.length > 1)
@@ -507,7 +509,7 @@ export function formatReportDigest(results: ReportEntry[], options: { runOutcome
 			const writeScopeBadge = result.write_scope ? ` [write_scope: ${formatWriteScopeSummary(result.write_scope)}]` : "";
 			const skippedLadderNote = formatSkippedLadderRungs(result.skipped_ladder_rungs, true);
 			const skippedLadderBadge = skippedLadderNote ? ` [skipped as unavailable: ${skippedLadderNote}]` : "";
-			return [`- ${resultLabel(result)}: ${reportStatus(result)} — ${clip(result.summary)}${reason ? ` — ${clip(reason)}` : ""}${causes}${cmdBadge}${delegateBadge}${skippedLadderBadge}${undelivered}${next}${laneBadge}${writeScopeBadge}${auditBadge}`];
+			return [`- ${resultLabel(result)}: ${reportStatus(result)} — ${clip(result.summary)}${traceLabel(result)}${reason ? ` — ${clip(reason)}` : ""}${causes}${cmdBadge}${delegateBadge}${skippedLadderBadge}${undelivered}${next}${laneBadge}${writeScopeBadge}${auditBadge}`];
 		}),
 		...results.filter(result => result.review_history).flatMap(result => [
 			`Attempts for ${resultLabel(result)}:`, ...formatReviewHistory(result),

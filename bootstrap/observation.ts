@@ -97,13 +97,14 @@ import {
 	writeScopeModeOf, type WriteScopeAssessment,
 } from "./write-scope.ts";
 import type { DelegateEvidence } from "./delegate-evidence.ts";
+import { projectFailureTrace, type FailureTrace } from "./failure-trace.ts";
 import { modelFailureLabel, readModelFailureCause, type ModelFailureCause } from "./model-failure.ts";
 import { activeClaimedRevisionAttempt, collectLadderAttempts, isParkedBuilderUnavailable, loopAllowsStandingPartial, readBuilderReviewOutcome, readLadderCommitError, readRootWorkerConfigSafe, resolveLadderNodeSpeaker, runAttemptBudgetInfo } from "./ladder-state.ts";
 import { ladderFinalPath, readLadderFinal, resolveBuilderAttemptRecord, resolveLadderAttemptRecord, type LadderFinalRecord } from "./ladder-speaker.ts";
 import { appendFallbackToLadderHistory, buildLadderReportHistory, classifyAttemptOutcome, decideLadderStep, skippedLadderRungs, slotForNextAttempt, summarizeLadder, type LadderAttemptRecord, type ReportLadderHistory } from "./model-ladder.ts";
 
 /** One agent's observable state, derived from durable files only (never from Herdr idle status). */
-export interface AgentState {
+export interface AgentState extends FailureTrace {
 	kind?: NodeKind;
 	command?: string;
 	args?: string[];
@@ -1574,6 +1575,7 @@ export function observeRunStatus(
 				const record = readJson<{ error: string; model_failure_cause?: unknown }>(failure);
 				const cause = !entry.kind || entry.kind === "agent" ? readModelFailureCause(record.model_failure_cause) : undefined;
 				if (cause) state.model_failure_cause = cause;
+				if (!entry.kind || entry.kind === "agent") Object.assign(state, projectFailureTrace(record, [manifest.project_cwd, manifest.session_dir]));
 				message = cause ? modelFailureLabel(cause) : String(record.error);
 			} catch (error) { message = `unreadable error record (${errorMessage(error)})`; }
 			workerErrors.push(`${label}: ${message}`);
@@ -3807,6 +3809,7 @@ export function assembleReportEntries(
 			collected.push({
 				agent_name: entry.persona_name, node_id: entry.node_id, status: "needs_attention", execution_state: "needs_attention",
 				summary: modelFailureLabel(cause), detail: "", causes: agent.execution_causes, model_failure_cause: cause,
+				...projectFailureTrace(agent),
 				...(agent.write_scope ? { write_scope: agent.write_scope } : {}),
 			});
 			continue;
@@ -3833,6 +3836,7 @@ export function assembleReportEntries(
 			agent_name: entry.persona_name,
 			node_id: entry.node_id,
 			status: state,
+			...projectFailureTrace(agent),
 			summary: `Not executed (${state}): ${agent.execution_reason ?? "no reason recorded"}`,
 			detail: "",
 			execution_state: state,

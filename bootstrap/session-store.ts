@@ -136,7 +136,7 @@ interface ModelFailureReportEntry {
 	model_failure_cause: import("./model-failure.ts").ModelFailureCause;
 }
 /** One node's line in a report: its worker's result, its model failure, or the record that it did not execute. */
-export type ReportEntry = ((BootstrapResult & { execution_state?: ExecutionState; execution_reason?: string; causes?: CauseRef[] }) | NotExecutedEntry | ModelFailureReportEntry) & {
+export type ReportEntry = import("./failure-trace.ts").FailureTrace & ((BootstrapResult & { execution_state?: ExecutionState; execution_reason?: string; causes?: CauseRef[] }) | NotExecutedEntry | ModelFailureReportEntry) & {
 	kind?: NodeKind;
 	delegate_evidence?: DelegateEvidence;
 	model_failure_cause?: import("./model-failure.ts").ModelFailureCause;

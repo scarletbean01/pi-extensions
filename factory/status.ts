@@ -24,6 +24,7 @@ import { buildQueueView, deriveRunOutcome, type QueueView } from "./queue.ts";
 import { type ResolvedNodeObservation } from "./viewer/attempt-resolution.ts";
 import { liveSnapshot } from "./viewer/live.ts";
 import { queueSnapshot } from "./viewer/queue.ts";
+import { projectFailureTrace } from "../bootstrap/failure-trace.ts";
 import { projectViewerDeletion, sanitizeOperatorText, type ViewerDeletionSummary } from "./viewer/sanitize.ts";
 import { createViewerReader } from "./viewer/server.ts";
 import { factoryAttention, factorySummary, unavailableSummary, type FactorySummary, type SharedAttentionItem, type SharedAttentionSummary } from "./viewer/summary.ts";
@@ -70,6 +71,8 @@ export interface StatusNextAction {
 }
 
 export interface StatusNodeDiagnostic {
+	last_response?: string;
+	provider_error?: string;
 	recorded_error?: {
 		message: string;
 		source: "file" | "launch";
@@ -415,7 +418,7 @@ function buildNodeDiagnostics(
 	for (const node of live.graph.nodes) {
 		const obs = observations.get(node.id);
 		if (!obs) continue;
-		const diag: StatusNodeDiagnostic = {};
+		const diag: StatusNodeDiagnostic = projectFailureTrace(obs, blockedPaths);
 		if (obs.error_source && typeof obs.error_message === "string" && obs.error_message.trim()) {
 			const message = stripTerminalControl(sanitizeOperatorText(obs.error_message, DIAGNOSTIC_MAX_CHARS, blockedPaths));
 			if (message) {
@@ -435,7 +438,7 @@ function buildNodeDiagnostics(
 				};
 			}
 		}
-		if (!diag.recorded_error && !diag.evidence_damage) continue;
+		if (!diag.recorded_error && !diag.evidence_damage && !diag.last_response && !diag.provider_error) continue;
 		const dispRaw = obs.has_disposition && obs.disposition_record?.state === "needs_attention"
 			&& typeof obs.disposition_record.reason === "string" && obs.disposition_record.reason.trim()
 			? obs.disposition_record.reason

@@ -141,9 +141,11 @@ for (const scenario of ["startup authentication", "terminal quota", "successful 
 			assert.equal(JSON.parse(readFileSync(resultPath(iso.sessionDir, config.instance_id), "utf8")).result.status, "success");
 			assert.equal(existsSync(errorPath), false);
 		} else {
-			assert.deepEqual(JSON.parse(workerError), startup
+			const { error, model_failure_cause, provider_error } = JSON.parse(workerError);
+			assert.deepEqual({ error, model_failure_cause }, startup
 				? { error: "Model provider authentication failed", model_failure_cause: "authentication" }
 				: { error: "Model provider usage quota or rate limit reached", model_failure_cause: "quota" });
+			if (!startup) assert.match(provider_error, /quota|rate limit/i);
 			assert.equal(existsSync(resultPath(iso.sessionDir, config.instance_id)), false);
 		}
 		assert.deepEqual(iso.homeLeaks(), []);
