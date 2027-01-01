@@ -191,6 +191,64 @@ export function assertRegularFileIfExists(path: string, label: string, maxBytes 
 	return true;
 }
 
+class SharedEvidenceError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "SharedEvidenceError";
+	}
+}
+
+function formatDamageDetail(error: unknown, blockedPaths: readonly string[]): string {
+	const raw = error instanceof Error ? error.message : String(error);
+	const sanitized = sanitizeOperatorText(raw, 240, blockedPaths);
+	return sanitized || "Evidence record could not be read or verified.";
+}
+
+function readAttemptErrorFile(
+	dir: string,
+	key: string,
+	actorInstanceId: string,
+	reviewPlan: BootstrapManifest["review_plan"],
+	targetAttemptNum: number,
+	recordMaxBytes: number,
+): { exists: false } | { exists: true; error_message?: string } {
+	const scopedErrorFile = join(dir, `${key}.error.json`);
+	const errorFile = reviewPlan && !pathEntryExists(scopedErrorFile) && targetAttemptNum === 1
+		? join(dir, `${actorInstanceId}.error.json`)
+		: scopedErrorFile;
+	assertPathInsideDir(dir, errorFile, "node error");
+	if (!pathEntryExists(errorFile)) return { exists: false };
+	const errRead = readBoundedRegularJsonIfExists<{ error?: unknown }>(dir, errorFile, "node error", recordMaxBytes);
+	const rawErrorMsg = errRead.exists && typeof errRead.value?.error === "string" && errRead.value.error.trim()
+		? errRead.value.error
+		: undefined;
+	return { exists: true, ...(rawErrorMsg ? { error_message: rawErrorMsg } : {}) };
+}
+
+function readSupplementalAttemptError(
+	dir: string,
+	key: string,
+	actorInstanceId: string,
+	reviewPlan: BootstrapManifest["review_plan"],
+	targetAttemptNum: number,
+	recordMaxBytes: number,
+	isLatest: boolean,
+	launchError: string | undefined,
+): { error_message: string; error_source: "file" | "launch" } | undefined {
+	try {
+		const fileErr = readAttemptErrorFile(dir, key, actorInstanceId, reviewPlan, targetAttemptNum, recordMaxBytes);
+		if (fileErr.exists && fileErr.error_message) {
+			return { error_message: fileErr.error_message, error_source: "file" };
+		}
+	} catch {
+		// Never let an unreadable supplemental error file invalidate a verified disposition.
+	}
+	if (isLatest && typeof launchError === "string" && launchError.trim()) {
+		return { error_message: launchError, error_source: "launch" };
+	}
+	return undefined;
+}
+
 export function readBoundedRegularJsonIfExists<T>(
 	dir: string,
 	filePath: string,
@@ -216,7 +274,12 @@ export function readBoundedRegularJsonIfExists<T>(
 		if (fst.size > maxBytes) {
 			throw new Error(`Refusing oversized ${label}`);
 		}
-		return { exists: true, value: JSON.parse(readFileSync(fd, "utf8")) as T };
+		const text = readFileSync(fd, "utf8");
+		try {
+			return { exists: true, value: JSON.parse(text) as T };
+		} catch (error) {
+			throw new Error(`malformed ${label}: ${error instanceof Error ? error.message : String(error)}`);
+		}
 	} finally {
 		closeSync(fd);
 	}
@@ -415,6 +478,10 @@ export interface ResolvedNodeObservation {
 	in_progress?: boolean;
 	corrupt_or_unverified?: boolean;
 	handoff_error?: boolean;
+	/** Internal sanitized detail for corrupt/unreadable/handoff read failures (never copied into public viewer graphs). */
+	damage_detail?: string;
+	/** Scope of `damage_detail`: `"shared"` when the failing record is run-wide (e.g. `cancel.json` or `fail-fast.json`). */
+	damage_scope?: "node" | "shared";
 	upstream_closed?: boolean;
 	evidence_problem?: string;
 	status: ExecutionState;
@@ -1020,7 +1087,17 @@ function resolveSingleAttemptFromContext(
 			instance_id: actorInstanceId,
 			...(attemptId ? { attempt_id: attemptId } : {}),
 		};
-		const cancelInfo = readCancelRecordSafe(dir, identity);
+		// Under a review plan, per-node cancel records are intentionally written without attempt_id
+		// (instance-wide), while outcome claims/results/dispositions remain strictly attempt-scoped.
+		const cancelIdentity = review_plan
+			? {
+				run_id: task_id,
+				node_id: entry.node_id,
+				persona_name: actorPersonaName,
+				instance_id: actorInstanceId,
+			}
+			: identity;
+		const cancelInfo = readCancelRecordSafe(dir, cancelIdentity);
 		const claimInfo = readOutcomeClaimSafe(dir, identity, key);
 		if (cancelInfo.error || claimInfo.error) {
 			throw new Error(cancelInfo.error ?? claimInfo.error);
@@ -1032,6 +1109,9 @@ function resolveSingleAttemptFromContext(
 				throw new Error("Disposition record could not be read");
 			}
 			const disp = parseDisposition(dispRead.value, expected);
+			const supplementalError = (disp.state === "cancelled" || disp.state === "needs_attention")
+				? readSupplementalAttemptError(dir, key, actorInstanceId, review_plan, targetAttemptNum, recordMaxBytes, isLatest, entry.error)
+				: undefined;
 			const command = projectCommandOutcome(disp.command_evidence, blockedPaths);
 			const rawCauses = projectCauses(disp.causes);
 			const causes = projectCauses(disp.causes, blockedPaths);
@@ -1053,6 +1133,7 @@ function resolveSingleAttemptFromContext(
 				has_result: false,
 				has_disposition: true,
 				disposition_record: disp,
+				...(supplementalError ? { error_message: supplementalError.error_message, error_source: supplementalError.error_source } : {}),
 				status: disp.state,
 				status_text: STATUS_TEXT[disp.state],
 				attempt_status: disp.state,
@@ -1181,16 +1262,8 @@ function resolveSingleAttemptFromContext(
 			};
 		}
 
-		const scopedErrorFile = join(dir, `${key}.error.json`);
-		const errorFile = review_plan && !pathEntryExists(scopedErrorFile) && targetAttemptNum === 1
-			? join(dir, `${actorInstanceId}.error.json`)
-			: scopedErrorFile;
-		assertPathInsideDir(dir, errorFile, "node error");
-		if (pathEntryExists(errorFile)) {
-			const errRead = readBoundedRegularJsonIfExists<{ error?: unknown }>(dir, errorFile, "node error", recordMaxBytes);
-			const rawErrorMsg = errRead.exists && typeof errRead.value?.error === "string" && errRead.value.error.trim()
-				? errRead.value.error
-				: undefined;
+		const fileErr = readAttemptErrorFile(dir, key, actorInstanceId, review_plan, targetAttemptNum, recordMaxBytes);
+		if (fileErr.exists) {
 			return {
 				attempt_id: attemptId,
 				attempt_number: targetAttemptNum,
@@ -1200,7 +1273,7 @@ function resolveSingleAttemptFromContext(
 				expected,
 				has_result: false,
 				has_disposition: false,
-				...(rawErrorMsg ? { error_message: rawErrorMsg } : {}),
+				...(fileErr.error_message ? { error_message: fileErr.error_message } : {}),
 				error_source: "file",
 				evidence_problem: "The attempt recorded an execution error without a verified result.",
 				status: "needs_attention",
@@ -1489,7 +1562,7 @@ function resolveSingleAttemptFromContext(
 			...(loop ? { loop } : {}),
 			source_instance: sourceInstance,
 		};
-	} catch {
+	} catch (error) {
 		return {
 			attempt_id: attemptId,
 			attempt_number: targetAttemptNum,
@@ -1500,6 +1573,8 @@ function resolveSingleAttemptFromContext(
 			has_result: false,
 			has_disposition: false,
 			corrupt_or_unverified: true,
+			damage_detail: formatDamageDetail(error, blockedPaths),
+			damage_scope: "node",
 			evidence_problem: "Attempt output evidence is unavailable because the result record is missing, damaged, unreadable, or fails verification.",
 			status: "needs_attention",
 			status_text: "Uncertain",
@@ -1566,7 +1641,11 @@ function resolveSharedNodeContext(
 		options.skipLoopResultPrecheck || options.skipLoopResultPrecheckNodeId === entry.node_id,
 	);
 
-	assertRegularDirNoSymlink(dir, "session directory");
+	try {
+		assertRegularDirNoSymlink(dir, "session directory");
+	} catch (error) {
+		throw new SharedEvidenceError(error instanceof Error ? error.message : String(error));
+	}
 	if (loop) {
 		assertPathInsideDir(dir, finalizePath(dir, entry.instance_id), "finalization record");
 		assertRegularFileIfExists(finalizePath(dir, entry.instance_id), "finalization record", MAX_EVIDENCE_FILE_BYTES);
@@ -1673,11 +1752,15 @@ function resolveSharedNodeContext(
 	const runCancelFile = runCancelPath(dir);
 	const ffFile = failFastPath(dir);
 	assertPathInsideDir(dir, cancelFile, "cancel record");
-	assertPathInsideDir(dir, runCancelFile, "run cancel record");
-	assertPathInsideDir(dir, ffFile, "fail-fast record");
 	assertRegularFileIfExists(cancelFile, "cancel record", MAX_EVIDENCE_FILE_BYTES);
-	assertRegularFileIfExists(runCancelFile, "run cancel record", MAX_EVIDENCE_FILE_BYTES);
-	assertRegularFileIfExists(ffFile, "fail-fast record", MAX_EVIDENCE_FILE_BYTES);
+	try {
+		assertPathInsideDir(dir, runCancelFile, "run cancel record");
+		assertPathInsideDir(dir, ffFile, "fail-fast record");
+		assertRegularFileIfExists(runCancelFile, "run cancel record", MAX_EVIDENCE_FILE_BYTES);
+		assertRegularFileIfExists(ffFile, "fail-fast record", MAX_EVIDENCE_FILE_BYTES);
+	} catch (error) {
+		throw new SharedEvidenceError(error instanceof Error ? error.message : String(error));
+	}
 
 	const readyRead = readBoundedRegularJsonIfExists<unknown>(dir, readyFile, "worker readiness", recordMaxBytes);
 	let processState: ResolvedNodeObservation["process_state"] = "not_started";
@@ -1694,7 +1777,7 @@ function resolveSharedNodeContext(
 	const runCancelInfo = readRunCancelRecordSafe(dir, task_id);
 	const failFastInfo = readFailFast(dir, task_id, manifest.token);
 	if (runCancelInfo.error || failFastInfo.error) {
-		throw new Error(runCancelInfo.error ?? failFastInfo.error);
+		throw new SharedEvidenceError(runCancelInfo.error ?? failFastInfo.error ?? "Shared run evidence is unreadable");
 	}
 
 	const progressRead = readBoundedRegularJsonIfExists<ProgressSnapshot>(dir, progressFile, "node progress", recordMaxBytes);
@@ -1786,7 +1869,7 @@ function resolveNodeObservationWithContext(
 			observation: attachLadderMetadata(resolveSingleAttemptFromContext(ctx, ctx.latestAttemptNum), ctx, true),
 			context: ctx,
 		};
-	} catch {
+	} catch (error) {
 		return {
 			observation: {
 				attempt_id: tracker.attemptId,
@@ -1799,6 +1882,8 @@ function resolveNodeObservationWithContext(
 				has_result: false,
 				has_disposition: false,
 				corrupt_or_unverified: true,
+				damage_detail: formatDamageDetail(error, blockedPaths),
+				damage_scope: error instanceof SharedEvidenceError ? "shared" : "node",
 				evidence_problem: "Attempt output evidence is unavailable because the result record is missing, damaged, unreadable, or fails verification.",
 				status: "needs_attention",
 				status_text: "Uncertain",
@@ -2093,13 +2178,24 @@ export function resolveRunObservations(
 				if (view?.rejections.length) {
 					handoffRejectedReason = view.rejections.at(-1)?.reason;
 				}
-			} catch {
+			} catch (error) {
 				obs.status = "needs_attention";
 				obs.status_text = STATUS_TEXT.needs_attention;
 				obs.attempt_status = "needs_attention";
 				obs.attempt_status_text = STATUS_TEXT.needs_attention;
 				obs.parked = false;
 				obs.handoff_error = true;
+				const handoffDetail = formatDamageDetail(error, runBlockedPaths);
+				if (!obs.damage_detail) {
+					obs.damage_detail = handoffDetail;
+					obs.damage_scope = "node";
+				} else if (obs.damage_scope === "shared") {
+					// Keep the node-specific handoff failure visible on the node row instead of letting shared damage mask it.
+					obs.damage_detail = handoffDetail;
+					obs.damage_scope = "node";
+				} else if (!obs.damage_detail.includes(handoffDetail)) {
+					obs.damage_detail = `${obs.damage_detail}; handoff: ${handoffDetail}`;
+				}
 				obs.in_progress = false;
 				obs.reason = "Node handoff evidence is missing, damaged or contradictory.";
 			}

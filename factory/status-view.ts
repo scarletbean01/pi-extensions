@@ -4,6 +4,7 @@ import type { DaemonAdvanceErrorPhase, DaemonStatusInfo } from "./daemon.ts";
 import { formatQueueTable } from "./queue.ts";
 import {
 	advanceErrorPhasesByFactoryId,
+	diagnosticContains,
 	formatAdvanceErrorLines,
 	formatAdvanceErrorMarker,
 	formatDaemonStatusLine,
@@ -21,6 +22,7 @@ import {
 	type StatusDetailResult,
 	type StatusFactoryRow,
 	type StatusListResult,
+	type StatusNodeDiagnostic,
 	type StatusPendingRequest,
 	stripTerminalControl as clean,
 	takeoverRefusedFactoryIds,
@@ -284,14 +286,63 @@ function nodePriority(node: LiveGraphNode): number {
 	return 3;
 }
 
+function hasNodeRowDiag(diag: StatusNodeDiagnostic | undefined): boolean {
+	return Boolean(diag?.recorded_error || diag?.disposition_reason || (diag?.evidence_damage && diag.evidence_damage.scope !== "shared"));
+}
+
+function nodeRowPrintsReason(
+	node: LiveGraphNode,
+	verbose: boolean,
+	explained: ReadonlySet<string>,
+	diag: StatusNodeDiagnostic | undefined,
+): boolean {
+	if (hasNodeRowDiag(diag)) return false;
+	if (diag?.evidence_damage?.scope === "shared") return false;
+	if (!node.reason) return false;
+	return verbose || (node.status !== "running" && !node.parked && !explained.has(node.id));
+}
+
 /** The graph already shows every node, so only those with something to say get a line. */
-function nodeRow(node: LiveGraphNode, needsYou: ReadonlySet<string>, verbose: boolean, explained: ReadonlySet<string>): Row {
+function nodeRow(node: LiveGraphNode, needsYou: ReadonlySet<string>, verbose: boolean, explained: ReadonlySet<string>, diag?: StatusNodeDiagnostic): Row {
 	const state = nodeState(node, needsYou);
 	const tone: Tone = state === "needs you" ? "warning" : NODE_TONE[node.parked ? "parked" : node.status] ?? "error";
 	const name = clean(node.id);
+	const diagParts: string[] = [];
+	if (diag?.recorded_error) {
+		const errText = clean(diag.recorded_error.message);
+		const dispText = diag.disposition_reason ? clean(diag.disposition_reason) : "";
+		if (dispText) {
+			if (diagnosticContains(dispText, errText)) {
+				diagParts.push(`${dispText} (recorded error, unconfirmed)`);
+			} else if (diagnosticContains(errText, dispText)) {
+				diagParts.push(`${errText} (recorded error, unconfirmed)`);
+			} else {
+				diagParts.push(dispText, `${errText} (recorded error, unconfirmed)`);
+			}
+		} else {
+			diagParts.push(`${errText} (recorded error, unconfirmed)`);
+		}
+	} else if (diag?.disposition_reason) {
+		diagParts.push(clean(diag.disposition_reason));
+	}
+	if (diag?.evidence_damage && diag.evidence_damage.scope !== "shared") {
+		diagParts.push(`Damaged evidence: ${clean(diag.evidence_damage.detail)}`);
+	}
+	const diagText = diagParts.join("; ");
+	const sharedDamageOnly = !diagText && diag?.evidence_damage?.scope === "shared";
 	let detail: string;
 	if (verbose) {
-		detail = formatNodeLine(node, needsYou).trim().slice(name.length).trim().slice(state.length);
+		const rawLine = formatNodeLine(node, needsYou).trim().slice(name.length).trim().slice(state.length);
+		if (diagText) {
+			const reasonSuffix = node.reason ? ` — ${clean(node.reason)}` : "";
+			const metaOnly = reasonSuffix && rawLine.endsWith(reasonSuffix) ? rawLine.slice(0, -reasonSuffix.length) : rawLine;
+			detail = `${metaOnly} — ${diagText}`;
+		} else if (sharedDamageOnly) {
+			const reasonSuffix = node.reason ? ` — ${clean(node.reason)}` : "";
+			detail = reasonSuffix && rawLine.endsWith(reasonSuffix) ? rawLine.slice(0, -reasonSuffix.length) : rawLine;
+		} else {
+			detail = rawLine;
+		}
 	} else {
 		const loop = node.current_attempt.loop;
 		const ladder = node.ladder;
@@ -300,7 +351,11 @@ function nodeRow(node: LiveGraphNode, needsYou: ReadonlySet<string>, verbose: bo
 			...(ladder ? [`rung ${ladder.rung}/${ladder.total_rungs}, try ${ladder.try_in_rung}/${ladder.rung_tries}`] : []),
 		];
 		// A cause already given under "Action needed" is not repeated.
-		const why = node.status !== "running" && !node.parked && node.reason && !explained.has(node.id) ? ` — ${clean(node.reason)}` : "";
+		const why = diagText
+			? ` — ${diagText}`
+			: sharedDamageOnly
+				? ""
+				: node.status !== "running" && !node.parked && node.reason && !explained.has(node.id) ? ` — ${clean(node.reason)}` : "";
 		detail = `${facts.length ? ` · ${facts.join(" · ")}` : ""}${why}`;
 	}
 	return { text: `  ↳ ${state}: ${name}${detail}`, marks: [[`${state}:`, tone]] };
@@ -311,7 +366,7 @@ function blockedRow(detail: StatusDetailResult, needsYou: ReadonlySet<string>): 
 	const edges = detail.graph.evidence === "available" ? detail.graph.edges : [];
 	const status = new Map(detail.nodes.map(node => [node.id, node.status]));
 	const stopped = new Set(["partial", "failed", "blocked", "cancelled"]);
-	const held = detail.nodes.filter(node => node.status === "blocked" && !node.parked && !needsYou.has(node.id)
+	const held = detail.nodes.filter(node => node.status === "blocked" && !node.parked && !needsYou.has(node.id) && !hasNodeRowDiag(detail.node_diagnostics?.[node.id])
 		&& edges.some(edge => edge.to === node.id && stopped.has(status.get(edge.from) ?? "")));
 	const ids = new Set<string>(held.map(node => node.id));
 	if (held.length === 0) return { ids };
@@ -394,9 +449,55 @@ function detailSections(detail: StatusDetailResult, options: Required<Pick<ViewO
 	if (verbose || (detail.state !== "running" && !asking)) add([{ text: `Reason: ${clean(detail.reason)}`, tone: "dim" }], 18);
 	section();
 
+	const needsYou = new Set(detail.needs_you_items.flatMap(item => item.node_id ? [item.node_id] : []));
+	const held = verbose ? { ids: new Set<string>(), row: undefined } : blockedRow(detail, needsYou);
+	const nodeDiagnostics = detail.node_diagnostics;
+	const nodes = detail.nodes
+		.filter(node => !held.ids.has(node.id))
+		.filter(node => verbose || node.parked || !["succeeded", "pending", "waiting", "skipped"].includes(node.status) || needsYou.has(node.id) || hasNodeRowDiag(nodeDiagnostics?.[node.id]))
+		.sort((left, right) => {
+			const leftDiag = hasNodeRowDiag(nodeDiagnostics?.[left.id]) ? 0 : 1;
+			const rightDiag = hasNodeRowDiag(nodeDiagnostics?.[right.id]) ? 0 : 1;
+			return leftDiag - rightDiag || nodePriority(left) - nodePriority(right);
+		});
+	const shownNodeIds = new Set(nodes.map(node => node.id));
+	const explained = new Set(detail.pending_requests.filter(request => request.exhaustion).map(request => request.node_id));
+	const nodeErrorsSet = new Set(detail.node_errors);
+	const suppressedUncertainty = new Set<string>();
+	const sharedDamageDetails: string[] = [];
+	const seenSharedDamage = new Set<string>();
+	if (nodeDiagnostics) {
+		for (const [nodeId, diag] of Object.entries(nodeDiagnostics)) {
+			if (diag.evidence_damage?.scope === "shared") {
+				const detailText = clean(diag.evidence_damage.detail);
+				if (detailText && !seenSharedDamage.has(detailText)) {
+					seenSharedDamage.add(detailText);
+					sharedDamageDetails.push(detailText);
+				}
+				if (diag.uncertainty_entry !== undefined && !diag.recorded_error && !diag.disposition_reason) {
+					suppressedUncertainty.add(diag.uncertainty_entry);
+				}
+			}
+			if (shownNodeIds.has(nodeId) && hasNodeRowDiag(diag) && diag.uncertainty_entry !== undefined) {
+				suppressedUncertainty.add(diag.uncertainty_entry);
+			}
+		}
+	}
+	for (const node of nodes) {
+		const diag = nodeDiagnostics?.[node.id];
+		if (nodeRowPrintsReason(node, verbose, explained, diag)) {
+			const entry = `Node ${node.id}: ${node.reason}`;
+			if (nodeErrorsSet.has(entry)) suppressedUncertainty.add(entry);
+		}
+	}
+
 	const damaged = detail.damaged || detail.evidence === "unavailable" || detail.uncertain || detail.uncertainty.length > 0;
 	if (damaged) add([{ text: detail.damaged ? "Evidence: damaged/uncertain" : "Evidence: uncertain", tone: "error" }], 9);
-	for (const reason of detail.uncertainty) add([{ text: `  Uncertainty: ${clean(reason)}` }], 21);
+	for (const shared of sharedDamageDetails) add([{ text: `  Damaged evidence: ${shared}` }], 9);
+	for (const reason of detail.uncertainty) {
+		if (suppressedUncertainty.has(reason)) continue;
+		add([{ text: `  Uncertainty: ${clean(reason)}` }], 21);
+	}
 	section();
 
 	const attention = detail.attention && detail.attention.readable && !detail.attention.deleted ? detail.attention : undefined;
@@ -422,14 +523,10 @@ function detailSections(detail: StatusDetailResult, options: Required<Pick<ViewO
 
 	const graph = graphBlock(detail, options);
 	add(graph, 13, Math.min(3, graph.length), graph.length === 1);
-	const needsYou = new Set(detail.needs_you_items.flatMap(item => item.node_id ? [item.node_id] : []));
-	const explained = new Set(detail.pending_requests.filter(request => request.exhaustion).map(request => request.node_id));
-	const held = verbose ? { ids: new Set<string>(), row: undefined } : blockedRow(detail, needsYou);
-	const nodes = detail.nodes
-		.filter(node => !held.ids.has(node.id))
-		.filter(node => verbose || node.parked || !["succeeded", "pending", "waiting", "skipped"].includes(node.status) || needsYou.has(node.id))
-		.sort((left, right) => nodePriority(left) - nodePriority(right));
-	for (const [index, node] of nodes.entries()) add([nodeRow(node, needsYou, verbose, explained)], index === 0 ? 4 : 14);
+	for (const [index, node] of nodes.entries()) {
+		const diag = nodeDiagnostics?.[node.id];
+		add([nodeRow(node, needsYou, verbose, explained, diag)], index === 0 || hasNodeRowDiag(diag) ? 4 : 14);
+	}
 	if (held.row) add([held.row], 14);
 	section();
 

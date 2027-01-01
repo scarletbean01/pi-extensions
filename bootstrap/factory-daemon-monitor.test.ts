@@ -14,7 +14,7 @@ import type { GenerateRequest } from "./lifecycle.ts";
 import { claimOutcome } from "./cancellation.ts";
 import { claimHandoff, offerHandoff } from "./handoff.ts";
 import { finalizeReview, reserveRevision, reviewLoopFor, revisionExhaustionReason } from "./review-loop.ts";
-import { atomicJson, completionRecord, readJson, readyPath, resultPath, type WorkerConfig } from "./session-store.ts";
+import { atomicJson, completionRecord, dispositionPath, dispositionRecord, readJson, readyPath, resultPath, type WorkerConfig } from "./session-store.ts";
 import { serviceFixture } from "./test-support/chain-fixture.ts";
 import { assertStateDirUnchanged, snapshotStateDir } from "./test-support/factory-viewer-fixture.ts";
 
@@ -1327,6 +1327,194 @@ test("pi-factory monitor shows exhausted review loop as needs you without uncert
 	assert.doesNotMatch(afterDetail, /Evidence: uncertain|Uncertainty:|DAMAGED EVIDENCE/i);
 	assert.doesNotMatch(afterDetail, /Respond:|pi-factory respond/i);
 	assert.match(afterDetail.replace(/\s+/g, " "), /review needs you:.*no pending request.*\/factory requests/i);
+});
+
+test("monitor shows recorded error once beside failed node after review-loop cancel and shows real damage detail", { timeout: 90_000 }, async t => {
+	const f = serviceFixture(t, ["builder", "reviewer"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(statePath, f.service, { coordinationPath });
+	const draft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Monitor node error diagnostics",
+		agents: [
+			{ node_id: "build", persona: "builder", sub_task: "Build" },
+			{
+				node_id: "review",
+				persona: "reviewer",
+				sub_task: "Review",
+				depends_on: ["build"],
+				decision: { field: "verdict", approve: "approve", reject: "reject", on_reject: "build", max_revisions: 1, on_exhausted: "needs_attention" },
+			},
+		],
+	};
+	const published = ops({ action: "publish", name: "mon-diag", draft, sessionModel });
+	const auth = createManagerAuthority({ pi_session_id: "sess-mon-diag" });
+	ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+	ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "mon-diag-1", brief: "Show error" });
+	const run = await ops({ action: "launch", factory_id: published.factory_id, authority: auth });
+	const buildEntry = run.manifest.pane_manifest.find(e => e.node_id === "build")!;
+	writeFileSync(join(run.manifest.session_dir, `${buildEntry.instance_id}.error.json`), JSON.stringify({ error: "\u001b[31mModel endpoint offline\nretrying\u0007" }), "utf8");
+	await ops({
+		action: "cancel_run",
+		factory_id: published.factory_id,
+		input_id: run.input_id,
+		attempt_id: run.attempt_id,
+		task_id: run.task_id,
+		authority: auth,
+		confirm: async () => true,
+	});
+	revokeManagerAuthority(auth);
+
+	const env = makeEnv(f.root);
+	env.HOME = f.home;
+	env.PI_BOOTSTRAP_STATE_DIR = join(f.home, ".pi", "agent", "bootstrap-sessions");
+	env.PI_FACTORY_STATE_DIR = f.root;
+	env.PI_FACTORY_COORDINATION_DIR = f.root;
+	env.PI_FACTORY_DAEMON_SOCKET = join(f.root, "absent.sock");
+
+	const monitorFrame = (width = 120, rows = 30) => {
+		const res = runInPty(["monitor", "mon-diag", "--interval", "0.1"], env, 0.1, width, rows);
+		assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+		assertPtyRestored(res.stdout);
+		const frame = firstScreenFrame(res.stdout);
+		assertLinesFit(frame, width);
+		return frame;
+	};
+
+	const snapBefore = snapshotStateDir(f.root);
+	const frame = monitorFrame(120, 30);
+	assertStateDirUnchanged(f.root, snapBefore, "monitor must be read-only");
+	const flat = frame.replace(/\s+/g, " ");
+	assert.equal(flat.split("Model endpoint offline").length - 1, 1, frame);
+	assert.match(flat, /\(recorded error, unconfirmed\)/);
+	assert.doesNotMatch(flat, /Damaged evidence:/);
+	assert.doesNotMatch(flat, /Uncertainty: Node build:/);
+
+	// Tight height keeps the high-priority diagnostic row visible.
+	const tight = monitorFrame(100, 14).replace(/\s+/g, " ");
+	assert.match(tight, /Model endpoint offline/);
+
+	// Truly damaged result file reports specific cause in monitor.
+	writeFileSync(resultPath(run.manifest.session_dir, `${buildEntry.instance_id}.1`), "{bad-json", "utf8");
+	const dmgFrame = monitorFrame(120, 30).replace(/\s+/g, " ");
+	assert.match(dmgFrame, /Damaged evidence: malformed node result/i);
+	assert.doesNotMatch(dmgFrame, /Uncertainty: Node build:/);
+});
+
+test("monitor shows needs_attention disposition error once as unconfirmed and exited worker reason once without error file", { timeout: 90_000 }, async t => {
+	// 1. Review-loop needs_attention disposition + legacy .error.json
+	{
+		const f = serviceFixture(t, ["builder", "reviewer"]);
+		const statePath = join(f.root, "factories.sqlite");
+		const coordinationPath = join(f.root, "factory-coordination.sqlite");
+		const ops = factoryOperations(statePath, f.service, { coordinationPath });
+		const draft: GenerateRequest = {
+			project_cwd: f.cwd,
+			topology: "graph",
+			task: "Monitor needs_attention disposition error",
+			agents: [
+				{ node_id: "build", persona: "builder", sub_task: "Build" },
+				{
+					node_id: "review",
+					persona: "reviewer",
+					sub_task: "Review",
+					depends_on: ["build"],
+					decision: { field: "verdict", approve: "approve", reject: "reject", on_reject: "build", max_revisions: 1, on_exhausted: "needs_attention" },
+				},
+			],
+		};
+		const published = ops({ action: "publish", name: "mon-na-err", draft, sessionModel });
+		const auth = createManagerAuthority({ pi_session_id: "sess-mon-na" });
+		ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+		ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "mna-1", brief: "Show disposition error" });
+		const run = await ops({ action: "launch", factory_id: published.factory_id, authority: auth });
+		revokeManagerAuthority(auth);
+
+		const buildEntry = run.manifest.pane_manifest.find(e => e.node_id === "build")!;
+		const attempt1Key = `${buildEntry.instance_id}.1`;
+		const dispReason = "Handoff rejected from review: bad digest";
+		atomicJson(dispositionPath(run.manifest.session_dir, attempt1Key), dispositionRecord(
+			{ ...buildEntry, attempt_id: attempt1Key, task_id: run.task_id },
+			"needs_attention",
+			dispReason,
+			[{ node_id: "build", state: "needs_attention", reason: dispReason }],
+			new Date().toISOString(),
+		));
+		atomicJson(join(run.manifest.session_dir, `${buildEntry.instance_id}.error.json`), {
+			error: "Handoff validation failed",
+		});
+
+		const env = makeEnv(f.root);
+		env.HOME = f.home;
+		env.PI_BOOTSTRAP_STATE_DIR = join(f.home, ".pi", "agent", "bootstrap-sessions");
+		env.PI_FACTORY_STATE_DIR = f.root;
+		env.PI_FACTORY_COORDINATION_DIR = f.root;
+		env.PI_FACTORY_DAEMON_SOCKET = join(f.root, "absent.sock");
+
+		const res = runInPty(["monitor", "mon-na-err", "--interval", "0.1"], env, 0.1, 120, 30);
+		assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+		assertPtyRestored(res.stdout);
+		const frame = firstScreenFrame(res.stdout);
+		assertLinesFit(frame, 120);
+		const flat = frame.replace(/\s+/g, " ");
+		assert.equal(flat.split(dispReason).length - 1, 1, frame);
+		assert.equal(flat.split("Handoff validation failed").length - 1, 1, frame);
+		assert.match(flat, /Handoff rejected from review: bad digest; Handoff validation failed \(recorded error, unconfirmed\)/);
+		assert.doesNotMatch(flat, /Uncertainty: Node build:/);
+	}
+
+	// 2. Exited worker with NO error file and NO disposition
+	{
+		const f = serviceFixture(t, ["builder"]);
+		const statePath = join(f.root, "factories.sqlite");
+		const coordinationPath = join(f.root, "factory-coordination.sqlite");
+		const ops = factoryOperations(statePath, f.service, { coordinationPath });
+		const draft: GenerateRequest = {
+			project_cwd: f.cwd,
+			topology: "graph",
+			task: "Monitor exited worker without error file",
+			agents: [{ node_id: "build", persona: "builder", sub_task: "Build" }],
+		};
+		const published = ops({ action: "publish", name: "mon-exit-no-err", draft, sessionModel });
+		const auth = createManagerAuthority({ pi_session_id: "sess-mon-exit" });
+		ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+		ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "mene-1", brief: "Worker exits" });
+		const run = await ops({ action: "launch", factory_id: published.factory_id, authority: auth });
+		revokeManagerAuthority(auth);
+
+		const buildEntry = run.manifest.pane_manifest[0]!;
+		const proc = directionProcess(process.pid);
+		atomicJson(readyPath(run.manifest.session_dir, buildEntry.instance_id), {
+			version: 2 as const,
+			task_id: run.task_id,
+			token: run.manifest.token,
+			instance_id: buildEntry.instance_id,
+			session_id: `sess-${buildEntry.instance_id}`,
+			direction_incarnation: "inc-mon-exit-1",
+			pid: 999999800,
+			start_time: proc.start,
+			recorded_at: new Date().toISOString(),
+		});
+
+		const env = makeEnv(f.root);
+		env.HOME = f.home;
+		env.PI_BOOTSTRAP_STATE_DIR = join(f.home, ".pi", "agent", "bootstrap-sessions");
+		env.PI_FACTORY_STATE_DIR = f.root;
+		env.PI_FACTORY_COORDINATION_DIR = f.root;
+		env.PI_FACTORY_DAEMON_SOCKET = join(f.root, "absent.sock");
+
+		const res = runInPty(["monitor", "mon-exit-no-err", "--interval", "0.1"], env, 0.1, 120, 30);
+		assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+		assertPtyRestored(res.stdout);
+		const frame = firstScreenFrame(res.stdout);
+		assertLinesFit(frame, 120);
+		const flat = frame.replace(/\s+/g, " ");
+		const reason = "The worker exited without a verified result.";
+		assert.equal(flat.split(reason).length - 1, 1, frame);
+		assert.doesNotMatch(flat, /Uncertainty: Node build:/);
+	}
 });
 
 test("pi-factory monitor refuses non-terminal output and points to status without changing storage", () => {

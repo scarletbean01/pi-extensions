@@ -8,7 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
-import { claimOutcome, readRunCancelRecordSafe } from "../bootstrap/cancellation.ts";
+import { cancelPath, claimOutcome, outcomeClaimPath, readRunCancelRecordSafe, runCancelPath } from "../bootstrap/cancellation.ts";
 import { claimHandoff, offerHandoff } from "../bootstrap/handoff.ts";
 import { createManagerAuthority, factoryOperations, revokeManagerAuthority, type ClearanceDecision } from "../factory/operations.ts";
 import { encodeSettlement } from "../factory/settlement.ts";
@@ -21,7 +21,7 @@ import { buildAttemptRow, buildDaemonMemberRow, buildInputRow, type StoredAttemp
 import { createRequest, directionProcess, inTransaction, openRequestDatabase } from "./factory-requests.ts";
 import type { GenerateRequest } from "./lifecycle.ts";
 import { finalizeReview, reserveRevision, reviewLoopFor, revisionExhaustionReason } from "./review-loop.ts";
-import { atomicJson, completionRecord, readJson, readyPath, resultPath, type WorkerConfig } from "./session-store.ts";
+import { atomicJson, completionRecord, dispositionPath, dispositionRecord, readJson, readyPath, resultPath, type WorkerConfig } from "./session-store.ts";
 import { serviceFixture } from "./test-support/chain-fixture.ts";
 import { assertStateDirUnchanged, snapshotStateDir } from "./test-support/factory-viewer-fixture.ts";
 
@@ -2105,7 +2105,7 @@ test("exhausted review loop shows needs you (not uncertain), prints respond comm
 	assert.match(damagedText.stdout, /· UNCERTAIN\b/);
 });
 
-test("pi-factory status handles a needs_attention node with damaged finalize evidence as uncertain, never needs you", { timeout: 60_000 }, async t => {
+test("pi-factory status shows a valid recorded error as unconfirmed once and distinguishes truly damaged evidence", { timeout: 60_000 }, async t => {
 	const f = serviceFixture(t, ["builder"]);
 	const statePath = join(f.root, "factories.sqlite");
 	const coordinationPath = join(f.root, "factory-coordination.sqlite");
@@ -2113,7 +2113,7 @@ test("pi-factory status handles a needs_attention node with damaged finalize evi
 	const draft: GenerateRequest = {
 		project_cwd: f.cwd,
 		topology: "graph",
-		task: "Damaged node evidence stays uncertain",
+		task: "Recorded error vs damaged evidence",
 		agents: [{ node_id: "build", persona: "builder", sub_task: "Build" }],
 	};
 	const published = ops({ action: "publish", name: "damaged-node-factory", draft, sessionModel });
@@ -2137,13 +2137,522 @@ test("pi-factory status handles a needs_attention node with damaged finalize evi
 		needs_you: boolean;
 		uncertain: boolean;
 		node_errors: string[];
+		node_diagnostics?: Record<string, { recorded_error?: { message: string; source: string; verification: string }; evidence_damage?: { detail: string; scope: string } }>;
 	};
 	assert.equal(json.needs_you, false);
 	assert.equal(json.uncertain, true);
 	assert.ok(json.node_errors.some(err => err.includes("build")), JSON.stringify(json.node_errors));
+	assert.equal(json.node_diagnostics?.build?.recorded_error?.message, "boom");
+	assert.equal(json.node_diagnostics?.build?.recorded_error?.verification, "unconfirmed");
+	assert.equal(json.node_diagnostics?.build?.evidence_damage, undefined);
 	const text = runCli(["status", "damaged-node-factory"], env).stdout;
 	assert.match(text, /^Evidence: (damaged\/)?uncertain$/m);
+	assert.match(text, /↳ needs_attention: build — boom \(recorded error, unconfirmed\)/);
+	assert.doesNotMatch(text, /Damaged evidence:/);
+	assert.doesNotMatch(text, /Uncertainty: Node build:/);
 	assert.doesNotMatch(text, /needs you/i);
+
+	// Now corrupt the result file: truly damaged evidence must say so with what was wrong.
+	writeFileSync(resultPath(run.manifest.session_dir, buildEntry.instance_id), "{not-json", "utf8");
+	const damagedJson = JSON.parse(runCli(["status", "damaged-node-factory", "--json"], env).stdout) as typeof json;
+	assert.equal(damagedJson.uncertain, true);
+	assert.equal(damagedJson.needs_you, false);
+	assert.match(damagedJson.node_diagnostics?.build?.evidence_damage?.detail ?? "", /malformed node result.*JSON/i);
+	assert.equal(damagedJson.node_diagnostics?.build?.evidence_damage?.scope, "node");
+	const damagedText = runCli(["status", "damaged-node-factory"], env).stdout;
+	assert.match(damagedText, /↳ needs_attention: build — Damaged evidence: malformed node result/i);
+	assert.doesNotMatch(damagedText, /Uncertainty: Node build:/);
+});
+
+test("pi-factory status handles needs_attention disposition with error file in plain and review-loop runs and deduplicates exited worker reason", { timeout: 90_000 }, async t => {
+	const countOccurrences = (haystack: string, needle: string) => haystack.split(needle).length - 1;
+
+	// 1. Plain run: needs_attention disposition + distinct .error.json (runner fail-closed shape)
+	{
+		const f = serviceFixture(t, ["builder"]);
+		const statePath = join(f.root, "factories.sqlite");
+		const coordinationPath = join(f.root, "factory-coordination.sqlite");
+		const ops = factoryOperations(statePath, f.service, { coordinationPath });
+		const draft: GenerateRequest = {
+			project_cwd: f.cwd,
+			topology: "graph",
+			task: "Plain needs_attention with error file",
+			agents: [{ node_id: "build", persona: "builder", sub_task: "Build" }],
+		};
+		const published = ops({ action: "publish", name: "plain-needs-attn", draft, sessionModel });
+		const auth = createManagerAuthority({ pi_session_id: "sess-plain-na" });
+		ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+		ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "pna-1", brief: "Fail closed" });
+		const run = await ops({ action: "launch", factory_id: published.factory_id, authority: auth });
+		revokeManagerAuthority(auth);
+
+		const buildEntry = run.manifest.pane_manifest[0]!;
+		// Real node-runner.ts shape: specific cause in disposition, short label in .error.json.
+		const dispReason = "Handoff rejected from build: checksum mismatch on artifact";
+		const errFilePath = join(run.manifest.session_dir, `${buildEntry.instance_id}.error.json`);
+		const longTail = "!".repeat(300);
+		const distinctErr = `\u001b[31mHandoff validation failed\nline2\u0007 at ${f.cwd}/secret ${longTail}`;
+		atomicJson(dispositionPath(run.manifest.session_dir, buildEntry.instance_id), dispositionRecord(
+			{ ...buildEntry, task_id: run.task_id },
+			"needs_attention",
+			dispReason,
+			[{ node_id: "build", state: "needs_attention", reason: dispReason }],
+			new Date().toISOString(),
+		));
+		atomicJson(errFilePath, { error: distinctErr });
+
+		const env = makeEnv(f.root, {
+			HOME: f.home,
+			PI_BOOTSTRAP_STATE_DIR: join(f.home, ".pi", "agent", "bootstrap-sessions"),
+			PI_FACTORY_STATE_DIR: f.root,
+			PI_FACTORY_COORDINATION_DIR: f.root,
+			PI_FACTORY_DAEMON_SOCKET: join(f.root, "absent.sock"),
+		});
+		const json = JSON.parse(runCli(["status", "plain-needs-attn", "--json"], env).stdout) as {
+			uncertain: boolean;
+			node_errors: string[];
+			uncertainty: string[];
+			node_diagnostics?: Record<string, { recorded_error?: { message: string; source: string; verification: string }; disposition_reason?: string; evidence_damage?: { detail: string; scope: string } }>;
+		};
+		assert.equal(json.uncertain, true);
+		assert.ok(json.node_errors.some(e => e.includes("Node build:")), JSON.stringify(json.node_errors));
+		assert.ok(json.uncertainty.some(e => e.includes("Node build:")), JSON.stringify(json.uncertainty));
+		const msg = json.node_diagnostics?.build?.recorded_error?.message ?? "";
+		assert.ok(msg.includes("Handoff validation failed"), msg);
+		assert.equal(msg.includes("\u001b"), false);
+		assert.equal(msg.includes("\u0007"), false);
+		assert.equal(msg.includes("\n"), false);
+		assert.equal(msg.includes(f.cwd), false);
+		assert.ok(Array.from(msg).length <= 240, `length ${Array.from(msg).length} exceeds 240`);
+		assert.ok(msg.endsWith("…"), msg);
+		assert.equal(json.node_diagnostics?.build?.disposition_reason, dispReason);
+		assert.equal(json.node_diagnostics?.build?.recorded_error?.source, "file");
+		assert.equal(json.node_diagnostics?.build?.recorded_error?.verification, "unconfirmed");
+		assert.equal(json.node_diagnostics?.build?.evidence_damage, undefined);
+
+		for (const args of [["status", "plain-needs-attn"], ["status", "plain-needs-attn", "--verbose"]]) {
+			const text = runCli(args, env).stdout;
+			assert.equal(countOccurrences(text, dispReason), 1, text);
+			assert.equal(countOccurrences(text, "Handoff validation failed"), 1, text);
+			assert.match(text, /Handoff rejected from build: checksum mismatch on artifact; .*Handoff validation failed.*\(recorded error, unconfirmed\)/);
+			assert.doesNotMatch(text, /Uncertainty: Node build:/);
+			assert.doesNotMatch(text, /Damaged evidence:/);
+		}
+
+		// Containment shape (node-runner.ts stalled ownership wait): fuller disposition reason shown once.
+		const containedDisp = "Ownership wait failed: stalled holder build (pid 1234)";
+		const containedErr = "Ownership wait failed";
+		atomicJson(dispositionPath(run.manifest.session_dir, buildEntry.instance_id), dispositionRecord(
+			{ ...buildEntry, task_id: run.task_id },
+			"needs_attention",
+			containedDisp,
+			[{ node_id: "build", state: "needs_attention", reason: containedDisp }],
+			new Date().toISOString(),
+		));
+		atomicJson(errFilePath, { error: containedErr });
+		for (const args of [["status", "plain-needs-attn"], ["status", "plain-needs-attn", "--verbose"]]) {
+			const text = runCli(args, env).stdout;
+			assert.equal(countOccurrences(text, containedDisp), 1, text);
+			assert.equal(countOccurrences(text, containedErr), 1, text);
+			assert.match(text, /Ownership wait failed: stalled holder build \(pid 1234\) \(recorded error, unconfirmed\)/);
+			assert.doesNotMatch(text, /Uncertainty: Node build:/);
+		}
+
+		// Identical-text shape (failClosedAttention): same message in disposition and .error.json appears once.
+		const identicalMsg = `Worker exited before writing result ${"w".repeat(260)}`;
+		atomicJson(dispositionPath(run.manifest.session_dir, buildEntry.instance_id), dispositionRecord(
+			{ ...buildEntry, task_id: run.task_id },
+			"needs_attention",
+			identicalMsg,
+			[{ node_id: "build", state: "needs_attention", reason: identicalMsg }],
+			new Date().toISOString(),
+		));
+		atomicJson(errFilePath, { error: identicalMsg });
+		const identicalJson = JSON.parse(runCli(["status", "plain-needs-attn", "--json"], env).stdout) as typeof json;
+		assert.equal(identicalJson.node_diagnostics?.build?.disposition_reason, undefined);
+		for (const args of [["status", "plain-needs-attn"], ["status", "plain-needs-attn", "--verbose"]]) {
+			const text = runCli(args, env).stdout;
+			assert.equal(countOccurrences(text, "Worker exited before writing result"), 1, text);
+			assert.match(text, /\(recorded error, unconfirmed\)/);
+			assert.doesNotMatch(text, /Uncertainty: Node build:/);
+		}
+
+		// Corrupt supplemental error file must not invalidate the verified disposition.
+		writeFileSync(errFilePath, "{corrupt", "utf8");
+		const fallbackReason = "Verified disposition stays authoritative";
+		atomicJson(dispositionPath(run.manifest.session_dir, buildEntry.instance_id), dispositionRecord(
+			{ ...buildEntry, task_id: run.task_id },
+			"needs_attention",
+			fallbackReason,
+			[{ node_id: "build", state: "needs_attention", reason: fallbackReason }],
+			new Date().toISOString(),
+		));
+		const fallbackJson = JSON.parse(runCli(["status", "plain-needs-attn", "--json"], env).stdout) as typeof json;
+		assert.equal(fallbackJson.node_diagnostics?.build, undefined);
+		assert.ok(fallbackJson.node_errors.some(e => e.includes(fallbackReason)));
+		for (const args of [["status", "plain-needs-attn"], ["status", "plain-needs-attn", "--verbose"]]) {
+			const text = runCli(args, env).stdout;
+			assert.equal(countOccurrences(text, fallbackReason), 1, text);
+			assert.doesNotMatch(text, /Uncertainty: Node build:/);
+			assert.doesNotMatch(text, /Damaged evidence:/);
+		}
+	}
+
+	// 2. Review-loop run: needs_attention disposition + legacy .error.json with distinct error
+	{
+		const f = serviceFixture(t, ["builder", "reviewer"]);
+		const statePath = join(f.root, "factories.sqlite");
+		const coordinationPath = join(f.root, "factory-coordination.sqlite");
+		const ops = factoryOperations(statePath, f.service, { coordinationPath });
+		const draft: GenerateRequest = {
+			project_cwd: f.cwd,
+			topology: "graph",
+			task: "Review-loop needs_attention with error file",
+			agents: [
+				{ node_id: "build", persona: "builder", sub_task: "Build" },
+				{
+					node_id: "review",
+					persona: "reviewer",
+					sub_task: "Review",
+					depends_on: ["build"],
+					decision: { field: "verdict", approve: "approve", reject: "reject", on_reject: "build", max_revisions: 1, on_exhausted: "needs_attention" },
+				},
+			],
+		};
+		const published = ops({ action: "publish", name: "review-needs-attn", draft, sessionModel });
+		const auth = createManagerAuthority({ pi_session_id: "sess-rev-na" });
+		ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+		ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "rna-1", brief: "Fail closed in loop" });
+		const run = await ops({ action: "launch", factory_id: published.factory_id, authority: auth });
+		revokeManagerAuthority(auth);
+
+		const buildEntry = run.manifest.pane_manifest.find(e => e.node_id === "build")!;
+		const attempt1Key = `${buildEntry.instance_id}.1`;
+		const dispReason = "Handoff rejected from review: schema version mismatch";
+		atomicJson(dispositionPath(run.manifest.session_dir, attempt1Key), dispositionRecord(
+			{ ...buildEntry, attempt_id: attempt1Key, task_id: run.task_id },
+			"needs_attention",
+			dispReason,
+			[{ node_id: "build", state: "needs_attention", reason: dispReason }],
+			new Date().toISOString(),
+		));
+		atomicJson(join(run.manifest.session_dir, `${buildEntry.instance_id}.error.json`), {
+			error: `Handoff validation failed ${"r".repeat(300)}`,
+		});
+
+		const env = makeEnv(f.root, {
+			HOME: f.home,
+			PI_BOOTSTRAP_STATE_DIR: join(f.home, ".pi", "agent", "bootstrap-sessions"),
+			PI_FACTORY_STATE_DIR: f.root,
+			PI_FACTORY_COORDINATION_DIR: f.root,
+			PI_FACTORY_DAEMON_SOCKET: join(f.root, "absent.sock"),
+		});
+		const json = JSON.parse(runCli(["status", "review-needs-attn", "--json"], env).stdout) as {
+			node_diagnostics?: Record<string, { recorded_error?: { message: string; source: string; verification: string }; disposition_reason?: string; evidence_damage?: { detail: string; scope: string } }>;
+		};
+		const msg = json.node_diagnostics?.build?.recorded_error?.message ?? "";
+		assert.ok(msg.includes("Handoff validation failed"), msg);
+		assert.ok(Array.from(msg).length <= 240, `length ${Array.from(msg).length} exceeds 240`);
+		assert.ok(msg.endsWith("…"), msg);
+		assert.equal(json.node_diagnostics?.build?.disposition_reason, dispReason);
+		assert.equal(json.node_diagnostics?.build?.recorded_error?.verification, "unconfirmed");
+		assert.equal(json.node_diagnostics?.build?.evidence_damage, undefined);
+
+		for (const args of [["status", "review-needs-attn"], ["status", "review-needs-attn", "--verbose"]]) {
+			const text = runCli(args, env).stdout;
+			assert.equal(countOccurrences(text, dispReason), 1, text);
+			assert.equal(countOccurrences(text, "Handoff validation failed"), 1, text);
+			assert.match(text, /Handoff rejected from review: schema version mismatch; Handoff validation failed.*\(recorded error, unconfirmed\)/);
+			assert.doesNotMatch(text, /Uncertainty: Node build:/);
+		}
+	}
+
+	// 3. Exited worker with NO error file and NO disposition: reason appears once in default & verbose status.
+	{
+		const f = serviceFixture(t, ["builder"]);
+		const statePath = join(f.root, "factories.sqlite");
+		const coordinationPath = join(f.root, "factory-coordination.sqlite");
+		const ops = factoryOperations(statePath, f.service, { coordinationPath });
+		const draft: GenerateRequest = {
+			project_cwd: f.cwd,
+			topology: "graph",
+			task: "Exited worker without error file",
+			agents: [{ node_id: "build", persona: "builder", sub_task: "Build" }],
+		};
+		const published = ops({ action: "publish", name: "exited-no-err", draft, sessionModel });
+		const auth = createManagerAuthority({ pi_session_id: "sess-exit-no-err" });
+		ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+		ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "ene-1", brief: "Worker exits" });
+		const run = await ops({ action: "launch", factory_id: published.factory_id, authority: auth });
+		revokeManagerAuthority(auth);
+
+		const buildEntry = run.manifest.pane_manifest[0]!;
+		const proc = directionProcess(process.pid);
+		atomicJson(readyPath(run.manifest.session_dir, buildEntry.instance_id), {
+			version: 2 as const,
+			task_id: run.task_id,
+			token: run.manifest.token,
+			instance_id: buildEntry.instance_id,
+			session_id: `sess-${buildEntry.instance_id}`,
+			direction_incarnation: "inc-exit-no-err-1",
+			pid: 999999800,
+			start_time: proc.start,
+			recorded_at: new Date().toISOString(),
+		});
+
+		const env = makeEnv(f.root, {
+			HOME: f.home,
+			PI_BOOTSTRAP_STATE_DIR: join(f.home, ".pi", "agent", "bootstrap-sessions"),
+			PI_FACTORY_STATE_DIR: f.root,
+			PI_FACTORY_COORDINATION_DIR: f.root,
+			PI_FACTORY_DAEMON_SOCKET: join(f.root, "absent.sock"),
+		});
+		const reason = "The worker exited without a verified result.";
+		const json = JSON.parse(runCli(["status", "exited-no-err", "--json"], env).stdout) as {
+			uncertain: boolean;
+			node_errors: string[];
+			uncertainty: string[];
+			node_diagnostics?: Record<string, unknown>;
+		};
+		assert.equal(json.uncertain, true);
+		assert.ok(json.node_errors.includes(`Node build: ${reason}`), JSON.stringify(json.node_errors));
+		assert.ok(json.uncertainty.includes(`Node build: ${reason}`), JSON.stringify(json.uncertainty));
+		assert.equal(json.node_diagnostics, undefined);
+
+		for (const args of [["status", "exited-no-err"], ["status", "exited-no-err", "--verbose"]]) {
+			const text = runCli(args, env).stdout;
+			assert.equal(countOccurrences(text, reason), 1, text);
+			assert.match(text, /↳ needs_attention: build.*The worker exited without a verified result\./);
+			assert.doesNotMatch(text, /Uncertainty: Node build:/);
+		}
+	}
+});
+
+test("review-loop cancel without attempt_id keeps recorded error, enforces strict identities, sanitizes diagnostics, deduplicates shared damage, and keeps non-node uncertainty", { timeout: 90_000 }, async t => {
+	const f = serviceFixture(t, ["builder", "reviewer"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(statePath, f.service, { coordinationPath });
+	const draft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Review-loop cancel diagnostics",
+		agents: [
+			{ node_id: "build", persona: "builder", sub_task: "Build" },
+			{
+				node_id: "review",
+				persona: "reviewer",
+				sub_task: "Review",
+				depends_on: ["build"],
+				decision: { field: "verdict", approve: "approve", reject: "reject", on_reject: "build", max_revisions: 1, on_exhausted: "needs_attention" },
+			},
+		],
+	};
+	const published = ops({ action: "publish", name: "review-cancel-diag", draft, sessionModel });
+	const auth = createManagerAuthority({ pi_session_id: "sess-rev-cancel-diag" });
+	ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+	ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "rcd-1", brief: "Check error after cancel" });
+	const run = await ops({ action: "launch", factory_id: published.factory_id, authority: auth });
+
+	const buildEntry = run.manifest.pane_manifest.find(e => e.node_id === "build")!;
+	const env = makeEnv(f.root, {
+		HOME: f.home,
+		PI_BOOTSTRAP_STATE_DIR: join(f.home, ".pi", "agent", "bootstrap-sessions"),
+		PI_FACTORY_STATE_DIR: f.root,
+		PI_FACTORY_COORDINATION_DIR: f.root,
+		PI_FACTORY_DAEMON_SOCKET: join(f.root, "absent.sock"),
+	});
+	const reader = createViewerReader({ statePath, coordinationPath, blockedPaths: [f.cwd, f.root, f.home] });
+
+	// Raw error includes ANSI escape, newline, BEL, a blocked path, and long Unicode (> 240 code points).
+	const longTail = "🚀".repeat(150) + "x".repeat(150);
+	const rawError = `\u001b[31mModel server down\nline2\u0007 at ${f.cwd}/secret.txt ${longTail}`;
+	const legacyErrorFile = join(run.manifest.session_dir, `${buildEntry.instance_id}.error.json`);
+	writeFileSync(legacyErrorFile, JSON.stringify({ error: rawError }), "utf8");
+
+	const countOccurrences = (haystack: string, needle: string) => haystack.split(needle).length - 1;
+
+	// 1. Before cancel: error shown once beside node (default & verbose), sanitized & bounded, not in viewer live graph.
+	const beforeSnap = snapshotStateDir(f.root);
+	const beforeStatusRes = runCli(["status", "review-cancel-diag"], env);
+	assert.equal(beforeStatusRes.status, 0, beforeStatusRes.stderr);
+	const beforeVerboseRes = runCli(["status", "review-cancel-diag", "--verbose"], env);
+	assert.equal(beforeVerboseRes.status, 0, beforeVerboseRes.stderr);
+	const beforeJsonRes = runCli(["status", "review-cancel-diag", "--json"], env);
+	assert.equal(beforeJsonRes.status, 0, beforeJsonRes.stderr);
+	assertStateDirUnchanged(f.root, beforeSnap, "status calls must be read-only");
+
+	const beforeJson = JSON.parse(beforeJsonRes.stdout) as {
+		uncertain: boolean;
+		node_diagnostics?: Record<string, { recorded_error?: { message: string; source: string; verification: string }; evidence_damage?: { detail: string; scope: string } }>;
+		nodes: Array<{ id: string; status: string; error_message?: string }>;
+	};
+	assert.equal(beforeJson.uncertain, true);
+	const beforeMsg = beforeJson.node_diagnostics?.build?.recorded_error?.message ?? "";
+	assert.ok(beforeMsg.includes("Model server down"), beforeMsg);
+	assert.equal(beforeMsg.includes("\u001b"), false);
+	assert.equal(beforeMsg.includes("\u0007"), false);
+	assert.equal(beforeMsg.includes("\n"), false);
+	assert.equal(beforeMsg.includes(f.cwd), false);
+	assert.ok(Array.from(beforeMsg).length <= 240, `length ${Array.from(beforeMsg).length} exceeds 240`);
+	assert.ok(beforeMsg.endsWith("…"), beforeMsg);
+	assert.equal(beforeJson.node_diagnostics?.build?.recorded_error?.source, "file");
+	assert.equal(beforeJson.node_diagnostics?.build?.recorded_error?.verification, "unconfirmed");
+	assert.equal(beforeJson.node_diagnostics?.build?.evidence_damage, undefined);
+	assert.equal(beforeJson.nodes.find(n => n.id === "build")?.error_message, undefined, "viewer live graph must not expose raw error_message");
+
+	const live = liveSnapshot(reader.inspectLive(published.factory_id).inspection, reader.inspectLive(published.factory_id).releases, reader.blockedPaths);
+	assert.equal(live.graph.evidence, "available");
+	assert.equal("error_message" in (live.graph.nodes.find(n => n.id === "build") ?? {}), false);
+	assert.equal("damage_detail" in (live.graph.nodes.find(n => n.id === "build") ?? {}), false);
+
+	for (const text of [beforeStatusRes.stdout, beforeVerboseRes.stdout]) {
+		assert.equal(countOccurrences(text, "Model server down"), 1, text);
+		assert.match(text, /\(recorded error, unconfirmed\)/);
+		assert.doesNotMatch(text, /Damaged evidence:/);
+		assert.doesNotMatch(text, /Uncertainty: Node build:/);
+		assert.match(text, /^Evidence: uncertain$/m);
+	}
+
+	// 2. Real cancel writes per-node cancel record WITHOUT attempt_id.
+	const cancelRes = await ops({
+		action: "cancel_run",
+		factory_id: published.factory_id,
+		input_id: run.input_id,
+		attempt_id: run.attempt_id,
+		task_id: run.task_id,
+		authority: auth,
+		confirm: async () => true,
+	});
+	assert.equal(cancelRes.cancelled, true);
+	const writtenCancel = readJson<{ identity: Record<string, unknown> }>(cancelPath(run.manifest.session_dir, buildEntry.instance_id));
+	assert.equal("attempt_id" in writtenCancel.identity, false, JSON.stringify(writtenCancel.identity));
+
+	// After cancel: still no false damage, error still shown once beside node.
+	const afterCancelText = runCli(["status", "review-cancel-diag"], env).stdout;
+	assert.equal(countOccurrences(afterCancelText, "Model server down"), 1, afterCancelText);
+	assert.match(afterCancelText, /\(recorded error, unconfirmed\)/);
+	assert.doesNotMatch(afterCancelText, /Damaged evidence:/);
+	assert.doesNotMatch(afterCancelText, /cancel identity mismatch/i);
+	const afterCancelJson = JSON.parse(runCli(["status", "review-cancel-diag", "--json"], env).stdout) as typeof beforeJson;
+	assert.equal(afterCancelJson.node_diagnostics?.build?.evidence_damage, undefined);
+	assert.equal(afterCancelJson.node_diagnostics?.build?.recorded_error?.verification, "unconfirmed");
+
+	// 3. Valid cancelled disposition supersedes the error branch in status, but supplemental recorded error still appears once.
+	const attempt1Key = `${buildEntry.instance_id}.1`;
+	const dispFile = dispositionPath(run.manifest.session_dir, attempt1Key);
+	atomicJson(dispFile, dispositionRecord({ ...buildEntry, attempt_id: attempt1Key, task_id: run.task_id }, "cancelled", "Cancelled by operator", [], new Date().toISOString()));
+	const dispJson = JSON.parse(runCli(["status", "review-cancel-diag", "--json"], env).stdout) as typeof beforeJson;
+	assert.equal(dispJson.nodes.find(n => n.id === "build")?.status, "cancelled");
+	assert.equal(dispJson.node_diagnostics?.build?.recorded_error?.verification, "unconfirmed");
+	assert.equal(dispJson.node_diagnostics?.build?.evidence_damage, undefined);
+	const dispText = runCli(["status", "review-cancel-diag"], env).stdout;
+	assert.match(dispText, /↳ cancelled: build · loop 1\/2 — .*Model server down.*\(recorded error, unconfirmed\)/);
+	assert.equal(countOccurrences(dispText, "Model server down"), 1, dispText);
+	assert.doesNotMatch(dispText, /Damaged evidence:/);
+
+	// 4. Explicit cancel for ANOTHER review attempt (.2) is valid and ignored (no damage, does not cancel .1).
+	rmSync(dispFile, { force: true });
+	const originalCancel = readJson<Record<string, unknown>>(cancelPath(run.manifest.session_dir, buildEntry.instance_id));
+	atomicJson(cancelPath(run.manifest.session_dir, buildEntry.instance_id), {
+		...originalCancel,
+		identity: { ...(originalCancel.identity as Record<string, unknown>), attempt_id: `${buildEntry.instance_id}.2` },
+	});
+	const otherAttemptJson = JSON.parse(runCli(["status", "review-cancel-diag", "--json"], env).stdout) as typeof beforeJson;
+	assert.equal(otherAttemptJson.node_diagnostics?.build?.evidence_damage, undefined);
+	assert.equal(otherAttemptJson.node_diagnostics?.build?.recorded_error?.verification, "unconfirmed");
+
+	// 5. Strict identity checks for all 4 fields on cancel record.
+	for (const [field, badValue] of [
+		["run_id", "wrong-run-id"],
+		["node_id", "wrong-node-id"],
+		["persona_name", "wrong-persona"],
+		["instance_id", "wrong-instance"],
+	] as const) {
+		atomicJson(cancelPath(run.manifest.session_dir, buildEntry.instance_id), {
+			...originalCancel,
+			identity: { ...(originalCancel.identity as Record<string, unknown>), [field]: badValue },
+		});
+		const badJson = JSON.parse(runCli(["status", "review-cancel-diag", "--json"], env).stdout) as typeof beforeJson;
+		assert.equal(badJson.uncertain, true, field);
+		assert.equal(badJson.node_diagnostics?.build?.evidence_damage?.scope, "node", field);
+		assert.match(badJson.node_diagnostics?.build?.evidence_damage?.detail ?? "", new RegExp(`identity mismatch.*${field}`, "i"), field);
+		const badText = runCli(["status", "review-cancel-diag"], env).stdout;
+		assert.match(badText, new RegExp(`Damaged evidence:.*${field}`, "i"), badText);
+	}
+	// Restore original cancel record without attempt_id.
+	atomicJson(cancelPath(run.manifest.session_dir, buildEntry.instance_id), originalCancel);
+
+	// 6. Strict outcome claim attempt_id check.
+	const claimFile = outcomeClaimPath(run.manifest.session_dir, attempt1Key);
+	const originalClaim = readJson<Record<string, unknown>>(claimFile);
+	atomicJson(claimFile, {
+		...originalClaim,
+		identity: { ...(originalClaim.identity as Record<string, unknown>), attempt_id: `${buildEntry.instance_id}.99` },
+	});
+	const badClaimJson = JSON.parse(runCli(["status", "review-cancel-diag", "--json"], env).stdout) as typeof beforeJson;
+	assert.equal(badClaimJson.node_diagnostics?.build?.evidence_damage?.scope, "node");
+	assert.match(badClaimJson.node_diagnostics?.build?.evidence_damage?.detail ?? "", /outcome claim identity mismatch.*attempt_id/i);
+	atomicJson(claimFile, originalClaim);
+
+	// 7. Shared run-wide damage (corrupt cancel.json) appears ONCE, not once per node.
+	const sharedCancelFile = runCancelPath(run.manifest.session_dir);
+	const hadSharedCancel = (() => {
+		try {
+			return readFileSync(sharedCancelFile, "utf8");
+		} catch {
+			return undefined;
+		}
+	})();
+	writeFileSync(sharedCancelFile, "{broken-run-cancel", "utf8");
+	const sharedSnap = snapshotStateDir(f.root);
+	const sharedJson = JSON.parse(runCli(["status", "review-cancel-diag", "--json"], env).stdout) as typeof beforeJson;
+	assert.equal(sharedJson.node_diagnostics?.build?.evidence_damage?.scope, "shared");
+	assert.equal(sharedJson.node_diagnostics?.review?.evidence_damage?.scope, "shared");
+	const sharedText = runCli(["status", "review-cancel-diag"], env).stdout;
+	assert.equal(countOccurrences(sharedText, "Damaged evidence: unusable run cancel record (cancel.json)"), 1, sharedText);
+	assert.doesNotMatch(sharedText, /Uncertainty: Node build:/);
+	assert.doesNotMatch(sharedText, /Uncertainty: Node review:/);
+	assertStateDirUnchanged(f.root, sharedSnap, "shared damage status must be read-only");
+	if (hadSharedCancel !== undefined) writeFileSync(sharedCancelFile, hadSharedCancel, "utf8");
+	else rmSync(sharedCancelFile, { force: true });
+
+	// 8. Non-node uncertainty (damaged Direction request) still appears alongside node diagnostic.
+	const reqDb = openRequestDatabase(statePath);
+	try {
+		inTransaction(reqDb, () => {
+			reqDb.prepare(`
+				INSERT INTO factory_requests (
+					request_id, factory_id, input_id, attempt_id, task_id,
+					node_id, node_attempt_id, question, reason, evidence,
+					choices, state, created_at, record_digest
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			`).run(
+				"req-damaged-non-node",
+				published.factory_id,
+				run.input_id,
+				run.attempt_id,
+				run.task_id,
+				"build",
+				attempt1Key,
+				"Unreadable test request?",
+				"Test",
+				"[]",
+				"[]",
+				"pending",
+				new Date().toISOString(),
+				"bad-digest",
+			);
+		});
+	} finally {
+		reqDb.close();
+	}
+	const nonNodeText = runCli(["status", "review-cancel-diag"], env).stdout;
+	assert.equal(countOccurrences(nonNodeText, "Model server down"), 1, nonNodeText);
+	assert.match(nonNodeText, /Uncertainty: .*req-damaged-non-node/i, nonNodeText);
+	assert.doesNotMatch(nonNodeText, /Uncertainty: Node build:/, nonNodeText);
+
+	revokeManagerAuthority(auth);
 });
 
 test("awaiting_consumption request is not needs you and does not hide another node's needs_you guidance", { timeout: 90_000 }, async t => {

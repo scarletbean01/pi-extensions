@@ -20,6 +20,34 @@ import { factoryAttention, factorySummary, unavailableSummary, type FactorySumma
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SAFE_COMMAND_TOKEN = /^[A-Za-z0-9._:-]{1,128}$/;
+const DIAGNOSTIC_MAX_CHARS = 240;
+
+export interface StatusNodeDiagnostic {
+	recorded_error?: {
+		message: string;
+		source: "file" | "launch";
+		verification: "unconfirmed";
+	};
+	/** Sanitized, bounded `needs_attention` disposition reason when it adds detail beyond `recorded_error` or alongside damage. */
+	disposition_reason?: string;
+	evidence_damage?: {
+		detail: string;
+		scope: "node" | "shared";
+	};
+	/** Exact entry in `detail.uncertainty` represented by this node diagnostic (for display-only deduplication). */
+	uncertainty_entry?: string;
+}
+
+/**
+ * Returns true when `container` already includes `part`, allowing for a trailing
+ * ellipsis added by truncation to `DIAGNOSTIC_MAX_CHARS`.
+ */
+export function diagnosticContains(container: string, part: string): boolean {
+	if (!part) return true;
+	if (container === part || container.includes(part)) return true;
+	const trimmedPart = part.endsWith("…") ? part.slice(0, -1) : part;
+	return Boolean(trimmedPart && part.endsWith("…") && container.includes(trimmedPart));
+}
 
 export type ViewerReader = ReturnType<typeof createViewerReader>;
 export type LiveSnapshotResult = ReturnType<typeof liveSnapshot>;
@@ -173,6 +201,7 @@ export interface StatusDetailResult {
 	pending_requests: StatusPendingRequest[];
 	request_errors: string[];
 	node_errors: string[];
+	node_diagnostics?: Record<string, StatusNodeDiagnostic>;
 }
 
 export class FactoryStatusNotFoundError extends Error {
@@ -303,6 +332,7 @@ function collectNodeEvidenceErrors(
 	live: LiveSnapshotResult,
 	observations?: ReadonlyMap<string, ResolvedNodeObservation>,
 	failures?: Set<string>,
+	byNode?: Map<string, string>,
 ): string[] {
 	if (live.graph.evidence !== "available") return [];
 	const errors: string[] = [];
@@ -312,11 +342,64 @@ function collectNodeEvidenceErrors(
 				?? (isAbsentValue(node.current_attempt.attempt_id)
 					? node.current_attempt.attempt_id.explanation
 					: "Node evidence is missing, damaged or contradictory.");
-			errors.push(`Node ${node.id}: ${detail}`);
-			if (isNodeFailure(observations?.get(node.id))) failures?.add(errors.at(-1)!);
+			const entry = `Node ${node.id}: ${detail}`;
+			errors.push(entry);
+			byNode?.set(node.id, entry);
+			if (isNodeFailure(observations?.get(node.id))) failures?.add(entry);
 		}
 	}
 	return errors;
+}
+
+function buildNodeDiagnostics(
+	live: LiveSnapshotResult,
+	observations: ReadonlyMap<string, ResolvedNodeObservation> | undefined,
+	nodeUncertaintyByNode: ReadonlyMap<string, string>,
+	blockedPaths: readonly string[],
+): Record<string, StatusNodeDiagnostic> | undefined {
+	if (live.graph.evidence !== "available" || !observations) return undefined;
+	const diagnostics: Record<string, StatusNodeDiagnostic> = {};
+	for (const node of live.graph.nodes) {
+		const obs = observations.get(node.id);
+		if (!obs) continue;
+		const diag: StatusNodeDiagnostic = {};
+		if (obs.error_source && typeof obs.error_message === "string" && obs.error_message.trim()) {
+			const message = stripTerminalControl(sanitizeOperatorText(obs.error_message, DIAGNOSTIC_MAX_CHARS, blockedPaths));
+			if (message) {
+				diag.recorded_error = {
+					message,
+					source: obs.error_source,
+					verification: "unconfirmed",
+				};
+			}
+		}
+		if ((obs.corrupt_or_unverified || obs.handoff_error) && typeof obs.damage_detail === "string" && obs.damage_detail.trim()) {
+			const detail = stripTerminalControl(sanitizeOperatorText(obs.damage_detail, DIAGNOSTIC_MAX_CHARS, blockedPaths));
+			if (detail) {
+				diag.evidence_damage = {
+					detail,
+					scope: obs.damage_scope === "shared" ? "shared" : "node",
+				};
+			}
+		}
+		if (!diag.recorded_error && !diag.evidence_damage) continue;
+		const dispRaw = obs.has_disposition && obs.disposition_record?.state === "needs_attention"
+			&& typeof obs.disposition_record.reason === "string" && obs.disposition_record.reason.trim()
+			? obs.disposition_record.reason
+			: undefined;
+		if (dispRaw) {
+			const dispMessage = stripTerminalControl(sanitizeOperatorText(dispRaw, DIAGNOSTIC_MAX_CHARS, blockedPaths));
+			if (dispMessage && (!diag.recorded_error || !diagnosticContains(diag.recorded_error.message, dispMessage))) {
+				diag.disposition_reason = dispMessage;
+			}
+		}
+		const uncertaintyEntry = nodeUncertaintyByNode.get(node.id);
+		if (uncertaintyEntry !== undefined) {
+			diag.uncertainty_entry = uncertaintyEntry;
+		}
+		diagnostics[node.id] = diag;
+	}
+	return Object.keys(diagnostics).length > 0 ? diagnostics : undefined;
 }
 
 function nodeAttemptKeyOf(attemptId: string, nodeId: string): string {
@@ -421,6 +504,7 @@ interface SharedFactoryEvidence {
 	pendingRequests: StatusPendingRequest[];
 	requestErrors: string[];
 	nodeErrors: string[];
+	nodeDiagnostics?: Record<string, StatusNodeDiagnostic>;
 	/** The entries of `nodeErrors` that only say a node failed. */
 	nodeFailures: ReadonlySet<string>;
 	needsYou: boolean;
@@ -809,8 +893,10 @@ function collectFactoryEvidence(reader: ViewerReader, factoryId: string, daemon?
 	const { inspection, releases } = reader.inspectLive(factoryId);
 	const queue = buildQueueView(inspection, false);
 	let runObservations: ReadonlyMap<string, ResolvedNodeObservation> | undefined;
+	let runBlockedPaths: readonly string[] = blockedPaths;
 	const live = liveSnapshot(inspection, releases, blockedPaths, resolved => {
 		runObservations = resolved.observations;
+		runBlockedPaths = resolved.runBlockedPaths;
 	});
 	const viewerQueue = queueSnapshot(inspection, factoryId, "all", blockedPaths);
 	let rawAttention: SharedAttentionSummary | null = null;
@@ -839,7 +925,9 @@ function collectFactoryEvidence(reader: ViewerReader, factoryId: string, daemon?
 		nonAwaitingRequestKeys,
 	} = readFactoryRequestsEvidence(reader, factoryId, inspection);
 	const nodeFailures = new Set<string>();
-	const nodeErrors = collectNodeEvidenceErrors(live, runObservations, nodeFailures);
+	const nodeUncertaintyByNode = new Map<string, string>();
+	const nodeErrors = collectNodeEvidenceErrors(live, runObservations, nodeFailures, nodeUncertaintyByNode);
+	const nodeDiagnostics = buildNodeDiagnostics(live, runObservations, nodeUncertaintyByNode, runBlockedPaths);
 	const { attention, summary, needsYou, needsYouItems } = enrichNeedsYouAndAttention({
 		factoryId,
 		inspection,
@@ -883,6 +971,7 @@ function collectFactoryEvidence(reader: ViewerReader, factoryId: string, daemon?
 		pendingRequests,
 		requestErrors,
 		nodeErrors,
+		...(nodeDiagnostics ? { nodeDiagnostics } : {}),
 		nodeFailures,
 		needsYou,
 		needsYouItems,
@@ -1235,6 +1324,7 @@ export function readFactoryStatusDetail(reader: ViewerReader, rawTarget: string,
 		pending_requests: ev.pendingRequests,
 		request_errors: ev.requestErrors,
 		node_errors: ev.nodeErrors,
+		...(ev.nodeDiagnostics ? { node_diagnostics: ev.nodeDiagnostics } : {}),
 	};
 }
 
