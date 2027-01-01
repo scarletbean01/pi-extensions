@@ -1,3 +1,14 @@
+# Redesigned `pi-factory status` and `monitor`
+
+## What is new
+
+- **What needs you comes first:** a named factory opens with its state, then **Action needed** with the question, its cause, the choices and the command that answers it. The Run graph, the queue and older failures follow.
+- **Compact by default:** only nodes with something to say get a line, the queue is summarised and generated IDs are shortened. `status <factory> --verbose` shows every node, the queue table, full IDs and the model ladder.
+- **Shorter list:** one line per healthy factory and a second only for a problem.
+- **Colour and symbols in a terminal:** `NO_COLOR` and `FORCE_COLOR` are honoured, and piped output stays plain.
+- **Steadier monitor:** it redraws in place, using synchronized output where the terminal supports it, instead of clearing the screen.
+- **Changed text, unchanged data:** scripts that read the text output will need updating. `status --json`, exit codes and stored records are unchanged. See [Reading the view](../docs/factory-guide.md#reading-the-view).
+
 # Faster status polling
 
 ## What is new

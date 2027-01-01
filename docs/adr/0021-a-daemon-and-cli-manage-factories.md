@@ -41,3 +41,6 @@ This gives a command line a result without a long-running daemon, while reusing 
 
 `run` does not wait for ever: a run that needs a person, a launch that failed or cannot start, uncertain or still-held evidence and `--timeout` end it with the factory released and its holds kept. So does a run that another run blocks and will not let go of by itself. It gives up only on positive evidence in the stored records, never on inactivity, because abandoning a working run is worse than waiting and `--timeout` bounds the wait; and only after its private watcher has completed passes, so that work under way does not end the wait. It answers a Direction request only through a person at a terminal, and never performs Operator clearance.
 
+## Amendment: compact status view (2027-01-01)
+
+Plain `status <factory>` and `monitor` show one compact view: what waits for a person first, then the Run, the queue and what already happened. Succeeded and not-yet-started nodes appear only in the Run graph, the queue is summarised, and generated IDs are shortened for reading. `status <factory> --verbose` shows every node, the queue table and full IDs. Uncertainty, pending questions with their choices and runnable commands appear in both. IDs inside printed commands are never shortened. `status --json` is unchanged and remains the only interface for scripts; the text layout may change.

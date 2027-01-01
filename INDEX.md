@@ -497,7 +497,9 @@ Folder: `factory/`
 | [run-wait.ts](factory/run-wait.ts) | What `run` waits for, and why it stops early |
 | [run-prompt.ts](factory/run-prompt.ts) | The terminal question `run` asks for a Direction request |
 | [run-manager.ts](factory/run-manager.ts) | What the private manager refuses, and the marker that tells `status` a run manages a factory |
-| [status.ts](factory/status.ts) | Read-only terminal status projection and formatter reusing viewer snapshot, queue table, and Run graph renderers |
+| [status.ts](factory/status.ts) | Read-only terminal status projection reusing the viewer snapshot, and the shared status wording |
+| [status-view.ts](factory/status-view.ts) | The one text layout behind `pi-factory status` and `monitor`: list, detail, and which blocks a short pane keeps |
+| [terminal-text.ts](factory/terminal-text.ts) | Colour rules, cell-width fitting and wrapping for terminal rows |
 
 ### F6. Viewer data and client
 

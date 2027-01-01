@@ -41,7 +41,7 @@ function runCli(args: string[], env: NodeJS.ProcessEnv) {
 }
 
 function firstScreenFrame(output: string): string {
-	const marker = "\u001b[2J\u001b[H";
+	const marker = "\u001b[?2026h\u001b[H";
 	const start = output.indexOf(marker);
 	assert.notEqual(start, -1, "monitor must redraw its screen");
 	const contentStart = start + marker.length;
@@ -105,7 +105,7 @@ def receive(wait):
         except OSError: chunk = b""
         if chunk:
             out.extend(chunk)
-            count = out.count(b"\x1b[2J")
+            count = out.count(b"\x1b[?2026h")
             while len(frame_times) < count: frame_times.append(time.monotonic())
             if not repaired and repair_source and repair_target and b"Status unavailable:" in out:
                 import shutil
@@ -167,7 +167,7 @@ if started and status is None:
             offset = len(out)
             fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 1, 8, 0, 0))
             deadline = time.monotonic() + 4
-            while b"\x1b[2J\x1b[HDown" not in out[offset:] and time.monotonic() < deadline and status is None:
+            while b"\x1b[?2026h\x1b[H\x1b[2KDown" not in out[offset:] and time.monotonic() < deadline and status is None:
                 receive(0.05)
                 poll_exit()
     else:
@@ -421,21 +421,17 @@ test("pi-factory monitor keeps status detail content and uses a narrow Run graph
 		const detailFrame = firstScreenFrame(monitor.stdout);
 		assertLinesFit(detailFrame, width);
 		assert.ok(detailFrame.split("\n").length <= 24, detailFrame);
-		assert.match(detailFrame, /Factory: monitor-detail/);
-		assert.match(detailFrame, /Stopped: active/);
-		assert.match(detailFrame, /State: running/);
-		assert.match(detailFrame, /Queue: 31 total\/21 open/);
-		assert.match(detailFrame, /Head: #\d+ queued/);
-		assert.match(detailFrame, /Open: #\d+ running/);
-		assert.match(detailFrame, /Capacity: \d+\/\d+/);
-		assert.match(detailFrame, /\+29 more inputs/);
-		assert.match(detailFrame, /Attention: 1/);
-		assert.match(detailFrame, /Run graph:/);
-		assert.match(detailFrame, /Nodes: 2/);
+		assert.match(detailFrame, /^! monitor-detail v1\b/m);
+		assert.match(detailFrame, /RUNNING/);
+		assert.doesNotMatch(detailFrame, /STOPPED/);
+		assert.match(detailFrame, /Queue: 20 waiting/);
+		assert.match(detailFrame, /#\d+ history-open-1\b/);
+		assert.match(detailFrame, /\+17 more waiting/);
+		assert.match(detailFrame, /Action needed \(1\)/);
+		assert.match(detailFrame, /^Run {2}…[0-9a-f]{8}\b/m);
 		assert.match(detailFrame, /build/);
 		assert.match(detailFrame, /check/);
-		assert.match(detailFrame, /Requests: 1 pending/);
-		assert.match(detailFrame, /Question: 界 Should/);
+				assert.match(detailFrame.replace(/\s+/g, " "), /needs you: 界 Should/);
 	}
 	const listStatus = runCli(["status"], env);
 	assert.equal(listStatus.status, 0, `stderr: ${listStatus.stderr}`);
@@ -445,11 +441,11 @@ test("pi-factory monitor keeps status detail content and uses a narrow Run graph
 		assertPtyRestored(listMonitor.stdout);
 		const listFrame = firstScreenFrame(listMonitor.stdout);
 		assertLinesFit(listFrame, width);
-		assert.match(listFrame, /monitor-detail.*running/);
-		assert.match(listFrame, /Stopped: active/);
-		assert.match(listFrame, /State: running/);
-		assert.match(listFrame, /Queue: 20/);
-		assert.match(listFrame, /Attention: 1/);
+		assert.match(listFrame, /monitor-detail.*(running|needs you)/);
+		assert.doesNotMatch(listFrame, /stopped/);
+		assert.match(listFrame, /running/);
+		assert.match(listFrame, /20 queued/);
+		assert.match(listFrame, /1 attention/);
 	}
 	const shortScreen = runInPty(["monitor", "monitor-detail", "--interval", "0.1"], env, 0.1, 28, 8);
 	assert.equal(shortScreen.status, 0, `stderr: ${shortScreen.stderr}`);
@@ -464,7 +460,7 @@ test("pi-factory monitor keeps status detail content and uses a narrow Run graph
 	const collapsedFrame = firstScreenFrame(collapsed.stdout);
 	assertLinesFit(collapsedFrame, 28);
 	assert.equal(collapsedFrame.split("\n").length, 2, collapsedFrame);
-	assert.match(collapsedFrame, /^Daemon: down[^\n]*\nFactory: monitor-detail/);
+	assert.match(collapsedFrame, /^Daemon: down[^\n]*\n! monitor-detail/);
 	assertStateDirUnchanged(f.root, before, "monitor detail refresh");
 
 	const damagedRequestDb = openRequestDatabase(statePath);
@@ -482,21 +478,20 @@ test("pi-factory monitor keeps status detail content and uses a narrow Run graph
 		assertPtyRestored(damaged.stdout);
 		const damagedFrame = firstScreenFrame(damaged.stdout);
 		assertLinesFit(damagedFrame, width);
-		assert.match(damagedFrame, /State: .*uncertain/);
+		assert.match(damagedFrame, /UNCERTAIN/);
 		assert.match(damagedFrame, /Evidence: uncertain/);
-		assert.match(damagedFrame, /Stopped: active/);
+		assert.doesNotMatch(damagedFrame, /STOPPED|Nothing needs attention/);
 		assert.match(damagedFrame, /Queue:/);
-		assert.match(damagedFrame, /Attention:/);
 
 		const damagedList = runInPty(["monitor", "--interval", "0.1"], env, 0.1, width, 24);
 		assert.equal(damagedList.status, 0, `stderr: ${damagedList.stderr}`);
 		const damagedListFrame = firstScreenFrame(damagedList.stdout);
 		assertLinesFit(damagedListFrame, width);
-		assert.match(damagedListFrame, /· running uncertain/);
-		assert.match(damagedListFrame, /Evidence: uncertain\/damaged/);
-		assert.match(damagedListFrame, /Stopped: active/);
-		assert.match(damagedListFrame, /Queue:/);
-		assert.match(damagedListFrame, /Attention:/);
+		assert.match(damagedListFrame, /^! monitor-detail/m);
+		assert.match(damagedListFrame, /running/);
+		assert.match(damagedListFrame, /uncertain/);
+		assert.doesNotMatch(damagedListFrame, /stopped/);
+		assert.match(damagedListFrame, /20 queued/);
 	}
 	assertStateDirUnchanged(f.root, damagedBefore, "monitor damaged evidence refresh");
 });
@@ -603,8 +598,8 @@ test("pi-factory monitor preserves five-node Run graph, late failure, explanatio
 	assertLinesFit(largeFrame, 120);
 	assert.doesNotMatch(largeFrame, /output truncated/i);
 	for (const nodeId of nodeIds) assert.ok(largeFrame.includes(nodeId), `missing node ${nodeId}:\n${largeFrame}`);
-	assert.match(largeFrame, /Node: late-failure\s+failed/i);
-	const graph = largeFrame.split("Run graph:\n")[1]!.split("\nNodes:")[0]!;
+	assert.match(largeFrame, /↳ failed: late-failure\b/i);
+	const graph = largeFrame.split(/^Run {2}.*\n/m)[1]!.split(/\n {2}↳/)[0]!;
 	assert.match(graph, /[┌┐└┘│─►→]/);
 	for (const nodeId of nodeIds) assert.ok(graph.includes(nodeId), `missing graph node ${nodeId}:\n${graph}`);
 	assert.match(largeFrame, /Reason: All nodes have recorded terminal outcomes/);
@@ -623,8 +618,8 @@ test("pi-factory monitor preserves five-node Run graph, late failure, explanatio
 		assert.ok(unwrapped.includes(text), `missing wrapped text: ${text}\n${wrappedFrame}`);
 	}
 	for (const frame of [largeFrame, wrappedFrame]) {
-		assert.match(frame, /Question: [^\n]*\n[^\n]*extra support\?/);
-		assert.match(frame, /Choice: keep [^\n]*\n[^\n]*can be approved/);
+		assert.match(frame, /Question: [^\n]*\n(?:[^\n]*\n)?[^\n]*support\?/);
+		assert.match(frame, /keep +Keep [^\n]*\n[^\n]*can be approved/);
 	}
 	assert.match(largeFrame, /Direction request \(uncertain\)/);
 
@@ -632,7 +627,7 @@ test("pi-factory monitor preserves five-node Run graph, late failure, explanatio
 	assert.equal(narrow.status, 0, `stderr: ${narrow.stderr}`);
 	const narrowFrame = firstScreenFrame(narrow.stdout);
 	assertLinesFit(narrowFrame, 28);
-	assert.match(narrowFrame, /Node: late-failure\s+failed/i);
+	assert.match(narrowFrame, /↳ failed: late-failure\b/i);
 	for (const [columns, rows] of [[28, 8], [28, 12], [80, 18]] as const) {
 		const result = runInPty(["monitor", "five-node-monitor"], env, 0.1, columns, rows);
 		assert.equal(result.status, 0, result.stderr);
@@ -640,14 +635,10 @@ test("pi-factory monitor preserves five-node Run graph, late failure, explanatio
 		const short = firstScreenFrame(result.stdout);
 		assertLinesFit(short, columns);
 		assert.equal(short.split("\n").length, rows, short);
-		assert.match(short, /Factory: [^\n]+\nState: ended uncertain/);
-		assert.match(short, /Node: late-failure\s+failed[^\n]*…$/im);
-		assert.doesNotMatch(short, /^Run graph:\n(?:Nodes:|…)/m);
-		if (rows === 8) assert.doesNotMatch(short, /Node: start-build/);
-		if (rows === 18) {
-			assert.match(short, /Head: /);
-			assert.ok((short.match(/^Node: /gm) ?? []).length > 1, short);
-		}
+		assert.match(short, /^! five-node[^\n]*(ENDED|\n[^\n]*ENDED)/m);
+		assert.match(short, /↳ failed: late-failure[^\n]*…$/im);
+		assert.doesNotMatch(short, /^Run {2}[^\n]*\n…/m);
+		if (rows === 18) assert.match(short, /Queue: /);
 	}
 	const crowded = runInPty(["monitor", "five-node-monitor"], env, 0.1, 28, 29);
 	assert.equal(crowded.status, 0, crowded.stderr);
@@ -655,10 +646,10 @@ test("pi-factory monitor preserves five-node Run graph, late failure, explanatio
 	const crowdedFrame = firstScreenFrame(crowded.stdout);
 	assertLinesFit(crowdedFrame, 28);
 	assert.match(crowdedFrame, /output truncated/);
-	for (const line of crowdedFrame.split("\n").filter(row => /^(Factory:|Question:|Choice: keep|Reason:)/.test(row))) {
+	for (const line of crowdedFrame.split("\n").filter(row => /^\s*(Question:|keep |Reason:)/.test(row))) {
 		assert.ok(line.endsWith("…"), `expected a marked cut: ${line}\n${crowdedFrame}`);
 	}
-	for (const prefix of ["Factory:", "Question:", "Choice: keep", "Reason:"]) assert.ok(crowdedFrame.includes(prefix), crowdedFrame);
+	for (const prefix of ["five-node-monitor", "Question:", "keep ", "Reason:"]) assert.ok(crowdedFrame.includes(prefix), crowdedFrame);
 });
 
 test("pi-factory monitor shows every factory in a 24-row list and prioritizes damaged and attention records", { timeout: 60_000 }, async t => {
@@ -724,7 +715,7 @@ test("pi-factory monitor shows every factory in a 24-row list and prioritizes da
 	assert.equal(narrow.status, 0, `stderr: ${narrow.stderr}`);
 	const narrowFrame = firstScreenFrame(narrow.stdout);
 	assertLinesFit(narrowFrame, 28);
-	assert.match(narrowFrame, /attention-fa[^\n]*… · ended\/failed/);
+	assert.match(narrowFrame, /attentio[^\n]*… · ended\/failed/);
 	const collapsed = runInPty(["monitor", "--interval", "0.1"], env, 0.1, 28, 2);
 	assert.equal(collapsed.status, 0, `stderr: ${collapsed.stderr}`);
 	assertPtyRestored(collapsed.stdout);
@@ -856,7 +847,7 @@ test("pi-factory monitor redraws at the resized dimensions without waiting for a
 		assert.equal(result.status, 0, `stderr: ${result.stderr}`);
 		assertPtyRestored(result.stdout);
 		assert.match(firstScreenFrame(result.stdout), /monitor 60s[^\n]*\nDaemon: down[^\n]*\nNo factories published\./);
-		assert.match(result.stdout, /\u001b\[2J\u001b\[HDown\u001b\[\?25h/, result.stdout);
+		assert.match(result.stdout, /\u001b\[\?2026h\u001b\[H\u001b\[2KDown\u001b\[\?2026l\u001b\[\?25h/, result.stdout);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
@@ -896,9 +887,9 @@ test("pi-factory monitor shows takeover refusals like status and prioritizes aff
 	]);
 	const summary = firstScreenFrame(read(["monitor"]));
 	for (const line of refusalLines) assert.ok(summary.includes(line), summary);
-	assert.match(summary, /^zzz-refused.*\[takeover refused\]/m);
-	assert.doesNotMatch(summary, /^aaa-healthy.*\[takeover refused\]/m);
-	assert.ok(summary.indexOf("\nzzz-refused") < summary.indexOf("\naaa-healthy"), summary);
+	assert.match(summary, /^! zzz-refused.*\[takeover refused\]/m);
+	assert.doesNotMatch(summary, /aaa-healthy.*\[takeover refused\]/);
+	assert.ok(summary.indexOf("! zzz-refused") < summary.indexOf("◌ aaa-healthy"), summary);
 	const narrow = firstScreenFrame(read(["monitor"], 40, 5));
 	assertLinesFit(narrow, 40);
 	assert.match(narrow, /zzz-refused.*\[takeover refused\]/);
@@ -906,7 +897,7 @@ test("pi-factory monitor shows takeover refusals like status and prioritizes aff
 	for (const line of refusalLines) assert.ok(detail.includes(line), detail);
 	const narrowDetail = firstScreenFrame(read(["monitor", "zzz-refused"], 40));
 	assertLinesFit(narrowDetail, 40);
-	for (const line of refusalLines) assert.ok(narrowDetail.replace(/\n/g, " ").includes(line), narrowDetail);
+	for (const line of refusalLines) assert.ok(narrowDetail.replace(/\s+/g, " ").includes(line), narrowDetail);
 	const healthy = firstScreenFrame(read(["monitor", "aaa-healthy"]));
 	assert.ok(healthy.includes(refusalLines[1]!), healthy);
 	assert.doesNotMatch(healthy, /Still managed by Pi|zzz-refused/);
@@ -948,11 +939,11 @@ test("pi-factory monitor shows advance errors, prioritizes affected factories, s
 	assert.match(summary, /\[redacted-secret\]/);
 	assert.equal(summary.includes(secret), false);
 	assert.equal(summary.includes(leakedPath), false);
-	assert.match(summary, /^zzz-failed.*\[launch could not start\]/m);
-	assert.match(summary, /^mmm-adv-failed.*\[advance failed\]/m);
-	assert.doesNotMatch(summary, /^aaa-healthy.*\[(launch could not start|advance failed)\]/m);
-	assert.ok(summary.indexOf("\nzzz-failed") < summary.indexOf("\naaa-healthy"), summary);
-	assert.ok(summary.indexOf("\nmmm-adv-failed") < summary.indexOf("\naaa-healthy"), summary);
+	assert.match(summary, /^! zzz-failed.*\[launch could not start\]/m);
+	assert.match(summary, /^! mmm-adv-failed.*\[advance failed\]/m);
+	assert.doesNotMatch(summary, /aaa-healthy.*\[(launch could not start|advance failed)\]/);
+	assert.ok(summary.indexOf("! zzz-failed") < summary.indexOf("◌ aaa-healthy"), summary);
+	assert.ok(summary.indexOf("! mmm-adv-failed") < summary.indexOf("◌ aaa-healthy"), summary);
 
 	const narrow = firstScreenFrame(read(["monitor"], 40, 5));
 	assertLinesFit(narrow, 40);
@@ -972,7 +963,7 @@ test("pi-factory monitor shows advance errors, prioritizes affected factories, s
 
 	const narrowDetail = firstScreenFrame(read(["monitor", "zzz-failed"], 40, 24));
 	assertLinesFit(narrowDetail, 40);
-	assert.match(narrowDetail.replace(/\n/g, " "), /Launch could not start: zzz-failed/);
+	assert.match(narrowDetail.replace(/\s+/g, " "), /Launch could not start: zzz-failed/);
 
 	const healthy = firstScreenFrame(read(["monitor", "aaa-healthy"]));
 	assert.doesNotMatch(healthy, /Launch could not start|Automatic advance failed|hc preflight|zzz-failed|mmm-adv-failed/);
@@ -1095,17 +1086,17 @@ test("pi-factory monitor shows last run line, running overlap, clearance, restar
 	assert.doesNotMatch(wideList, /\bsettled\b/i, wideList);
 	assert.match(wideList, /mon-ok.*ended \(succeeded\)/);
 	assert.match(wideList, /mon-restart.*ended \(failed, restart pending\)/);
-	assert.match(wideList, /mon-cleared · ended\/cleared/);
-	assert.match(wideList, /mon-running · running[\s\S]*?Last: failed/);
+	assert.match(wideList, /mon-cleared.*ended \(cleared\)/);
+	assert.match(wideList, /mon-running.*running[\s\S]*?last failed/);
 
 	const narrowList = monitorFrame([], 40, 30);
 	assert.doesNotMatch(narrowList, /\bsettled\b/i, narrowList);
-	assert.match(narrowList, /mon-ok · ended\/succeeded/);
+	assert.match(narrowList, /mon-ok.*ended \(succeeded\)/);
 	assert.match(narrowList, /mon-restart · ended\/failed/);
-	assert.match(narrowList, /State: ended \(failed, restart pending\)/);
-	assert.match(narrowList, /mon-cleared · ended\/cleared/);
-	assert.match(narrowList, /mon-running · running/);
-	assert.match(narrowList, /Last: failed/);
+	assert.match(narrowList, /ended \(failed, restart pending\)/);
+	assert.match(narrowList, /mon-cleared[\s\S]*?ended \(cleared\)/);
+	assert.match(narrowList, /mon-running.*running/);
+	assert.match(narrowList, /last failed/);
 
 	const noneDetail = monitorFrame(["mon-none"]);
 	assert.match(noneDetail, /Last run: none/);
@@ -1114,7 +1105,7 @@ test("pi-factory monitor shows last run line, running overlap, clearance, restar
 	assert.match(okDetail, /Last run: SUCCEEDED \(mon-ref-ok, \d{2}:\d{2}\)/);
 
 	const runDetail = monitorFrame(["mon-running"]);
-	assert.match(runDetail, /State: running/);
+	assert.match(runDetail, /mon-running v1\s+RUNNING/);
 	assert.match(runDetail, /Last run: FAILED \(mon-ref-prev, \d{2}:\d{2}\)/);
 
 	const rstDetail = monitorFrame(["mon-restart"]);
@@ -1176,7 +1167,7 @@ test("pi-factory monitor shows newer ended unsettled run instead of older settle
 	};
 
 	assert.match(monitorFrame([], 140, 24), /mon-unsettled.*ended \(failed\)/);
-	assert.match(monitorFrame([], 40, 30), /mon-unsettled · ended\/failed/);
+	assert.match(monitorFrame([], 40, 30), /mon-unsettled.*ended \(failed\)/);
 	const detail = monitorFrame(["mon-unsettled"]);
 	assert.match(detail, /Last run: FAILED \(mon-ref-new, \d{2}:\d{2}\)/);
 	assert.doesNotMatch(detail, /Last run: SUCCEEDED|mon-ref-old.*Last run/);
@@ -1277,7 +1268,7 @@ test("pi-factory monitor shows exhausted review loop as needs you without uncert
 	};
 
 	const wideList = monitorFrame([], 140, 24);
-	assert.match(wideList, /mon-exhaust.*\[needs you\]/);
+	assert.match(wideList, /mon-exhaust.*needs you/);
 	assert.doesNotMatch(wideList, /uncertain|DAMAGED EVIDENCE/i);
 
 	const narrowList = monitorFrame([], 40, 30);
@@ -1285,9 +1276,9 @@ test("pi-factory monitor shows exhausted review loop as needs you without uncert
 	assert.doesNotMatch(narrowList, /uncertain|DAMAGED EVIDENCE/i);
 
 	const detail = monitorFrame(["mon-exhaust"], 120, 40);
-	assert.match(detail, /State: running needs you/);
+	assert.match(detail, /NEEDS YOU · RUNNING/);
 	assert.doesNotMatch(detail, /Evidence: uncertain|Uncertainty:|DAMAGED EVIDENCE/i);
-	assert.match(detail, /Node: review\s+needs you\b/);
+	assert.match(detail, /↳ needs you: review\b/);
 	const detailFlat = detail.replace(/\s+/g, " ");
 	assert.equal(detailFlat.includes(expectedCmd), false, `daemon-down monitor must omit pi-factory respond:\n${detail}`);
 	assert.match(detailFlat, /Respond: start the daemon with pi-factory serve/);
@@ -1332,7 +1323,7 @@ test("pi-factory monitor shows exhausted review loop as needs you without uncert
 	revokeManagerAuthority(auth);
 
 	const afterDetail = monitorFrame(["mon-exhaust"], 120, 40);
-	assert.match(afterDetail, /State: running needs you/);
+	assert.match(afterDetail, /NEEDS YOU · RUNNING/);
 	assert.doesNotMatch(afterDetail, /Evidence: uncertain|Uncertainty:|DAMAGED EVIDENCE/i);
 	assert.doesNotMatch(afterDetail, /Respond:|pi-factory respond/i);
 	assert.match(afterDetail.replace(/\s+/g, " "), /review needs you:.*no pending request.*\/factory requests/i);

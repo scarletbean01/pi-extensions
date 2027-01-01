@@ -782,9 +782,9 @@ test("service-mode daemon launches and settles through fake hc despite inherited
 			&& detail.queue?.inputs.some(i => i.reference === "run-2" && i.disposition === "settled") === true;
 	}, `daemon did not settle both runs\ndaemon stderr:\n${daemon.stderr()}`, 30_000);
 
-	const settledText = runCli(["status", "unattended-cmd"], setup.env);
+	const settledText = runCli(["status", "unattended-cmd", "--verbose"], setup.env);
 	assert.equal(settledText.status, 0, settledText.stderr);
-	assert.match(settledText.stdout, /State:\s*ended/i);
+	assert.match(settledText.stdout, /unattended-cmd v1 +ENDED/);
 	assert.match(settledText.stdout, /run-1/);
 	assert.match(settledText.stdout, /run-2/);
 	assert.match(settledText.stdout, /settled/i);
@@ -1431,7 +1431,7 @@ test("SIGKILL daemon with work queued and restart continues queued work while pr
 
 	const stoppedText = runCli(["status", "survive-stopped"], setup.env);
 	assert.equal(stoppedText.status, 0, stoppedText.stderr);
-	assert.match(stoppedText.stdout, /Stopped:\s*stopped/i);
+	assert.match(stoppedText.stdout, /· STOPPED$/m);
 	assert.match(daemon2.stderr(), new RegExp(`Took over factory survive-active \\(${active.factory_id}\\)`));
 	assert.match(daemon2.stderr(), new RegExp(`Took over factory survive-stopped \\(${stopped.factory_id}\\) \\[stopped(, replaced dead manager [^\\]]+)?\\]`));
 });

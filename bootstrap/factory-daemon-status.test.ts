@@ -7,11 +7,13 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 import { claimOutcome, readRunCancelRecordSafe } from "../bootstrap/cancellation.ts";
 import { claimHandoff, offerHandoff } from "../bootstrap/handoff.ts";
 import { createManagerAuthority, factoryOperations, revokeManagerAuthority, type ClearanceDecision } from "../factory/operations.ts";
 import { encodeSettlement } from "../factory/settlement.ts";
-import { deriveLastRun, formatFactoryEndedWord, formatFactoryStateLabel, formatLastRunLine, formatStatusDetail, readFactoryStatusDetail, readFactoryStatusList, type StatusFactoryRow } from "../factory/status.ts";
+import { deriveLastRun, formatFactoryEndedWord, formatFactoryStateLabel, formatLastRunLine, readFactoryStatusDetail, readFactoryStatusList, type StatusDetailResult, type StatusFactoryRow } from "../factory/status.ts";
+import { formatStatusDetail } from "../factory/status-view.ts";
 import { liveSnapshot } from "../factory/viewer/live.ts";
 import { createViewerReader } from "../factory/viewer/server.ts";
 import { PROVEN_NON_RELEASE_ERROR } from "./factory-evidence.ts";
@@ -183,12 +185,12 @@ test("pi-factory status prints one line per factory with management/stopped stat
 	const listRes = runCli(["status"], env);
 	assert.equal(listRes.status, 0, `stderr: ${listRes.stderr}`);
 	const lines = listRes.stdout.trim().split("\n");
-	assert.equal(lines.length, 5, `expected daemon header + start advice + 3 lines, got:\n${listRes.stdout}`);
+	assert.equal(lines.length, 6, `expected daemon header + start advice + a blank line + 3 lines, got:\n${listRes.stdout}`);
 	assert.match(lines[0]!, /^Daemon:\s*down$/i);
 	assert.match(lines[1]!, /pi-factory install/);
-	assert.match(lines[2]!, new RegExp(`alpha-managed.*${idleManaged.factory_id}.*v1.*managed.*idle`));
-	assert.match(lines[3]!, new RegExp(`beta-stopped.*${stoppedManaged.factory_id}.*v1.*managed.*stopped`));
-	assert.match(lines[4]!, new RegExp(`gamma-loose.*${unmanaged.factory_id}.*v1.*unmanaged.*idle`));
+	assert.match(lines[3]!, /◌ alpha-managed v1 +idle$/);
+	assert.match(lines[4]!, /beta-stopped v1 +blocked · stopped$/);
+	assert.match(lines[5]!, /gamma-loose v1 +idle · unmanaged$/);
 
 	const jsonRes = runCli(["status", "--json"], env);
 	assert.equal(jsonRes.status, 0, `stderr: ${jsonRes.stderr}`);
@@ -213,13 +215,12 @@ test("pi-factory status prints one line per factory with management/stopped stat
 	assert.equal(detailByName.factory.management, "managed");
 	assert.equal(detailByName.factory.stopped, true);
 
-	const byId = runCli(["status", stoppedManaged.factory_id], env);
+	const byId = runCli(["status", stoppedManaged.factory_id, "--verbose"], env);
 	assert.equal(byId.status, 0, `stderr: ${byId.stderr}`);
 	assert.match(byId.stdout, /beta-stopped/);
 	assert.match(byId.stdout, new RegExp(stoppedManaged.factory_id));
 	assert.match(byId.stdout, /v1/);
-	assert.match(byId.stdout, /managed/);
-	assert.match(byId.stdout, /stopped/);
+	assert.match(byId.stdout, /STOPPED/);
 
 	// Unknown factory exits non-zero with the reason.
 	const unknownRes = runCli(["status", "does-not-exist"], env);
@@ -228,6 +229,66 @@ test("pi-factory status prints one line per factory with management/stopped stat
 
 	// Storage must remain byte-for-byte identical.
 	assertStateDirUnchanged(f.root, before, "factory state root");
+});
+
+test("pi-factory status groups held-up nodes, expands detail with --verbose, and colours only on request", { timeout: 60000 }, async t => {
+	const f = serviceFixture(t, ["builder", "reviewer"]);
+	const statePath = join(f.root, "factories.sqlite");
+	const coordinationPath = join(f.root, "factory-coordination.sqlite");
+	const ops = factoryOperations(statePath, f.service, { coordinationPath });
+	const draft: GenerateRequest = {
+		project_cwd: f.cwd,
+		topology: "graph",
+		task: "Ship in three stages",
+		agents: [
+			{ node_id: "build", persona: "builder", sub_task: "Implement" },
+			{ node_id: "review", persona: "reviewer", sub_task: "Review", depends_on: ["build"] },
+			{ node_id: "merge", persona: "builder", sub_task: "Merge", depends_on: ["review"] },
+		],
+	};
+	const published = ops({ action: "publish", name: "held-factory", draft, sessionModel });
+	const auth = createManagerAuthority({ pi_session_id: "sess-held" });
+	ops({ action: "resume", factory_id: published.factory_id, authority: auth });
+	ops({ action: "submit", factory_id: published.factory_id, authority: auth, reference: "held-ref-1", brief: "Stop after the first stage" });
+	const run = await ops({ action: "launch", factory_id: published.factory_id, authority: auth });
+	const buildEntry = run.manifest.pane_manifest.find(e => e.node_id === "build")!;
+	const buildConfig = readJson<WorkerConfig>(join(run.manifest.session_dir, `${buildEntry.instance_id}.config.json`));
+	atomicJson(
+		resultPath(run.manifest.session_dir, buildEntry.instance_id),
+		completionRecord(buildConfig, { agent_name: buildEntry.persona_name, node_id: "build", status: "partial", summary: "Half done", detail: "Half done" }, "not_required", "2026-01-01T00:00:01.000Z"),
+	);
+	revokeManagerAuthority(auth);
+
+	const env = makeEnv(f.root, {
+		HOME: f.home,
+		PI_BOOTSTRAP_STATE_DIR: join(f.home, ".pi", "agent", "bootstrap-sessions"),
+		PI_FACTORY_STATE_DIR: f.root,
+		PI_FACTORY_COORDINATION_DIR: f.root,
+	});
+	const status = (args: string[], extra: NodeJS.ProcessEnv = {}) => {
+		const result = runCli(["status", "held-factory", ...args], { ...env, ...extra });
+		assert.equal(result.status, 0, `stderr: ${result.stderr}`);
+		return result.stdout;
+	};
+
+	const plain = status([]);
+	assert.match(plain, /↳ partial: build/);
+	assert.doesNotMatch(plain, /Factory ID:/);
+	assert.equal(plain.includes("\x1b"), false, "piped status must not be coloured");
+	assert.match(status(["--verbose"]), new RegExp(`^Factory ID: ${published.factory_id}$`, "m"));
+
+	// The formatter is pure, so the held-up shape can be set on a real detail result.
+	const held = JSON.parse(status(["--json"])) as StatusDetailResult;
+	for (const node of held.nodes) if (node.id !== "build") node.status = "blocked";
+	assert.match(formatStatusDetail(held), /↳ blocked: review, merge \(held up by build\)/);
+	const expanded = formatStatusDetail(held, { verbose: true });
+	assert.match(expanded, /↳ blocked: review$|↳ blocked: review /m);
+	assert.match(expanded, /↳ blocked: merge$|↳ blocked: merge /m);
+
+	const coloured = status([], { FORCE_COLOR: "1" });
+	assert.ok(coloured.includes("\x1b["), "FORCE_COLOR must colour piped status");
+	assert.equal(stripVTControlCharacters(coloured), plain, "colour must not change the text");
+	assert.equal(status([], { NO_COLOR: "1" }), plain);
 });
 
 test("pi-factory status <factory> shows queue, Run graph, and node statuses for a running factory (text and --json)", { timeout: 60000 }, async t => {
@@ -269,23 +330,22 @@ test("pi-factory status <factory> shows queue, Run graph, and node statuses for 
 
 	const listRes = runCli(["status"], env);
 	assert.equal(listRes.status, 0, `stderr: ${listRes.stderr}`);
-	assert.match(listRes.stdout, /runner-factory.*running \(1\/2\).*queue=1/);
+	assert.match(listRes.stdout, /runner-factory v1 +running \(1\/2\) · 1 queued/);
 
-	const detailRes = runCli(["status", "runner-factory"], env);
+	const detailRes = runCli(["status", "runner-factory", "--verbose"], env);
 	assert.equal(detailRes.status, 0, `stderr: ${detailRes.stderr}`);
 	assert.match(detailRes.stdout, /run-ref-1/);
 	assert.match(detailRes.stdout, /run-ref-2/);
 	assert.match(detailRes.stdout, /Queue:/);
-	assert.match(detailRes.stdout, /Run graph:/);
+	assert.match(detailRes.stdout, /^Run {2}factory_run_.*\d\/2 nodes finished$/m);
 	// Box-drawing output from bootstrap/graph-view.ts renderGraph
 	assert.match(detailRes.stdout, /[┌┐└┘│─►→]/);
 	assert.match(detailRes.stdout, /build/);
 	assert.match(detailRes.stdout, /check/);
-	assert.match(detailRes.stdout, /Nodes:/);
-	assert.match(detailRes.stdout, /build.*succeeded/i);
-	assert.match(detailRes.stdout, /check.*(waiting|pending)/i);
+	assert.match(detailRes.stdout, /↳ succeeded: build/);
+	assert.match(detailRes.stdout, /↳ (waiting|pending): check/);
 	// A healthy running factory whose second queued input is only held by its own run (factory_held) has zero attention items.
-	assert.equal(detailRes.stdout.includes("Attention ("), false, `unexpected attention section for factory_held backlog:\n${detailRes.stdout}`);
+	assert.equal(/Attention \(|Action needed/.test(detailRes.stdout), false, `unexpected attention section for factory_held backlog:\n${detailRes.stdout}`);
 
 	const jsonRes = runCli(["status", "runner-factory", "--json"], env);
 	assert.equal(jsonRes.status, 0, `stderr: ${jsonRes.stderr}`);
@@ -399,7 +459,7 @@ test("pi-factory status <factory> shows pending Direction requests with ids, que
 
 	const textRes = runCli(["status", "ask-factory"], env);
 	assert.equal(textRes.status, 0, `stderr: ${textRes.stderr}`);
-	assert.match(textRes.stdout, /Pending direction requests:/i);
+	assert.match(textRes.stdout, /Action needed \(1\)/);
 	assert.match(textRes.stdout, new RegExp(requestId));
 	assert.match(textRes.stdout, /Which API strategy should we follow\?/);
 	assert.match(textRes.stdout, /Public contract would change/);
@@ -477,7 +537,7 @@ test("pi-factory status surfaces damaged and uncertain records as such, and exit
 
 	const listRes = runCli(["status"], env);
 	assert.equal(listRes.status, 0, `stderr: ${listRes.stderr}`);
-	assert.match(listRes.stdout, new RegExp(`healthy-one.*${healthy.factory_id}.*idle`));
+	assert.match(listRes.stdout, /healthy-one v1 +idle/);
 	assert.match(listRes.stdout, /corrupt-ctrl.*uncertain/i);
 	assert.match(listRes.stdout, new RegExp(`${orphanId}.*damaged/uncertain`));
 
@@ -498,7 +558,7 @@ test("pi-factory status surfaces damaged and uncertain records as such, and exit
 	const ctrlDetail = runCli(["status", "corrupt-ctrl"], env);
 	assert.equal(ctrlDetail.status, 0, `stderr: ${ctrlDetail.stderr}`);
 	assert.match(ctrlDetail.stdout, /control uncertain/i);
-	assert.match(ctrlDetail.stdout, /UNCERTAIN \/ DAMAGED EVIDENCE/i);
+	assert.match(ctrlDetail.stdout, /^Evidence: (damaged\/)?uncertain$/m);
 
 	// Querying the orphan deletion id directly shows it as damaged instead of falsely reporting not found.
 	const orphanDetail = runCli(["status", orphanId, "--json"], env);
@@ -513,7 +573,7 @@ test("pi-factory status surfaces damaged and uncertain records as such, and exit
 
 	const orphanText = runCli(["status", orphanId], env);
 	assert.equal(orphanText.status, 0, `stderr: ${orphanText.stderr}`);
-	assert.match(orphanText.stdout, /Management:\s+unknown/i);
+	assert.match(orphanText.stdout, /management unknown/i);
 	assert.match(orphanText.stdout, /^Last run: unknown$/m);
 
 	assertStateDirUnchanged(f.root, before, "damaged factory state root");
@@ -646,23 +706,23 @@ test("pi-factory status list and detail agree on damaged Direction request and n
 		assert.equal(row.uncertain, true, `${name} list must report uncertain`);
 		assert.equal(detailJson.uncertain, true, `${name} detail must report uncertain`);
 		assert.deepEqual(row.uncertainty, detailJson.uncertainty, `${name} list and detail uncertainty must match`);
-		const line = listText.trim().split("\n").find(l => l.startsWith(`${name} `))!;
+		const line = listLine(listText, `${name} `);
 		assert.match(line, /uncertain/i, `${name} list text must show uncertain`);
-		assert.match(detailText, /UNCERTAIN \/ DAMAGED EVIDENCE/i, `${name} detail text must show uncertain evidence`);
+		assert.match(detailText, /^Evidence: (damaged\/)?uncertain$/m, `${name} detail text must show uncertain evidence`);
 	}
 	const reqRow = listJson.factories.find(x => x.name === "req-damaged")!;
 	assert.ok(reqRow.uncertainty.some(u => /request|digest/i.test(u)), `expected request error, got: ${reqRow.uncertainty.join("; ")}`);
 	// State preservation: keep real state and add an `[uncertain]` marker rather than replacing it with plain `uncertain`.
-	const reqLine = listText.trim().split("\n").find(l => l.startsWith("req-damaged "))!;
-	assert.match(reqLine, /ended \(succeeded\) \[uncertain\]/, `expected preserved ended state with [uncertain] marker, got: ${reqLine}`);
+	const reqLine = listLine(listText, "req-damaged ");
+	assert.match(reqLine, /ended \(succeeded\) · uncertain/, `expected preserved ended state with [uncertain] marker, got: ${reqLine}`);
 	const reqDetailText = runCli(["status", "req-damaged"], env).stdout;
-	assert.match(reqDetailText, /State:\s+ended \[uncertain\]/, `expected detail header to preserve ended [uncertain], got:\n${reqDetailText}`);
+	assert.match(reqDetailText, /ENDED \(succeeded\) · UNCERTAIN/, `expected detail header to preserve ended [uncertain], got:\n${reqDetailText}`);
 	// Avoid duplicating request_errors under two headings in detail text.
 	assert.equal(reqDetailText.includes("Direction request evidence errors:"), false, `unexpected duplicate request error section:\n${reqDetailText}`);
 	const nodeRow = listJson.factories.find(x => x.name === "node-damaged-2")!;
 	assert.ok(nodeRow.uncertainty.some(u => /Node build/i.test(u)), `expected node error, got: ${nodeRow.uncertainty.join("; ")}`);
-	const nodeLine = listText.trim().split("\n").find(l => l.startsWith("node-damaged-2 "))!;
-	assert.match(nodeLine, /running \(0\/1\) \[uncertain\]/, `expected preserved running state with [uncertain] marker, got: ${nodeLine}`);
+	const nodeLine = listLine(listText, "node-damaged-2 ");
+	assert.match(nodeLine, /running \(0\/1\) · uncertain/, `expected preserved running state with [uncertain] marker, got: ${nodeLine}`);
 });
 
 test("pi-factory status preserves known management when inspection throws instead of defaulting to unmanaged", { timeout: 60000 }, t => {
@@ -810,8 +870,8 @@ test("pi-factory status keeps local paths and routes intact while stripping term
 	assert.ok(textRes.stdout.includes(`${f.home}/logs/check.log`), "text must keep local home path");
 	assert.ok(textRes.stdout.includes(`${f.cwd}/out/report.txt`), "text must keep local evidence path");
 	assert.ok(textRes.stdout.includes(`${f.home}/notes/decision.md`), "text must keep local rationale path");
-	assert.match(textRes.stdout, /ship:.*-> approve/);
-	assert.match(textRes.stdout, /fix:.*-> reject/);
+	assert.match(textRes.stdout, /ship +.*→ approve/);
+	assert.match(textRes.stdout, /fix +.*→ reject/);
 	assert.equal(textRes.stdout.includes("\x1b"), false, "text must strip ANSI escape");
 	assert.equal(textRes.stdout.includes("\u202e"), false, "text must strip bidi override");
 	assert.equal(textRes.stdout.includes("\x07"), false, "text must strip BEL control char");
@@ -876,13 +936,18 @@ test("pi-factory status detail prints attention summaries matching the shared vi
 	assert.equal(detailJson.attention.items.some(item => item.inputId === inputIds[0]), false, "oldest settled failure must not remain in attention");
 
 	const detailText = runCli(["status", "attn-factory"], env).stdout;
-	assert.match(detailText, /Attention \(5\):/);
+	assert.match(detailText, /^Attention \(5\)$/m);
 	assert.match(detailText, /Failed run/i);
 	assert.equal(detailText.includes(inputIds[0]!), false, "evicted oldest failure must not appear in attention text");
 
 	const healthyText = runCli(["status", "attn-healthy"], env).stdout;
 	assert.equal(healthyText.includes("Attention ("), false, `healthy factory must have no Attention section:\n${healthyText}`);
 });
+
+/** A list row is a state symbol, then the factory name. */
+function listLine(text: string, name: string): string {
+	return text.split("\n").find(line => line.slice(2).startsWith(name))!;
+}
 
 function expectedLocalTimeLabel(iso: string): string {
 	const d = new Date(iso);
@@ -1112,7 +1177,9 @@ test("pi-factory status shows last run outcomes, running overlap, pending restar
 		assert.equal(jsonRes.status, 0, `status ${name} --json stderr: ${jsonRes.stderr}`);
 		const detailJson = JSON.parse(jsonRes.stdout) as { state: string; last_run: LastRunJson };
 		assert.deepEqual(detailJson.last_run, rowByName.get(name)?.last_run, `${name} list and detail last_run must match`);
-		return { text: textRes.stdout, json: detailJson };
+		const verbose = runCli(["status", name, "--verbose"], env);
+		assert.equal(verbose.status, 0, `status ${name} --verbose stderr: ${verbose.stderr}`);
+		return { text: textRes.stdout, verbose: verbose.stdout, json: detailJson };
 	};
 
 	// Verify no finished run
@@ -1135,10 +1202,10 @@ test("pi-factory status shows last run outcomes, running overlap, pending restar
 		assert.ok(res.text.includes(lastRunLine), `expected "${lastRunLine}" in:\n${res.text}`);
 		const lines = res.text.split("\n");
 		assert.ok(lines.findIndex(l => l.startsWith("Last run:")) <= 5, `Last run line should appear near the top:\n${res.text}`);
-		assert.match(res.text, /POS\s+REF\s+DISPOSITION\s+ATTEMPT\s+OUTCOME/);
-		assert.match(res.text, /\bsettled\s+settled\b/, `queue table must keep settled disposition and attempt columns:\n${res.text}`);
-		const listLine = listRes.stdout.split("\n").find(l => l.startsWith(`${name} `))!;
-		assert.ok(listLine.includes(`ended (${outcome})`), `expected ended (${outcome}) in list line: ${listLine}`);
+		assert.match(res.verbose, /POS\s+REF\s+DISPOSITION\s+ATTEMPT\s+OUTCOME/);
+		assert.match(res.verbose, /\bsettled\s+settled\b/, `queue table must keep settled disposition and attempt columns:\n${res.verbose}`);
+		const row = listLine(listRes.stdout, `${name} `);
+		assert.ok(row.includes(`ended (${outcome})`), `expected ended (${outcome}) in list line: ${row}`);
 	}
 
 	// Verify running input keeps previous run outcome visible
@@ -1146,10 +1213,10 @@ test("pi-factory status shows last run outcomes, running overlap, pending restar
 	assert.equal(runningRes.json.state, "running");
 	assert.equal(runningRes.json.last_run?.outcome, "failed");
 	assert.equal(runningRes.json.last_run?.reference, "ref-prev-bad");
-	assert.match(runningRes.text, /State:\s+running/);
+	assert.match(runningRes.text, /lr-running v1\s+RUNNING/);
 	assert.ok(runningRes.text.includes(`Last run: FAILED (ref-prev-bad, ${expectedLocalTimeLabel(runningRes.json.last_run!.ended_at!)})`), runningRes.text);
-	const runningListLine = listRes.stdout.split("\n").find(l => l.startsWith("lr-running "))!;
-	assert.match(runningListLine, /running \(\d+\/\d+\)\s+last=failed/, runningListLine);
+	const runningListLine = listLine(listRes.stdout, "lr-running ");
+	assert.match(runningListLine, /running \(\d+\/\d+\).*last failed/, runningListLine);
 
 	// Verify pending restart
 	const restartRes = checkDetail("lr-restart");
@@ -1159,7 +1226,7 @@ test("pi-factory status shows last run outcomes, running overlap, pending restar
 	assert.equal(restartRes.json.last_run?.max_restarts, 2);
 	assert.equal(restartRes.json.last_run?.remaining_restarts, 2);
 	assert.ok(restartRes.text.includes(`Last run: FAILED (ref-retry-me, ${expectedLocalTimeLabel(restartRes.json.last_run!.ended_at!)}) — restart pending (1/2)`), restartRes.text);
-	const restartListLine = listRes.stdout.split("\n").find(l => l.startsWith("lr-restart "))!;
+	const restartListLine = listLine(listRes.stdout, "lr-restart ");
 	assert.ok(restartListLine.includes("ended (failed, restart pending)"), restartListLine);
 
 	// Verify operator clearance has no outcome
@@ -1170,7 +1237,7 @@ test("pi-factory status shows last run outcomes, running overlap, pending restar
 	const clearedLine = clearedRes.text.split("\n").find(l => l.startsWith("Last run:"))!;
 	assert.equal(clearedLine, `Last run: CLEARED (ref-cleared, ${expectedLocalTimeLabel(clearedRes.json.last_run!.ended_at!)})`);
 	assert.doesNotMatch(clearedLine, /succeeded|failed|partial|skipped|cancelled|blocked|incomplete/i);
-	const clearedListLine = listRes.stdout.split("\n").find(l => l.startsWith("lr-cleared "))!;
+	const clearedListLine = listLine(listRes.stdout, "lr-cleared ");
 	assert.ok(clearedListLine.includes("ended (cleared)"), clearedListLine);
 	assert.doesNotMatch(clearedListLine, /succeeded|failed|partial|skipped|cancelled|blocked|incomplete|settled/i);
 });
@@ -1241,7 +1308,7 @@ test("pi-factory status handles ended unsettled runs, run-identity matching, del
 	// S1 checks: list, detail, and JSON all report the newer unsettled failure.
 	const listRes = runCli(["status"], env);
 	assert.equal(listRes.status, 0, `stderr: ${listRes.stderr}`);
-	const unsettledLine = listRes.stdout.split("\n").find(l => l.startsWith("lr-unsettled "))!;
+	const unsettledLine = listLine(listRes.stdout, "lr-unsettled ");
 	assert.ok(unsettledLine.includes("ended (failed)"), unsettledLine);
 
 	const listJsonRes = runCli(["status", "--json"], env);
@@ -1867,7 +1934,7 @@ test("exhausted review loop shows needs you (not uncertain), prints respond comm
 	// 1. Pending exhaustion request: list, detail, and --json.
 	const listText = runCli(["status"], env);
 	assert.equal(listText.status, 0, listText.stderr);
-	assert.match(listText.stdout, /exhaust-status-factory.*\[needs you\]/);
+	assert.match(listText.stdout, /exhaust-status-factory.*needs you/);
 	assert.doesNotMatch(listText.stdout, /exhaust-status-factory.*uncertain/i);
 	assert.doesNotMatch(listText.stdout, /DAMAGED EVIDENCE/i);
 
@@ -1882,10 +1949,10 @@ test("exhausted review loop shows needs you (not uncertain), prints respond comm
 
 	const detailText = runCli(["status", "exhaust-status-factory"], env);
 	assert.equal(detailText.status, 0, detailText.stderr);
-	assert.match(detailText.stdout, /State:\s+running \[needs you\]/);
-	assert.doesNotMatch(detailText.stdout, /\[uncertain\]/i);
+	assert.match(detailText.stdout, /NEEDS YOU · RUNNING/);
+	assert.doesNotMatch(detailText.stdout, /\buncertain\b/i);
 	assert.doesNotMatch(detailText.stdout, /DAMAGED EVIDENCE/i);
-	assert.match(detailText.stdout, /review\s+needs you\b/);
+	assert.match(detailText.stdout, /↳ needs you: review\b/);
 
 	const detailJson = JSON.parse(runCli(["status", "exhaust-status-factory", "--json"], env).stdout) as {
 		needs_you: boolean;
@@ -1914,7 +1981,7 @@ test("exhausted review loop shows needs you (not uncertain), prints respond comm
 	assert.match(reqAttn.whereToLook ?? "", /pi-factory serve/);
 	assert.ok((reqAttn.whereToLook ?? "").includes(`${expectedPiCmd} in Pi`), reqAttn.whereToLook);
 	assert.equal(detailText.stdout.includes(expectedCmd), false, `daemon-down text must omit pi-factory respond:\n${detailText.stdout}`);
-	assert.ok(detailText.stdout.includes(`- review needs you: ${req.question}`), detailText.stdout);
+	assert.ok(detailText.stdout.includes(`! review needs you: ${req.question}`), detailText.stdout);
 	assert.match(detailText.stdout, /pi-factory serve/);
 	assert.ok(detailText.stdout.includes(`${expectedPiCmd} in Pi`), detailText.stdout);
 	assert.equal(detailJson.needs_you_items.length, 1);
@@ -1933,7 +2000,9 @@ test("exhausted review loop shows needs you (not uncertain), prints respond comm
 	const matchingAttn = matchingDetail.attention?.items.find(i => i.source === "request" && i.requestId === req.request_id)!;
 	assert.equal(matchingAttn.respondCommand, expectedCmd);
 	assert.equal(matchingDetail.needs_you_items[0]?.respond_command, expectedCmd);
-	assert.ok(formatStatusDetail(matchingDetail).includes(`- review needs you: ${req.question} — respond: ${expectedCmd}`));
+	const matchingText = formatStatusDetail(matchingDetail);
+	assert.ok(matchingText.includes(`! review needs you: ${req.question}`), matchingText);
+	assert.ok(matchingText.includes(`Respond: ${expectedCmd} <choice>\n`), matchingText);
 
 	// 1c. Running daemon with a Pi-managed factory (PID mismatch and takeover refusal): omits respondCommand and names /factory respond in Pi.
 	for (const daemonInfo of [
@@ -1955,7 +2024,7 @@ test("exhausted review loop shows needs you (not uncertain), prints respond comm
 		assert.ok((piManaged.needs_you_items[0]?.where_to_look ?? "").includes(`${expectedPiCmd} in Pi`));
 		const piText = formatStatusDetail(piManaged);
 		assert.equal(piText.includes(expectedCmd), false, piText);
-		assert.ok(piText.includes(`- review needs you: ${req.question}`), piText);
+		assert.ok(piText.includes(`! review needs you: ${req.question}`), piText);
 		assert.ok(piText.includes(`${expectedPiCmd} in Pi`), piText);
 		assert.equal(piText.includes("pi-factory serve"), false, piText);
 	}
@@ -1995,8 +2064,8 @@ test("exhausted review loop shows needs you (not uncertain), prints respond comm
 
 	const answeredText = runCli(["status", "exhaust-status-factory"], env);
 	assert.equal(answeredText.status, 0, answeredText.stderr);
-	assert.match(answeredText.stdout, /State:\s+running \[needs you\]/);
-	assert.doesNotMatch(answeredText.stdout, /\[uncertain\]/i);
+	assert.match(answeredText.stdout, /NEEDS YOU · RUNNING/);
+	assert.doesNotMatch(answeredText.stdout, /\buncertain\b/i);
 	assert.doesNotMatch(answeredText.stdout, /DAMAGED EVIDENCE/i);
 	assert.doesNotMatch(answeredText.stdout, /\bpi-factory respond\b/i);
 	assert.match(answeredText.stdout, /review needs you:.*exhausted its revision limit.*\(no pending request\)\. Look in \/factory requests/i);
@@ -2032,8 +2101,8 @@ test("exhausted review loop shows needs you (not uncertain), prints respond comm
 	assert.equal(damagedJson.needs_you, false);
 	assert.ok(damagedJson.node_errors.length > 0, JSON.stringify(damagedJson));
 	const damagedText = runCli(["status", "exhaust-status-factory"], env);
-	assert.match(damagedText.stdout, /UNCERTAIN \/ DAMAGED EVIDENCE/i);
-	assert.match(damagedText.stdout, /\[uncertain\]/i);
+	assert.match(damagedText.stdout, /^Evidence: (damaged\/)?uncertain$/m);
+	assert.match(damagedText.stdout, /· UNCERTAIN\b/);
 });
 
 test("pi-factory status handles a needs_attention node with damaged finalize evidence as uncertain, never needs you", { timeout: 60_000 }, async t => {
@@ -2073,8 +2142,8 @@ test("pi-factory status handles a needs_attention node with damaged finalize evi
 	assert.equal(json.uncertain, true);
 	assert.ok(json.node_errors.some(err => err.includes("build")), JSON.stringify(json.node_errors));
 	const text = runCli(["status", "damaged-node-factory"], env).stdout;
-	assert.match(text, /UNCERTAIN \/ DAMAGED EVIDENCE/i);
-	assert.doesNotMatch(text, /\[needs you\]/i);
+	assert.match(text, /^Evidence: (damaged\/)?uncertain$/m);
+	assert.doesNotMatch(text, /needs you/i);
 });
 
 test("awaiting_consumption request is not needs you and does not hide another node's needs_you guidance", { timeout: 90_000 }, async t => {

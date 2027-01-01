@@ -3055,7 +3055,7 @@ test("status list and detail agree on cleared for an exhausted review loop whose
 	};
 	const listRes = spawnSync(cli, ["status"], { env, encoding: "utf8" });
 	assert.equal(listRes.status, 0, listRes.stderr);
-	const listLine = listRes.stdout.split("\n").find(l => l.startsWith("direction "))!;
+	const listLine = listRes.stdout.split("\n").find(l => l.slice(2).startsWith("direction "))!;
 	assert.ok(listLine.includes("ended (cleared)"), listLine);
 	assert.doesNotMatch(listLine, /needs_attention|succeeded|failed|partial|skipped|cancelled|blocked|settled/i);
 

@@ -339,7 +339,8 @@ test("pi-factory add manages an unmanaged factory, persists membership, requires
 	const afterAddText = runCli(["status"], env);
 	assert.equal(afterAddText.status, 0);
 	assert.match(afterAddText.stdout, /Daemon:\s*running/i);
-	assert.match(afterAddText.stdout, /cmd-factory.*v1.*managed/);
+	assert.match(afterAddText.stdout, /cmd-factory v1 +idle$/m);
+	assert.doesNotMatch(afterAddText.stdout, /unmanaged/);
 
 	// Verify durable daemon membership row in SQLite.
 	const db = new DatabaseSync(statePath, { readOnly: true });
@@ -378,7 +379,7 @@ test("pi-factory add preserves a stopped factory and refuses a live Pi manager",
 	};
 	assert.equal(statusJson.factory.management, "managed");
 	assert.equal(statusJson.factory.stopped, true);
-	assert.match(runCli(["status"], stoppedSetup.env).stdout, /managed \[stopped\]/);
+	assert.match(runCli(["status"], stoppedSetup.env).stdout, /cmd-factory v1 +blocked · stopped$/m);
 
 	// Separate live process claims management of a second factory.
 	const liveFactory = stoppedSetup.ops({ action: "publish", name: "live-managed", draft: commandDraft(stoppedSetup.f.cwd), sessionModel });
@@ -2078,9 +2079,9 @@ while time.monotonic() < deadline:
         if not chunk:
             break
         out.extend(chunk)
-        if b"\x1b[2J\x1b[H" in out and time.monotonic() + 0.5 > deadline:
+        if b"\x1b[?2026h\x1b[H" in out and time.monotonic() + 0.5 > deadline:
             pass
-        if out.count(b"\x1b[2J\x1b[H") >= 1 and len(out) > 200:
+        if out.count(b"\x1b[?2026h\x1b[H") >= 1 and len(out) > 200:
             time.sleep(0.25)
             while True:
                 r2, _, _ = select.select([fd], [], [], 0.05)
@@ -2394,15 +2395,15 @@ test("exhausted command review loop shows needs you with printed respond command
 
 	// 1. status list & detail show needs you with no uncertain / DAMAGED EVIDENCE wording.
 	const listText = runCli(["status"], env).stdout;
-	assert.match(listText, /exhaust-cmd-cli.*\[needs you\]/);
+	assert.match(listText, /exhaust-cmd-cli.*needs you/);
 	assert.doesNotMatch(listText, /exhaust-cmd-cli.*uncertain/i);
 	assert.doesNotMatch(listText, /DAMAGED EVIDENCE/i);
 
 	const detailText = runCli(["status", "exhaust-cmd-cli"], env).stdout;
-	assert.match(detailText, /State:\s+running \[needs you\]/);
-	assert.doesNotMatch(detailText, /\[uncertain\]|DAMAGED EVIDENCE/i);
-	assert.match(detailText, /verify needs you:.*— respond: (pi-factory respond [^\s]+ [^\s]+)/);
-	const match = detailText.match(/respond:\s+(pi-factory respond\s+(\S+)\s+(\S+))/);
+	assert.match(detailText, /NEEDS YOU · RUNNING/);
+	assert.doesNotMatch(detailText, /\buncertain\b|DAMAGED EVIDENCE/i);
+	assert.match(detailText, /verify needs you:/);
+	const match = detailText.match(/Respond:\s+(pi-factory respond\s+(\S+)\s+(\S+))/);
 	assert.ok(match, `expected respond command in detail:\n${detailText}`);
 	const printedCommand = match[1]!;
 	assert.equal(match[2], published.factory_id);
@@ -2414,8 +2415,8 @@ test("exhausted command review loop shows needs you with printed respond command
 
 	// 3. After answering, status still shows needs you, says why and where to look, and prints no respond command.
 	const afterText = runCli(["status", "exhaust-cmd-cli"], env).stdout;
-	assert.match(afterText, /State:\s+running \[needs you\]/);
-	assert.doesNotMatch(afterText, /\[uncertain\]|DAMAGED EVIDENCE/i);
+	assert.match(afterText, /NEEDS YOU · RUNNING/);
+	assert.doesNotMatch(afterText, /\buncertain\b|DAMAGED EVIDENCE/i);
 	assert.doesNotMatch(afterText, /\bpi-factory respond\b/i);
 	assert.match(afterText, /verify needs you:.*exhausted its revision limit.*\(no pending request\)\. Look in \/factory requests/i);
 
@@ -2573,7 +2574,7 @@ test("fake hc preflight failure reports bounded scrubbed advance error in status
 	const listText = runCli(["status"], env);
 	assert.equal(listText.status, 0, `status stderr: ${listText.stderr}`);
 	assert.match(listText.stdout, /Launch could not start: err-fac .*fake-hc-preflight-boom/);
-	assert.match(listText.stdout, /^err-fac\b.*\[launch could not start\]/m);
+	assert.match(listText.stdout, /^! err-fac\b.*\[launch could not start\]/m);
 	assert.equal(listText.stdout.includes(secret), false);
 	assert.equal(listText.stdout.includes(leakedPath), false);
 	assert.equal(listText.stdout.includes("\x1b"), false);
@@ -2592,7 +2593,7 @@ test("fake hc preflight failure reports bounded scrubbed advance error in status
 	const monitorList = captureMonitorFrame(["monitor"], env, 120, 36);
 	assert.match(monitorList, /Launch could not start: err-fac/, `monitor list missing header:\n${monitorList}`);
 	assert.match(monitorList, /fake-hc-preflight-boom/, `monitor list missing cause:\n${monitorList}`);
-	assert.match(monitorList, /^err-fac\b.*\[launch could not start\]/m, `monitor list missing marker:\n${monitorList}`);
+	assert.match(monitorList, /^! err-fac\b.*\[launch could not start\]/m, `monitor list missing marker:\n${monitorList}`);
 	assert.equal(monitorList.includes(secret), false);
 	assert.equal(monitorList.includes(leakedPath), false);
 
@@ -2603,9 +2604,9 @@ test("fake hc preflight failure reports bounded scrubbed advance error in status
 	assert.equal(monitorDetail.includes(leakedPath), false);
 
 	// 4. Shown only for err-fac, never for ok-fac.
-	assert.doesNotMatch(listText.stdout, /^ok-fac\b.*\[launch could not start\]/m);
+	assert.doesNotMatch(listText.stdout, /ok-fac\b.*\[launch could not start\]/);
 	assert.doesNotMatch(listText.stdout, /Launch could not start: ok-fac/);
-	assert.doesNotMatch(monitorList, /^ok-fac\b.*\[launch could not start\]/m);
+	assert.doesNotMatch(monitorList, /ok-fac\b.*\[launch could not start\]/);
 	assert.doesNotMatch(monitorList, /Launch could not start: ok-fac/);
 	const okDetailJsonRes = runCli(["status", "ok-fac", "--json"], env);
 	assert.equal(okDetailJsonRes.status, 0);
@@ -2742,7 +2743,7 @@ test("running-run advance error uses neutral wording and phase=advance in status
 
 	const listText = runCli(["status"], env).stdout;
 	assert.match(listText, /Automatic advance failed: run-fac .*ENOENT/i);
-	assert.match(listText, /^run-fac\b.*\[advance failed\]/m);
+	assert.match(listText, /^! run-fac\b.*\[advance failed\]/m);
 	assert.doesNotMatch(listText, /Launch could not start|\[launch could not start\]/);
 
 	const detailText = runCli(["status", "run-fac"], env).stdout;
@@ -2751,7 +2752,7 @@ test("running-run advance error uses neutral wording and phase=advance in status
 
 	const monitorList = captureMonitorFrame(["monitor"], env, 120, 36);
 	assert.match(monitorList, /Automatic advance failed: run-fac/);
-	assert.match(monitorList, /^run-fac\b.*\[advance failed\]/m);
+	assert.match(monitorList, /^! run-fac\b.*\[advance failed\]/m);
 	assert.doesNotMatch(monitorList, /Launch could not start|\[launch could not start\]/);
 
 	const monitorDetail = captureMonitorFrame(["monitor", "run-fac"], env, 80, 24);
