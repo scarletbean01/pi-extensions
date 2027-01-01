@@ -1,7 +1,6 @@
 import { renderGraphWithLines } from "../bootstrap/graph-view.ts";
-import { isInputFinal } from "../bootstrap/factory-records.ts";
 import type { DaemonAdvanceErrorPhase, DaemonStatusInfo } from "./daemon.ts";
-import { formatQueueTable } from "./queue.ts";
+import { formatQueueSection } from "./queue.ts";
 import {
 	advanceErrorPhasesByFactoryId,
 	CLEAR_SAFETY_REMINDER,
@@ -111,6 +110,9 @@ function daemonRow(daemon: DaemonStatusInfo): Row {
 
 function lastRunRow(detail: StatusDetailResult, verbose: boolean): Row {
 	const value = detail.last_run;
+	if (!value && detail.state === "running") {
+		return { text: "Last run: none finished yet", tone: "dim" };
+	}
 	const text = formatLastRunLine(value && value.state !== "unknown" && !verbose ? { ...value, reference: shortId(value.reference) } : value);
 	const word = /^Last run: ([A-Z_]+)/u.exec(text)?.[1];
 	return word ? { text, marks: [[word, outcomeTone(word)]] } : { text, tone: "dim" };
@@ -237,32 +239,29 @@ function failureHint(detail: StatusDetailResult, items: StatusAttentionItem[]): 
 	return `More: /factory receipt ${detail.factory.factory_id} ${ref} in Pi, or pi-factory viewer`;
 }
 
-function waitingNote(detail: StatusDetailResult, waiting: number): string {
-	const head = detail.queue!.head_status;
-	if (head.eligible) return "next input is ready to launch";
-	const kind = head.blocking_kind;
-	if (!kind || kind === "empty") return "";
-	if (kind === "factory_held") return waiting > 0 ? "waiting for this run to finish" : "";
-	if (waiting === 0) return "";
-	if (kind === "checkout_held") return "checkout is in use by another factory";
-	if (kind === "stopped") return "launches are paused until resume";
-	return `blocked (${kind})`;
-}
-
-function queueRows(detail: StatusDetailResult, verbose: boolean): Row[] {
+function queueRows(detail: StatusDetailResult, verbose: boolean, width: number): Array<{ row: Row; priority: number }> {
 	const queue = detail.queue;
-	if (!queue) return [{ text: "Queue: unavailable", tone: "warning" }];
-	if (verbose) return ["Queue:", ...formatQueueTable(queue).split("\n")].map(text => ({ text }));
-	const waiting = queue.inputs.filter(row => !isInputFinal(row) && row.disposition !== "running");
-	const note = waitingNote(detail, waiting.length);
-	const count = waiting.length === 0 ? "nothing waiting" : `${waiting.length} waiting`;
-	const rows: Row[] = [{
-		text: `Queue: ${count} (room ${queue.capacity.queue_used}/${queue.capacity.queue_limit})${note ? ` · ${note}` : ""}`,
-		marks: [["Queue:", "bold"]],
-	}];
-	for (const row of waiting.slice(0, 3)) rows.push({ text: `  #${row.queue_position} ${clean(shortId(row.reference))}`, tone: "dim" });
-	if (waiting.length > 3) rows.push({ text: `  +${waiting.length - 3} more waiting`, tone: "dim" });
-	return rows;
+	if (!queue) return [{ row: { text: "Queue: unavailable", tone: "warning" }, priority: 5 }];
+	const section = formatQueueSection(queue, {
+		width,
+		maxWaiting: verbose ? Infinity : 3,
+		includeClosed: false,
+		showFactoryHeader: false,
+		shortRef: verbose ? undefined : shortId,
+	});
+	const out: Array<{ row: Row; priority: number }> = [
+		{ row: { text: section.heading, marks: [["Queue", "bold"]] }, priority: 5 },
+	];
+	for (const [idx, line] of section.tableLines.entries()) {
+		out.push({
+			row: { text: line, ...(idx === 0 ? { tone: "dim" as Tone } : {}), raw: true },
+			priority: idx === 0 ? 12 : 12,
+		});
+	}
+	if (section.moreLine) out.push({ row: { text: section.moreLine, tone: "dim" }, priority: 12 });
+	// Keep the Slots: holder line alongside the queue heading when monitor height is short.
+	out.push({ row: { text: `  ${section.slotsLine}`, tone: "dim" }, priority: 5 });
+	return out;
 }
 
 function graphBlock(detail: StatusDetailResult, options: Required<Pick<ViewOptions, "width" | "color" | "verbose">>): Row[] {
@@ -595,7 +594,10 @@ function detailSections(detail: StatusDetailResult, options: Required<Pick<ViewO
 	if (held.row) add([held.row], 14);
 	section();
 
-	for (const [index, row] of queueRows(detail, verbose).entries()) add([row], index === 0 ? 5 : 12);
+	for (const entry of queueRows(detail, verbose, options.width)) {
+		if (entry.priority === 5) add([entry.row], 5, 1, false);
+		else add([entry.row], entry.priority, 0, false);
+	}
 	section();
 
 	const later = items.filter(item => !isActNow(item));

@@ -6,10 +6,10 @@ Spec: `../spec.md` (stories 8-10, 13, 45, 46)
 
 **Blocked by:** 01 (Discard an input by what you see)
 
-**Status:** ready-for-agent
+**Status:** done on feat/factory-command-ids
 
-- [ ] Every input form accepted by `discard` works with `retry`, with the same ambiguity and no-match behaviour
-- [ ] Without an attempt ID, on screen, the latest retryable attempt is used and named in the confirmation
-- [ ] With `--yes`, the exact input and the attempt ID are both required
-- [ ] An input with nothing to retry says why
-- [ ] Help text and the operating guide are updated
+- [x] Every input form accepted by `discard` works with `retry`, with the same ambiguity and no-match behaviour
+- [x] Without an attempt ID, on screen, the latest retryable attempt is used and named in the confirmation
+- [x] With `--yes`, the exact input and the attempt ID are both required
+- [x] An input with nothing to retry says why
+- [x] Help text and the operating guide are updated

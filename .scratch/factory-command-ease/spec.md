@@ -1,6 +1,6 @@
 # Pick inputs without copying IDs, and read the queue at a glance
 
-Status: ready-for-agent. Prepared 2027-01-01 from a research note (beside this file), a grill-with-docs session and the queue section of the "CLI Status Output Explorer" prototype (v3, layout A, "Refined & Scannable"). Vocabulary follows `GLOSSARY.md` (**Software factory**, **Factory input**, **Submission reference**, **Queue number**, **Factory daemon**, **Launch attempt**, **Restart**, **Capacity hold**, **Operator clearance**, **Direction request**, **Stopped factory**). One term was added, **Queue number**. ADR 0021 still holds and no new ADR is needed.
+Status: done on feat/factory-command-ids (tickets 01–07 implemented and checked off). Prepared 2027-01-01 from a research note (beside this file), a grill-with-docs session and the queue section of the "CLI Status Output Explorer" prototype (v3, layout A, "Refined & Scannable"). Vocabulary follows `GLOSSARY.md` (**Software factory**, **Factory input**, **Submission reference**, **Queue number**, **Factory daemon**, **Launch attempt**, **Restart**, **Capacity hold**, **Operator clearance**, **Direction request**, **Stopped factory**). One term was added, **Queue number**. ADR 0021 still holds and no new ADR is needed.
 
 ## Problem Statement
 

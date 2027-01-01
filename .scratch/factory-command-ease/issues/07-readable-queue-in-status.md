@@ -14,16 +14,16 @@ Queue (1 active · 1/32 queued)
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done on feat/factory-command-ids
 
-- [ ] The default view and `--verbose` use this table; the default shows at most three waiting inputs plus a "more waiting" line
-- [ ] Finished and discarded inputs are left out and counted; `/factory queue --all` still lists them
-- [ ] The holder line says when slots are open, when the factory is stopped and when another factory has the checkout
-- [ ] Pending restarts and failed launches stay marked in the state column; an empty queue is one line
-- [ ] The repeated factory header and the `Head:` and `Capacity:` lines are gone from `status`
-- [ ] A narrow terminal drops the time column, then the run column, then shortens the brief
-- [ ] `monitor` keeps the queue heading and holder line when height is short
-- [ ] Every state is written in words; existing symbol and colour conventions stay
-- [ ] Briefs are cleaned of Markdown marks and control characters here, in the chooser and in the `discard` confirmation
-- [ ] `Last run` says none has finished yet while the first run is going
-- [ ] `status --json` is unchanged
+- [x] The default view and `--verbose` use this table; the default shows at most three waiting inputs plus a "more waiting" line
+- [x] Finished and discarded inputs are left out and counted; `/factory queue --all` still lists them
+- [x] The holder line says when slots are open, when the factory is stopped and when another factory has the checkout
+- [x] Pending restarts and failed launches stay marked in the state column; an empty queue is one line
+- [x] The repeated factory header and the `Head:` and `Capacity:` lines are gone from `status`
+- [x] A narrow terminal drops the time column, then the run column, then shortens the brief
+- [x] `monitor` keeps the queue heading and holder line when height is short
+- [x] Every state is written in words; existing symbol and colour conventions stay
+- [x] Briefs are cleaned of Markdown marks and control characters here, in the chooser and in the `discard` confirmation
+- [x] `Last run` says none has finished yet while the first run is going
+- [x] `status --json` is unchanged

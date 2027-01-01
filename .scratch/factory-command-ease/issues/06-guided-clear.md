@@ -6,11 +6,11 @@ Spec: `../spec.md` (stories 39-44)
 
 **Blocked by:** 03 (Arrow-key chooser for discard)
 
-**Status:** ready-for-agent
+**Status:** done on feat/factory-command-ids
 
-- [ ] An ineligible hold is refused before any prompt, also when flags are given, with the reason for each held factory
-- [ ] In a terminal only the missing values are asked for, with no default text
-- [ ] Anything other than the factory name at the acknowledgement changes nothing
-- [ ] Without a terminal every flag is still required, and `--yes` alone never clears
-- [ ] The existing recheck of authority and eligibility after confirmation still applies
-- [ ] Help text and the settlement documentation are updated
+- [x] An ineligible hold is refused before any prompt, also when flags are given, with the reason for each held factory
+- [x] In a terminal only the missing values are asked for, with no default text
+- [x] Anything other than the factory name at the acknowledgement changes nothing
+- [x] Without a terminal every flag is still required, and `--yes` alone never clears
+- [x] The existing recheck of authority and eligibility after confirmation still applies
+- [x] Help text and the settlement documentation are updated

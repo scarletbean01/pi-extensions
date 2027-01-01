@@ -271,6 +271,8 @@ export { resolveFactoryStatePath };
 export function stripTerminalControl(value: string): string {
 	return value
 		.toWellFormed()
+		.replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "")
+		.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
 		.replace(/[\r\n\t\u2028\u2029]+/g, " ")
 		.replace(/[\x00-\x1f\x7f-\x9f]/g, "")
 		.replace(/[\u202a-\u202e\u2066-\u2069\p{Cf}]/gu, "")

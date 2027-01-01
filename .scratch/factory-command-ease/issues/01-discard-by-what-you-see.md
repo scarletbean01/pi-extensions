@@ -6,14 +6,14 @@ Spec: `../spec.md` (stories 1-7, 10-12, 14, 15, 37, 38, 45-47)
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done on feat/factory-command-ids
 
-- [ ] Each accepted form discards the intended input after confirmation, in `pi-factory` and in `/factory`
-- [ ] An exact input ID or reference wins; otherwise fewer than eight digits are a queue number; otherwise the text is a start of an input ID or reference
-- [ ] A form matching several inputs lists them and changes nothing; one matching none says which forms are accepted
-- [ ] With `--yes`, only a full input ID or full reference is accepted
-- [ ] The input shown in the confirmation is the one acted on, and changed facts are still re-confirmed
-- [ ] The confirmation shows the permanent queue number, labelled as such, and the start of the brief
-- [ ] The `submit` receipt says "Queue number"; JSON field names and exit codes are unchanged
-- [ ] Help text and the operating guide describe the forms
-- [ ] A daemon still running the previous version produces the "restart the daemon" message
+- [x] Each accepted form discards the intended input after confirmation, in `pi-factory` and in `/factory`
+- [x] An exact input ID or reference wins; otherwise fewer than eight digits are a queue number; otherwise the text is a start of an input ID or reference
+- [x] A form matching several inputs lists them and changes nothing; one matching none says which forms are accepted
+- [x] With `--yes`, only a full input ID or full reference is accepted
+- [x] The input shown in the confirmation is the one acted on, and changed facts are still re-confirmed
+- [x] The confirmation shows the permanent queue number, labelled as such, and the start of the brief
+- [x] The `submit` receipt says "Queue number"; JSON field names and exit codes are unchanged
+- [x] Help text and the operating guide describe the forms
+- [x] A daemon still running the previous version produces the "restart the daemon" message

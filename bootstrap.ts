@@ -40,7 +40,28 @@ import {
 	type FactoryCommandMessage,
 } from "./factory/daemon.ts";
 import { sanitizeOperatorText } from "./factory/viewer/sanitize.ts";
-import { buildQueueView, classifyHeldSettlement, formatDiscardFactoryChoice, formatQueueTable, formatRemovableInputChoice, listRemovableInputs, type DiscardChoices, type DiscardFactoryChoice, type RemovableInputEntry } from "./factory/queue.ts";
+import {
+	buildQueueView,
+	classifyHeldSettlement,
+	formatDiscardFactoryChoice,
+	formatQueueTable,
+	formatRemovableInputChoice,
+	listRemovableInputs,
+	resolveInputTarget,
+	sanitizeBriefPreview,
+	type ClearChoices,
+	type ClearIneligibleHold,
+	type DiscardChoices,
+	type DiscardFactoryChoice,
+	type FactoryChoiceItem,
+	type FactoryChoices,
+	type RemovableInputEntry,
+	type RespondChoices,
+	type RespondRequestChoice,
+	type RetryChoiceEntry,
+	type RetryChoices,
+	type RetryFactoryChoice,
+} from "./factory/queue.ts";
 import { classifyRunAttentionForDaemon, createDaemonRunLogStore, planDaemonRunLogLines, type DaemonRunLogStore } from "./factory/daemon-run-log.ts";
 import { createFactoryQueueScheduler, type WatcherState } from "./factory/scheduler.ts";
 import { assertRunnable, removeRunMarker, RUN_MANAGER_ENV, writeRunMarker } from "./factory/run-manager.ts";
@@ -1042,6 +1063,37 @@ export default function (pi: ExtensionAPI) {
 			return result;
 		}
 		if (action === "add") {
+			if (options.controlRequest && rest.length === 0) {
+				if (inAgentSession()) throw new Error("Factory management cannot run from a Bootstrap worker session");
+				const authority = ensureAuthority(ctx);
+				const factories: FactoryChoiceItem[] = [];
+				for (const item of factory({ action: "list" })) {
+					if (item.deleted) continue;
+					try {
+						const view = factory({ action: "inspect", factory_id: item.factory_id });
+						if (view.factory.management === "managed") {
+							const conflict = inspectAddManagerConflict(factoryStore, item.factory_id, authority);
+							if (!conflict || conflict.kind !== "dead") continue;
+							factories.push({
+								factory_id: item.factory_id,
+								factory_name: view.factory.name,
+								detail: `dead manager (PID ${conflict.pid})${view.capacity.queue_used > 0 ? `, ${view.capacity.queue_used} queued` : ""}`,
+							});
+						} else {
+							factories.push({
+								factory_id: item.factory_id,
+								factory_name: view.factory.name,
+								detail: `unmanaged${view.stopped ? ", stopped" : ""}${view.capacity.queue_used > 0 ? `, ${view.capacity.queue_used} queued` : ""}`,
+							});
+						}
+					} catch { /* skip unreadable */ }
+				}
+				const payload: FactoryChoices = {
+					factories,
+					empty_message: "No unmanaged factories available to add to the daemon.",
+				};
+				return payload;
+			}
 			if (rest.length !== 1) throw new Error("Usage: /factory add <factory>");
 			if (inAgentSession()) throw new Error("Factory management cannot run from a Bootstrap worker session");
 			const { factoryId, factoryName } = resolveFactoryTarget(rest[0]);
@@ -1088,6 +1140,28 @@ export default function (pi: ExtensionAPI) {
 			return added;
 		}
 		if (action === "remove") {
+			if (options.controlRequest && rest.length === 0) {
+				if (inAgentSession()) throw new Error("Factory management cannot run from a Bootstrap worker session");
+				const authority = ensureAuthority(ctx);
+				const factories: FactoryChoiceItem[] = [];
+				for (const item of factory({ action: "list" })) {
+					if (item.deleted) continue;
+					try {
+						assertDaemonManagesFactory(item.factory_id, item.name, authority, "remove");
+						const view = factory({ action: "inspect", factory_id: item.factory_id });
+						factories.push({
+							factory_id: item.factory_id,
+							factory_name: view.factory.name,
+							detail: `${view.stopped ? "stopped" : "active"}${view.capacity.queue_used > 0 ? `, ${view.capacity.queue_used} queued` : ""}`,
+						});
+					} catch { /* not managed by this daemon */ }
+				}
+				const payload: FactoryChoices = {
+					factories,
+					empty_message: "No daemon-managed factories available to remove.",
+				};
+				return payload;
+			}
 			if (rest.length !== 1) throw new Error("Usage: /factory remove <factory>");
 			if (inAgentSession()) throw new Error("Factory management cannot run from a Bootstrap worker session");
 			const { factoryId, factoryName } = resolveFactoryTarget(rest[0]);
@@ -1812,6 +1886,29 @@ export default function (pi: ExtensionAPI) {
 					return restored;
 				}
 				if (action === "resume") {
+					if (options.controlRequest && rest.length === 0) {
+						if (inAgentSession()) throw new Error("Factory management cannot run from a Bootstrap worker session");
+						const authority = ensureAuthority(ctx);
+						const factories: FactoryChoiceItem[] = [];
+						for (const item of factory({ action: "list" })) {
+							if (item.deleted) continue;
+							try {
+								assertDaemonManagesFactory(item.factory_id, item.name, authority, "resume");
+								const view = factory({ action: "inspect", factory_id: item.factory_id });
+								if (view.stopped !== true) continue;
+								factories.push({
+									factory_id: item.factory_id,
+									factory_name: view.factory.name,
+									detail: `stopped${view.capacity.queue_used > 0 ? `, ${view.capacity.queue_used} queued` : ""}`,
+								});
+							} catch { /* not managed by this daemon */ }
+						}
+						const payload: FactoryChoices = {
+							factories,
+							empty_message: "No stopped daemon-managed factories to resume.",
+						};
+						return payload;
+					}
 					if (rest.length !== 1) throw new Error("Usage: /factory resume <factory>");
 					if (inAgentSession()) throw new Error("Factory management cannot run from a Bootstrap worker session");
 					if (!ctx.hasUI) throw new Error("Factory resume requires an interactive Pi session with a UI; use /factory resume <factory> interactively");
@@ -1845,6 +1942,29 @@ export default function (pi: ExtensionAPI) {
 					return result;
 				}
 				if (action === "stop") {
+					if (options.controlRequest && rest.length === 0) {
+						if (inAgentSession()) throw new Error("Factory management cannot run from a Bootstrap worker session");
+						const authority = ensureAuthority(ctx);
+						const factories: FactoryChoiceItem[] = [];
+						for (const item of factory({ action: "list" })) {
+							if (item.deleted) continue;
+							try {
+								assertDaemonManagesFactory(item.factory_id, item.name, authority, "stop");
+								const view = factory({ action: "inspect", factory_id: item.factory_id });
+								if (view.stopped === true) continue;
+								factories.push({
+									factory_id: item.factory_id,
+									factory_name: view.factory.name,
+									detail: `active${view.capacity.queue_used > 0 ? `, ${view.capacity.queue_used} queued` : ""}`,
+								});
+							} catch { /* not managed by this daemon */ }
+						}
+						const payload: FactoryChoices = {
+							factories,
+							empty_message: "No running daemon-managed factories to stop.",
+						};
+						return payload;
+					}
 					const { factoryId, factoryName, capturedBinding, authority } = beginManagerCommand(ctx, rest, { usage: "/factory stop <factory>", args: 1, subject: "stop", needsUi: true });
 					assertDaemonManagesFactory(factoryId, factoryName, authority, "stop");
 					const view = factory({ action: "inspect", factory_id: factoryId });
@@ -1862,18 +1982,20 @@ export default function (pi: ExtensionAPI) {
 						inputId: string,
 						capturedBinding: SessionBinding,
 						authority: ManagerAuthority,
+						briefPreview?: string,
 					) => {
+						const briefSuffix = briefPreview !== undefined ? `, brief: ${briefPreview || "(empty brief)"}` : "";
 						const result = await factory({ action: "discard", factory_id: factoryId, input_id: inputId, authority, assertAuthority: () => assertLiveAuthority(ctx, authority, capturedBinding), confirm: async target => {
 							assertLiveAuthority(ctx, authority, capturedBinding);
 							if (target.discard_kind === "pending_restart" && target.pending_restart) {
 								const r = target.pending_restart;
-								return ctx.ui.confirm("Call off pending factory restart?", `Factory ${factoryName} (${target.factory_id}), input ${target.input_id}, reference ${target.reference}, pending restart ${r.restart_seq}/${r.max_restarts} (${r.remaining_restarts} remaining, trigger: ${r.trigger}, reason: ${r.reason}), bound ${target.bound_version}. ${target.consequences}`);
+								return ctx.ui.confirm("Call off pending factory restart?", `Factory ${factoryName} (${target.factory_id}), input ${target.input_id}, reference ${target.reference}, queue number ${target.queue_number}${briefSuffix}, pending restart ${r.restart_seq}/${r.max_restarts} (${r.remaining_restarts} remaining, trigger: ${r.trigger}, reason: ${r.reason}), bound ${target.bound_version}. ${target.consequences}`);
 							}
 							if (target.discard_kind === "failed_launch" && target.failed_attempt) {
 								const a = target.failed_attempt;
-								return ctx.ui.confirm("Discard failed factory launch?", `Factory ${factoryName} (${target.factory_id}), input ${target.input_id}, reference ${target.reference}, failed launch ${a.task_id} (attempt ${a.attempt_id}${a.cause ? `, cause: ${a.cause}` : ""}), bound ${target.bound_version}. ${target.consequences}`);
+								return ctx.ui.confirm("Discard failed factory launch?", `Factory ${factoryName} (${target.factory_id}), input ${target.input_id}, reference ${target.reference}, queue number ${target.queue_number}${briefSuffix}, failed launch ${a.task_id} (attempt ${a.attempt_id}${a.cause ? `, cause: ${a.cause}` : ""}), bound ${target.bound_version}. ${target.consequences}`);
 							}
-							return ctx.ui.confirm("Discard unstarted factory input?", `Factory ${factoryName} (${target.factory_id}), input ${target.input_id}, reference ${target.reference}, ${target.queue_position_kind === "waiting" ? "queue position" : "acceptance ordinal (waiting position unavailable)"} ${target.queue_position}, bound ${target.bound_version}. ${target.consequences}`);
+							return ctx.ui.confirm("Discard unstarted factory input?", `Factory ${factoryName} (${target.factory_id}), input ${target.input_id}, reference ${target.reference}, queue number ${target.queue_number}${briefSuffix}, bound ${target.bound_version}. ${target.consequences}`);
 						} });
 						ctx.ui.notify(result ? JSON.stringify(result, null, 2) : "Discard cancelled; nothing changed", "info");
 						return result ?? { discarded: false };
@@ -1993,11 +2115,19 @@ export default function (pi: ExtensionAPI) {
 					};
 					if (rest.length === 2) {
 						const { factoryId, factoryName, capturedBinding, authority } = beginManagerCommand(ctx, rest, { usage: "/factory discard [factory [input-id]]", args: [1, 2], subject: "discard", needsUi: true });
-						const inputId = validateFactoryToken(rest[1], "input_id");
+						const rawInput = validateFactoryToken(rest[1], "input");
+						if (control) assertDaemonManagesFactory(factoryId, factoryName, authority, "discard");
+						const currentView = factory({ action: "inspect", factory_id: factoryId });
+						const resolved = resolveInputTarget(currentView.queue, rawInput, {
+							exact: control?.answers?.require_exact_input === true,
+							verb: "discard",
+						});
+						if (!resolved.ok) throw new Error(resolved.error);
+						const inputId = resolved.match.input_id;
+						const briefPreview = sanitizeBriefPreview(resolved.match.brief);
+						const entry = listRemovableInputs(currentView).find(item => item.input_id === inputId);
+						const running = entry?.kind === "running_input" ? entry : undefined;
 						if (control) {
-							assertDaemonManagesFactory(factoryId, factoryName, authority, "discard");
-							const entry = listRemovableInputs(factory({ action: "inspect", factory_id: factoryId })).find(item => item.input_id === inputId);
-							const running = entry?.kind === "running_input" ? entry : undefined;
 							const pickedAttemptId = controlText(control, "picked_attempt_id");
 							if (pickedAttemptId !== undefined && running?.attempt_id !== pickedAttemptId) {
 								throw new Error(`The picked run for input ${inputId} is no longer running; nothing changed. Run pi-factory discard again.`);
@@ -2005,8 +2135,10 @@ export default function (pi: ExtensionAPI) {
 							if (running && control.answers?.picked_discard !== true) {
 								return await runCancelFromDiscard(factoryId, factoryName, running, capturedBinding, authority);
 							}
+						} else if (running) {
+							return await runCancelFromDiscard(factoryId, factoryName, running, capturedBinding, authority);
 						}
-						return await runDiscardInput(factoryId, factoryName, inputId, capturedBinding, authority);
+						return await runDiscardInput(factoryId, factoryName, inputId, capturedBinding, authority, briefPreview);
 					}
 					if (inAgentSession()) throw new Error("Factory discard cannot run from a Bootstrap worker session");
 					if (!ctx.hasUI) throw new Error("Factory discard requires an interactive Pi session with a UI");
@@ -2103,7 +2235,7 @@ export default function (pi: ExtensionAPI) {
 					}
 					assertLiveAuthority(ctx, authority, capturedBinding);
 					if (entry.discardable) {
-						return await runDiscardInput(factoryId, factoryName, entry.input_id, capturedBinding, authority);
+						return await runDiscardInput(factoryId, factoryName, entry.input_id, capturedBinding, authority, entry.brief_preview);
 					}
 					return await runCancelFromDiscard(factoryId, factoryName, entry, capturedBinding, authority);
 				}
@@ -2173,24 +2305,115 @@ export default function (pi: ExtensionAPI) {
 					return receipt;
 				}
 				if (action === "retry") {
-					if (rest.length !== 3) throw new Error("Usage: /factory retry <factory> <input-id> <previous-attempt-id>");
+					const control = options.controlRequest;
+					if (control && rest.length <= 1) {
+						if (inAgentSession()) throw new Error("Factory launch retry cannot run from a Bootstrap worker session");
+						const authority = ensureAuthority(ctx);
+						const collectRetryable = (onlyFactoryId?: string, onlyFactoryName?: string): RetryChoices => {
+							const list = onlyFactoryId
+								? [{ factory_id: onlyFactoryId, name: onlyFactoryName! }]
+								: factory({ action: "list" }).filter(item => !item.deleted).map(item => ({ factory_id: item.factory_id, name: item.name }));
+							const factories: RetryFactoryChoice[] = [];
+							const others: string[] = [];
+							for (const item of list) {
+								try {
+									assertDaemonManagesFactory(item.factory_id, item.name, authority, "retry");
+								} catch (error) {
+									if (onlyFactoryId) throw error;
+									others.push(errorMessage(error));
+									continue;
+								}
+								let view;
+								try {
+									view = factory({ action: "inspect", factory_id: item.factory_id });
+								} catch {
+									continue;
+								}
+								const queueById = new Map(view.queue.map(q => [q.input_id, q]));
+								const eligible = view.attempts
+									.filter(att => att.retry_eligibility?.eligible === true)
+									.sort((a, b) => (b.created_at ?? "").localeCompare(a.created_at ?? ""));
+								const seenInputs = new Set<string>();
+								const entries: RetryChoiceEntry[] = [];
+								for (const att of eligible) {
+									if (seenInputs.has(att.input_id)) continue;
+									seenInputs.add(att.input_id);
+									const qItem = queueById.get(att.input_id);
+									entries.push({
+										input_id: att.input_id,
+										reference: qItem?.reference ?? att.input_id,
+										queue_position: qItem?.queue_position ?? 0,
+										brief_preview: qItem ? sanitizeBriefPreview(qItem.brief) : "",
+										attempt_id: att.attempt_id,
+										task_id: att.task_id,
+										state_label: att.retry_eligibility?.replaces_pending_restart ? "replaces pending restart" : "failed launch, not released",
+									});
+								}
+								if (entries.length > 0) {
+									factories.push({ factory_id: item.factory_id, factory_name: view.factory.name, entries });
+								}
+							}
+							if (factories.length === 0 && others.length > 0) throw new Error(others.join("\n"));
+							for (const other of others) ctx.ui.notify(other, "warning");
+							return {
+								factories,
+								empty_message: onlyFactoryId
+									? `Nothing retryable in ${onlyFactoryName} (${onlyFactoryId}).`
+									: "No retryable failed launches in any daemon-managed factory.",
+							};
+						};
+						if (rest.length === 1) {
+							const { factoryId, factoryName } = resolveFactoryTarget(rest[0]);
+							assertNotDeleted(factoryId);
+							return collectRetryable(factoryId, factoryName);
+						}
+						return collectRetryable();
+					}
+					if (rest.length < 2 || rest.length > 3) throw new Error("Usage: /factory retry <factory> <input> [previous-attempt-id]");
 					if (inAgentSession()) throw new Error("Factory launch retry cannot run from a Bootstrap worker session");
 					if (!ctx.hasUI) throw new Error("Factory launch retry requires an interactive Pi session with a UI");
 					const { factoryId, factoryName } = resolveFactoryTarget(rest[0]);
 					assertNotDeleted(factoryId);
-					const inputId = validateFactoryToken(rest[1], "input_id");
-					const previousAttemptId = validateFactoryToken(rest[2], "attempt_id");
+					const rawInput = validateFactoryToken(rest[1], "input");
+					const explicitAttemptId = rest.length === 3 ? validateFactoryToken(rest[2], "attempt_id") : undefined;
+					const exactMode = control?.answers?.require_exact_input === true;
+					if (exactMode && explicitAttemptId === undefined) {
+						throw new Error("With --yes, retry requires both the exact input and the previous attempt ID.");
+					}
 					const capturedBinding = currentBinding(ctx);
 					const authority = ensureAuthority(ctx);
 					assertDaemonManagesFactory(factoryId, factoryName, authority, "retry");
 					const before = factory({ action: "inspect", factory_id: factoryId });
-					const attempt = before.attempts.find(item => item.attempt_id === previousAttemptId && item.input_id === inputId);
+					const resolved = resolveInputTarget(before.queue, rawInput, { exact: exactMode, verb: "retry" });
+					if (!resolved.ok) throw new Error(resolved.error);
+					const matchedInput = resolved.match;
+					const inputId = matchedInput.input_id;
+					const inputAttempts = before.attempts.filter(item => item.input_id === inputId);
+					let attempt: typeof before.attempts[number] | undefined;
+					if (explicitAttemptId !== undefined) {
+						attempt = inputAttempts.find(item => item.attempt_id === explicitAttemptId);
+					} else {
+						const retryable = inputAttempts
+							.filter(item => item.retry_eligibility?.eligible === true)
+							.sort((a, b) => (b.created_at ?? "").localeCompare(a.created_at ?? ""));
+						attempt = retryable[0];
+						if (!attempt) {
+							if (inputAttempts.length === 0) {
+								throw new Error(`Nothing to retry for #${matchedInput.queue_position} ${matchedInput.reference} (${inputId}): this input has no launch attempts yet (disposition: ${matchedInput.disposition}).`);
+							}
+							const latest = [...inputAttempts].sort((a, b) => (b.created_at ?? "").localeCompare(a.created_at ?? ""))[0]!;
+							const reason = latest.retry_eligibility?.reason ?? `latest attempt ${latest.attempt_id} is ${latest.state}`;
+							throw new Error(`Nothing to retry for #${matchedInput.queue_position} ${matchedInput.reference} (${inputId}): ${reason}`);
+						}
+					}
 					if (!attempt?.retry_eligibility?.eligible) throw new Error(attempt?.retry_eligibility?.reason ?? "Exact attempt is not eligible for retry");
+					const previousAttemptId = attempt.attempt_id;
 					const target = factory({ action: "publication_target", factory_id: factoryId });
 					const replaceNote = attempt.retry_eligibility.replaces_pending_restart
 						? " This replaces the unreadable pending restart (marked discarded; it still counts toward max_restarts) and launches with an unavailable-report notice."
 						: "";
-					const confirmed = await ctx.ui.confirm("Retry proven unreleased launch?", `Factory ${target.name} (${factoryId}), input ${inputId}, prior attempt ${previousAttemptId}. This keeps the same accepted brief, bound version and FIFO position; it creates a new attempt and request. Both holds are transferred atomically. Only durable proof of non-release is retryable.${replaceNote}`);
+					const briefPreview = sanitizeBriefPreview(matchedInput.brief);
+					const confirmed = await ctx.ui.confirm("Retry proven unreleased launch?", `Factory ${target.name} (${factoryId}), queue number ${matchedInput.queue_position}, reference ${matchedInput.reference}, input ${inputId}, brief: ${briefPreview || "(empty brief)"}, prior attempt ${previousAttemptId}. This keeps the same accepted brief, bound version and FIFO position; it creates a new attempt and request. Both holds are transferred atomically. Only durable proof of non-release is retryable.${replaceNote}`);
 					if (!confirmed) return;
 					assertLiveAuthority(ctx, authority, capturedBinding);
 					const after = factory({ action: "inspect", factory_id: factoryId });
@@ -2212,6 +2435,30 @@ export default function (pi: ExtensionAPI) {
 					return retryPayload;
 				}
 				if (action === "cancel") {
+					if (options.controlRequest && rest.length === 0) {
+						if (inAgentSession()) throw new Error("Factory cancellation cannot run from a Bootstrap worker session");
+						const authority = ensureAuthority(ctx);
+						const factories: FactoryChoiceItem[] = [];
+						for (const item of factory({ action: "list" })) {
+							if (item.deleted) continue;
+							try {
+								assertDaemonManagesFactory(item.factory_id, item.name, authority, "cancel");
+								const view = factory({ action: "inspect", factory_id: item.factory_id });
+								const held = heldReleasedAttempt(view);
+								if (!held) continue;
+								factories.push({
+									factory_id: item.factory_id,
+									factory_name: view.factory.name,
+									detail: `running ${held.task_id.length > 9 ? `…${held.task_id.slice(-8)}` : held.task_id}`,
+								});
+							} catch { /* not managed by this daemon */ }
+						}
+						const payload: FactoryChoices = {
+							factories,
+							empty_message: "No daemon-managed factories have a running input to cancel.",
+						};
+						return payload;
+					}
 					const { factoryId, factoryName, capturedBinding, authority } = beginManagerCommand(ctx, rest, { usage: "/factory cancel <factory>", args: 1, subject: "cancellation", needsUi: true });
 					assertDaemonManagesFactory(factoryId, factoryName, authority, "cancel");
 					const view = factory({ action: "inspect", factory_id: factoryId });
@@ -2226,6 +2473,52 @@ export default function (pi: ExtensionAPI) {
 					return result;
 				}
 				if (action === "clear") {
+					const control = options.controlRequest;
+					if (control && rest.length === 0) {
+						if (inAgentSession()) throw new Error("Factory hold clearance cannot run from a Bootstrap worker session");
+						const authority = ensureAuthority(ctx);
+						const factories: FactoryChoiceItem[] = [];
+						const ineligible: ClearIneligibleHold[] = [];
+						for (const item of factory({ action: "list" })) {
+							if (item.deleted) continue;
+							let view;
+							try {
+								view = factory({ action: "inspect", factory_id: item.factory_id });
+							} catch {
+								continue;
+							}
+							const held = heldReleasedAttempt(view);
+							if (!held) continue;
+							try {
+								assertDaemonManagesFactory(item.factory_id, item.name, authority, "clear");
+							} catch (error) {
+								ineligible.push({ factory_id: item.factory_id, factory_name: view.factory.name, reason: errorMessage(error) });
+								continue;
+							}
+							if (held.clearance_eligibility?.eligible) {
+								const shortRun = held.task_id.length > 9 ? `…${held.task_id.slice(-8)}` : held.task_id;
+								factories.push({
+									factory_id: item.factory_id,
+									factory_name: view.factory.name,
+									detail: `eligible hold on ${shortRun}`,
+								});
+							} else {
+								ineligible.push({
+									factory_id: item.factory_id,
+									factory_name: view.factory.name,
+									reason: held.clearance_eligibility?.reason ?? "Hold is not eligible for operator clearance",
+								});
+							}
+						}
+						const payload: ClearChoices = {
+							factories,
+							ineligible,
+							empty_message: ineligible.length > 0
+								? "No held factories are currently eligible for operator clearance."
+								: "No released runs hold capacity in any factory.",
+						};
+						return payload;
+					}
 					const { factoryId, factoryName, capturedBinding, authority } = beginManagerCommand(ctx, rest, { usage: "/factory clear <factory>", args: 1, subject: "hold clearance", needsUi: true });
 					const view = factory({ action: "inspect", factory_id: factoryId });
 					const held = heldReleasedAttempt(view);
@@ -2242,7 +2535,19 @@ export default function (pi: ExtensionAPI) {
 						}
 						throw new Error("No released run holds this factory's capacity");
 					}
-					const control = options.controlRequest;
+					if (!held.clearance_eligibility?.eligible) {
+						throw new Error(`Clearance refused for ${factoryName} (${factoryId}): ${held.clearance_eligibility?.reason ?? "Hold is not eligible for operator clearance"}`);
+					}
+					if (control?.answers?.check_only === true) {
+						return {
+							eligible: true,
+							factory_id: factoryId,
+							factory_name: factoryName,
+							input_id: held.input_id,
+							attempt_id: held.attempt_id,
+							task_id: held.task_id,
+						};
+					}
 					const clearance = control ? {
 						reason: requireControlText(control, "reason"),
 						evidence: requireControlText(control, "evidence"),
@@ -2580,6 +2885,58 @@ export default function (pi: ExtensionAPI) {
 					return item;
 				}
 				if (action === "respond") {
+					const control = options.controlRequest;
+					if (control && control.answers?.list_choices === true) {
+						if (inAgentSession()) throw new Error("Factory response cannot run from a Bootstrap worker session");
+						const authority = ensureAuthority(ctx);
+						const targetFilter = rest[0] !== undefined ? resolveFactoryTarget(rest[0]) : undefined;
+						if (targetFilter) assertNotDeleted(targetFilter.factoryId);
+						const reqFilter = rest[1] !== undefined ? validateFactoryToken(rest[1], "request_id") : undefined;
+						const list = targetFilter
+							? [{ factory_id: targetFilter.factoryId, name: targetFilter.factoryName }]
+							: factory({ action: "list" }).filter(item => !item.deleted).map(item => ({ factory_id: item.factory_id, name: item.name }));
+						const requests: RespondRequestChoice[] = [];
+						for (const fac of list) {
+							try {
+								assertDaemonManagesFactory(fac.factory_id, fac.name, authority, "respond");
+							} catch (error) {
+								if (targetFilter) throw error;
+								continue;
+							}
+							let facRequests;
+							try {
+								facRequests = factory({ action: "requests", factory_id: fac.factory_id });
+							} catch {
+								continue;
+							}
+							for (const item of facRequests) {
+								if (reqFilter && item.request_id !== reqFilter) continue;
+								if (item.state !== "pending" || !item.can_respond) continue;
+								requests.push({
+									factory_id: fac.factory_id,
+									factory_name: fac.name,
+									request_id: item.request_id,
+									node_id: item.node_id,
+									question: item.question,
+									reason: item.reason,
+									choices: item.choices.map(c => ({ choice_id: c.choice_id, label: c.label, ...(c.route ? { route: c.route } : {}) })),
+									...(item.recommendation ? { recommendation: { choice_id: item.recommendation.choice_id, ...(item.recommendation.rationale ? { rationale: item.recommendation.rationale } : {}) } } : {}),
+									exhaustion: Boolean(item.exhaustion),
+									can_decline: !item.exhaustion,
+								});
+							}
+						}
+						if (reqFilter && requests.length === 0) {
+							throw new Error(`No actionable pending request matched "${reqFilter}"${targetFilter ? ` in ${targetFilter.factoryName} (${targetFilter.factoryId})` : ""}.`);
+						}
+						const payload: RespondChoices = {
+							requests,
+							empty_message: targetFilter
+								? `No actionable pending Direction requests in ${targetFilter.factoryName} (${targetFilter.factoryId}).`
+								: "No actionable pending Direction requests in any daemon-managed factory.",
+						};
+						return payload;
+					}
 					const { factoryId, factoryName, capturedBinding, authority } = beginManagerCommand(ctx, rest, { usage: "/factory respond <factory> <request-id>", args: 2, subject: "response", needsUi: true });
 					const requestId = validateFactoryToken(rest[1], "request_id");
 					const item = factory({ action: "requests", factory_id: factoryId }).find(candidate => candidate.request_id === requestId);
@@ -2592,7 +2949,6 @@ export default function (pi: ExtensionAPI) {
 					const context = [`Factory: ${factoryName} (${factoryId})`, `${item.node_id} asks: ${item.question}`, `Reason: ${item.reason}`, ...(item.risk_lane ? [`Risk lane: ${formatRiskLaneSummary(item.risk_lane)}`] : []), ...(item.evidence.length ? [`Evidence: ${item.evidence.join("; ")}`] : []), ...(item.recommendation ? [`Recommendation: ${item.recommendation.choice_id}${item.recommendation.rationale ? ` (${item.recommendation.rationale})` : ""}`] : [])].join("\n");
 					const cap = item.revision;
 					const revisionWarning = cap ? `\nRevision capacity: ${cap.remaining_iterations} whole iteration(s); ${cap.loop_revisions_remaining} loop revision(s) and ${cap.run_attempts_remaining} run attempt(s) left, ${cap.attempts_per_iteration} needed per iteration. ${cap.blocked_by ? `Blocked by ${cap.blocked_by === "loop_limit" ? "the loop revision limit" : "the run attempt budget"}; rejection will not revise. ` : "Capacity is rechecked at routing. "}Plan on_exhausted: ${cap.on_exhausted}.` : "";
-					const control = options.controlRequest;
 					let picked: string | undefined;
 					if (control) {
 						const choiceId = controlText(control, "choice_id");

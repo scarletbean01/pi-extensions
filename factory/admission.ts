@@ -88,6 +88,8 @@ export type DiscardTarget = Readonly<{
 	reference: string;
 	queue_position: number;
 	queue_position_kind: "waiting" | "acceptance";
+	/** Permanent acceptance queue number (never the waiting ordinal). */
+	queue_number: number;
 	bound_version: string;
 	consequences: string;
 	discard_kind?: "queued_input" | "pending_restart" | "failed_launch";
@@ -498,6 +500,7 @@ export async function discardInput(ctx: AdmissionContext, request: DiscardInput)
 					reference: targetReceipt.reference,
 					queue_position: queuePosition,
 					queue_position_kind: positionKind,
+					queue_number: targetReceipt.queue_position,
 					bound_version: targetReceipt.bound_version,
 					discard_kind: "pending_restart" as const,
 					pending_restart: pendingView,
@@ -514,6 +517,7 @@ export async function discardInput(ctx: AdmissionContext, request: DiscardInput)
 					reference: targetReceipt.reference,
 					queue_position: queuePosition,
 					queue_position_kind: positionKind,
+					queue_number: targetReceipt.queue_position,
 					bound_version: targetReceipt.bound_version,
 					discard_kind: "failed_launch" as const,
 					failed_attempt: Object.freeze({
@@ -531,6 +535,7 @@ export async function discardInput(ctx: AdmissionContext, request: DiscardInput)
 					reference: targetReceipt.reference,
 					queue_position: queuePosition,
 					queue_position_kind: positionKind,
+					queue_number: targetReceipt.queue_position,
 					bound_version: targetReceipt.bound_version,
 					consequences: "Retain this receipt permanently and remove this unstarted input from launch eligibility; this cannot cancel a started run.",
 				});

@@ -338,7 +338,7 @@ test("pi-factory status <factory> shows queue, Run graph, and node statuses for 
 	assert.equal(detailRes.status, 0, `stderr: ${detailRes.stderr}`);
 	assert.match(detailRes.stdout, /run-ref-1/);
 	assert.match(detailRes.stdout, /run-ref-2/);
-	assert.match(detailRes.stdout, /Queue:/);
+	assert.match(detailRes.stdout, /Queue \(/);
 	assert.match(detailRes.stdout, /^Run {2}factory_run_.*\d\/2 nodes finished$/m);
 	// Box-drawing output from bootstrap/graph-view.ts renderGraph
 	assert.match(detailRes.stdout, /[┌┐└┘│─►→]/);
@@ -1204,8 +1204,7 @@ test("pi-factory status shows last run outcomes, running overlap, pending restar
 		assert.ok(res.text.includes(lastRunLine), `expected "${lastRunLine}" in:\n${res.text}`);
 		const lines = res.text.split("\n");
 		assert.ok(lines.findIndex(l => l.startsWith("Last run:")) <= 5, `Last run line should appear near the top:\n${res.text}`);
-		assert.match(res.verbose, /POS\s+REF\s+DISPOSITION\s+ATTEMPT\s+OUTCOME/);
-		assert.match(res.verbose, /\bsettled\s+settled\b/, `queue table must keep settled disposition and attempt columns:\n${res.verbose}`);
+		assert.match(res.verbose, /Queue \(0 active · 0\/32 queued · 1 closed omitted\) — empty/);
 		const row = listLine(listRes.stdout, `${name} `);
 		assert.ok(row.includes(`ended (${outcome})`), `expected ended (${outcome}) in list line: ${row}`);
 	}

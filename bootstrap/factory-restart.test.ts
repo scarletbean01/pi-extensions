@@ -2293,8 +2293,7 @@ test("fr-05: receipt lists every run and restart reason; inspect/queue/attention
 	assert.equal(view1.attention?.some(a => a.kind === "failed_run" && a.attempt_id === run1.attempt_id), false, "non-final run awaiting restart must not raise failed_run");
 
 	const queueText = formatQueueTable(buildQueueView(view1));
-	assert.match(queueText, /restart 1\/2, 2 left/);
-	assert.match(queueText, /pending restart 1\/2, 2 remaining/);
+	assert.match(queueText, /restart 1\/2/);
 
 	// Viewer queue, receipt, inspect, and attention items (no "Finished and settled." or "Failed run" beside is_final: false)
 	const vQueue = queueSnapshot(view1, fac.factory_id, "all", [f.root, f.cwd]);
@@ -2818,7 +2817,7 @@ test("fr-05 fix S5: called-off restart is marked in queue table, queue JSON, and
 	const qView = buildQueueView(view, false);
 	assert.equal(qView.inputs[0]?.restart_called_off, true);
 	const qText = formatQueueTable(qView);
-	assert.match(qText, /settled \(restart called off\)/);
+	assert.match(qText, /settled \(restart off\)/);
 
 	const vQueue = queueSnapshot(view, fac.factory_id, "all", [f.root, f.cwd]);
 	assert.equal(vQueue.entries[0]?.restart_called_off, true);
@@ -3184,7 +3183,7 @@ test("fr-04: exclusions (stopped, deleted, limit exhausted) and ticket 05 visibi
 	const qSnap = queueSnapshot(viewPending, fac.factory_id, "all");
 	assert.equal(qSnap.entries[0]?.is_final, false);
 	assert.match(qSnap.entries[0]?.disposition_explanation ?? "", /never to have released/i);
-	assert.match(formatQueueTable(buildQueueView(viewPending)), /restart 1\/2, 2 left/);
+	assert.match(formatQueueTable(buildQueueView(viewPending)), /restart 1\/2/);
 
 	// Deletion refuses while launch_not_released restart is pending.
 	await assert.rejects(

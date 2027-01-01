@@ -12,8 +12,8 @@ import {
 	DaemonDownError,
 	isBootstrapWorkerSession,
 	probeDaemon,
-	promptChoice,
 	promptConfirmation,
+	promptOptionalLine,
 	rawDaemonSocketPath,
 	resolveDaemonSocketPath,
 	resolveFactoryStatePath,
@@ -42,7 +42,20 @@ import { commandHelpText, manPage, overviewText, usageText } from "./help.ts";
 import { runRunCommand } from "./run.ts";
 import { getFactoryViewerStatus, startFactoryViewer, stopFactoryViewer } from "./viewer-command.ts";
 import { createViewerReader } from "./viewer/server.ts";
-import { formatDiscardFactoryChoice, formatRemovableInputChoice, isDiscardChoices } from "./queue.ts";
+import {
+	formatDiscardFactoryChoice,
+	formatFactoryChoiceItem,
+	formatRemovableInputChoice,
+	formatRespondRequestChoice,
+	formatRetryChoiceEntry,
+	formatRetryFactoryChoice,
+	isClearChoices,
+	isDiscardChoices,
+	isFactoryChoices,
+	isRespondChoices,
+	isRetryChoices,
+} from "./queue.ts";
+import { runChooser } from "./chooser.ts";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const BOOTSTRAP_EXTENSION_PATH = resolve(REPO_ROOT, "bootstrap.ts");
@@ -219,7 +232,13 @@ async function runConfirmedDaemonCommand(
 	}
 	if (!res.ok) {
 		writeMessages(res.messages, process.stderr, display);
-		process.stderr.write(`${display(res.error)}\n`);
+		if (action === "discard" && res.error === "Discard input not found") {
+			process.stderr.write("The factory daemon did not recognize that input (if it is running a previous version, restart it so it runs the same version as this command).\n");
+		} else if (action === "retry" && args.length === 2 && res.error.startsWith("Usage: /factory retry <factory> <input-id> <previous-attempt-id>")) {
+			process.stderr.write("The factory daemon did not support omitting the attempt ID; restart it so it runs the same version as this command.\n");
+		} else {
+			process.stderr.write(`${display(res.error)}\n`);
+		}
 		return DAEMON_EXIT_CODES.error;
 	}
 	writeMessages(res.messages, process.stderr, display);
@@ -281,7 +300,9 @@ async function runDiscard(rest: string[]): Promise<number> {
 	}
 	const [target, inputId] = parsed.positionals;
 	const yes = parsed.values.yes === true;
-	if (inputId !== undefined) return runConfirmedDaemonCommand("discard", parsed.positionals, yes);
+	if (inputId !== undefined) {
+		return runConfirmedDaemonCommand("discard", parsed.positionals, yes, undefined, yes ? { require_exact_input: true } : undefined);
+	}
 	if (isBootstrapWorkerSession(process.env)) {
 		process.stderr.write('Refusing to run changing command "discard" from inside a Bootstrap worker session.\n');
 		return DAEMON_EXIT_CODES.error;
@@ -299,7 +320,7 @@ async function runDiscard(rest: string[]): Promise<number> {
 	writeMessages(res.messages, process.stderr, safeCommandText);
 	if (!isDiscardChoices(res.data)) throw new Error("The factory daemon did not return a discard list; restart it so it runs the same version as this command.");
 	const choose = async (title: string, labels: string[]) => {
-		const index = await promptChoice(title, labels.map(stripTerminalControl));
+		const index = await runChooser(title, labels.map(stripTerminalControl));
 		if (index === undefined) process.stderr.write("Cancelled; nothing changed.\n");
 		return index;
 	};
@@ -308,7 +329,16 @@ async function runDiscard(rest: string[]): Promise<number> {
 		process.stdout.write(`${safeCommandText(res.data.empty_message)}\n`);
 		return DAEMON_EXIT_CODES.ok;
 	}
-	const factoryIndex = factories.length === 1 ? 0 : await choose("Select a factory to discard or cancel work from", factories.map(formatDiscardFactoryChoice));
+	let factoryIndex: number | undefined;
+	if (factories.length === 1) {
+		factoryIndex = 0;
+		if (target === undefined) {
+			const only = factories[0]!;
+			process.stderr.write(`Selected factory: ${stripTerminalControl(only.factory_name)} (${stripTerminalControl(only.factory_id)})\n`);
+		}
+	} else {
+		factoryIndex = await choose("Select a factory to discard or cancel work from", factories.map(formatDiscardFactoryChoice));
+	}
 	if (factoryIndex === undefined) return DAEMON_EXIT_CODES.error;
 	const chosen = factories[factoryIndex]!;
 	const entryIndex = await choose(
@@ -320,6 +350,47 @@ async function runDiscard(rest: string[]): Promise<number> {
 	// The daemon does only what was picked: a queued entry is never cancelled, and a run only while it is still that run.
 	return runConfirmedDaemonCommand("discard", [chosen.factory_id, entry.input_id], yes, undefined,
 		entry.discardable ? { picked_discard: true } : { picked_attempt_id: entry.attempt_id });
+}
+
+async function pickFactoryFromDaemon(
+	action: "add" | "remove" | "stop" | "resume" | "cancel",
+	title: string,
+	options: { alwaysPrompt?: boolean } = {},
+): Promise<{ status: "picked"; factoryId: string } | { status: "exit"; code: number }> {
+	if (isBootstrapWorkerSession(process.env)) {
+		process.stderr.write(`Refusing to run changing command "${action}" from inside a Bootstrap worker session.\n`);
+		return { status: "exit", code: DAEMON_EXIT_CODES.error };
+	}
+	if (!process.stdin.isTTY || !process.stderr.isTTY) {
+		process.stderr.write(`Missing factory target\n${usageText()}\n`);
+		return { status: "exit", code: DAEMON_EXIT_CODES.usage };
+	}
+	const res = await sendDaemonRequest(resolveDaemonSocketPath(process.env), { action, args: [] });
+	if (!res.ok) {
+		writeMessages(res.messages, process.stderr, safeCommandText);
+		process.stderr.write(`${safeCommandText(res.error)}\n`);
+		return { status: "exit", code: DAEMON_EXIT_CODES.error };
+	}
+	writeMessages(res.messages, process.stderr, safeCommandText);
+	if (!isFactoryChoices(res.data)) {
+		throw new Error(`The factory daemon did not return a ${action} list; restart it so it runs the same version as this command.`);
+	}
+	const { factories } = res.data;
+	if (factories.length === 0) {
+		process.stdout.write(`${safeCommandText(res.data.empty_message)}\n`);
+		return { status: "exit", code: DAEMON_EXIT_CODES.ok };
+	}
+	if (factories.length === 1 && !options.alwaysPrompt) {
+		const only = factories[0]!;
+		process.stderr.write(`Selected factory: ${stripTerminalControl(only.factory_name)} (${stripTerminalControl(only.factory_id)})\n`);
+		return { status: "picked", factoryId: only.factory_id };
+	}
+	const idx = await runChooser(title, factories.map(formatFactoryChoiceItem));
+	if (idx === undefined) {
+		process.stderr.write("Cancelled; nothing changed.\n");
+		return { status: "exit", code: DAEMON_EXIT_CODES.error };
+	}
+	return { status: "picked", factoryId: factories[idx]!.factory_id };
 }
 
 async function runResume(rest: string[]): Promise<number> {
@@ -342,8 +413,10 @@ async function runResume(rest: string[]): Promise<number> {
 		}
 	}
 	if (!target) {
-		process.stderr.write(`Missing factory target\n${usageText()}\n`);
-		return DAEMON_EXIT_CODES.usage;
+		// Bare `resume` always shows the chooser even with one candidate, because it asks no confirmation.
+		const picked = await pickFactoryFromDaemon("resume", "Select a stopped factory to resume", { alwaysPrompt: true });
+		if (picked.status === "exit") return picked.code;
+		target = picked.factoryId;
 	}
 	return runConfirmedDaemonCommand("resume", [target], false);
 }
@@ -369,11 +442,65 @@ async function runRetry(rest: string[]): Promise<number> {
 			return DAEMON_EXIT_CODES.usage;
 		}
 	}
-	if (positional.length !== 3) {
-		process.stderr.write(`Usage: pi-factory retry <factory> <input-id> <previous-attempt-id> [--yes]\n`);
+	if (positional.length <= 1) {
+		if (isBootstrapWorkerSession(process.env)) {
+			process.stderr.write('Refusing to run changing command "retry" from inside a Bootstrap worker session.\n');
+			return DAEMON_EXIT_CODES.error;
+		}
+		if (!process.stdin.isTTY || !process.stderr.isTTY) {
+			process.stderr.write(`Usage: pi-factory retry [<factory> [<input> [previous-attempt-id]]] [--yes]\n`);
+			return DAEMON_EXIT_CODES.usage;
+		}
+		const res = await sendDaemonRequest(resolveDaemonSocketPath(process.env), { action: "retry", args: positional });
+		if (!res.ok) {
+			writeMessages(res.messages, process.stderr, safeCommandText);
+			process.stderr.write(`${safeCommandText(res.error)}\n`);
+			return DAEMON_EXIT_CODES.error;
+		}
+		writeMessages(res.messages, process.stderr, safeCommandText);
+		if (!isRetryChoices(res.data)) {
+			throw new Error("The factory daemon did not return a retry list; restart it so it runs the same version as this command.");
+		}
+		const { factories } = res.data;
+		if (factories.length === 0) {
+			process.stdout.write(`${safeCommandText(res.data.empty_message)}\n`);
+			return DAEMON_EXIT_CODES.ok;
+		}
+		let factoryIndex: number | undefined;
+		if (factories.length === 1) {
+			factoryIndex = 0;
+			if (positional.length === 0) {
+				const only = factories[0]!;
+				process.stderr.write(`Selected factory: ${stripTerminalControl(only.factory_name)} (${stripTerminalControl(only.factory_id)})\n`);
+			}
+		} else {
+			factoryIndex = await runChooser("Select a factory with a retryable launch", factories.map(formatRetryFactoryChoice));
+			if (factoryIndex === undefined) {
+				process.stderr.write("Cancelled; nothing changed.\n");
+				return DAEMON_EXIT_CODES.error;
+			}
+		}
+		const chosen = factories[factoryIndex]!;
+		const entryIndex = await runChooser(
+			`Select a retryable launch in ${stripTerminalControl(chosen.factory_name)} (${stripTerminalControl(chosen.factory_id)})`,
+			chosen.entries.map(formatRetryChoiceEntry),
+		);
+		if (entryIndex === undefined) {
+			process.stderr.write("Cancelled; nothing changed.\n");
+			return DAEMON_EXIT_CODES.error;
+		}
+		const entry = chosen.entries[entryIndex]!;
+		return runConfirmedDaemonCommand("retry", [chosen.factory_id, entry.input_id, entry.attempt_id], yes, DEFAULT_RETRY_REQUEST_TIMEOUT_MS, yes ? { require_exact_input: true } : undefined);
+	}
+	if (positional.length < 2 || positional.length > 3) {
+		process.stderr.write(`Usage: pi-factory retry [<factory> [<input> [previous-attempt-id]]] [--yes]\n`);
 		return DAEMON_EXIT_CODES.usage;
 	}
-	return runConfirmedDaemonCommand("retry", positional, yes, DEFAULT_RETRY_REQUEST_TIMEOUT_MS);
+	if (yes && positional.length !== 3) {
+		process.stderr.write(`With --yes, retry requires both the exact input and the previous attempt ID.\nUsage: pi-factory retry <factory> <input> <previous-attempt-id> --yes\n`);
+		return DAEMON_EXIT_CODES.usage;
+	}
+	return runConfirmedDaemonCommand("retry", positional, yes, DEFAULT_RETRY_REQUEST_TIMEOUT_MS, yes ? { require_exact_input: true } : undefined);
 }
 
 async function runTargetConfirmedCommand(action: "add" | "remove" | "stop" | "cancel", rest: string[]): Promise<number> {
@@ -398,8 +525,15 @@ async function runTargetConfirmedCommand(action: "add" | "remove" | "stop" | "ca
 		}
 	}
 	if (!target) {
-		process.stderr.write(`Missing factory target\n${usageText()}\n`);
-		return DAEMON_EXIT_CODES.usage;
+		const titles: Record<"add" | "remove" | "stop" | "cancel", string> = {
+			add: "Select an unmanaged factory to add to the daemon",
+			remove: "Select a daemon-managed factory to remove",
+			stop: "Select a factory to stop",
+			cancel: "Select a factory whose running input to cancel",
+		};
+		const picked = await pickFactoryFromDaemon(action, titles[action]);
+		if (picked.status === "exit") return picked.code;
+		target = picked.factoryId;
 	}
 	return runConfirmedDaemonCommand(action, [target], yes);
 }
@@ -743,7 +877,7 @@ function formatSubmitReceipt(target: string, receipt: SubmitReceiptData): string
 		`Reference: ${stripTerminalControl(receipt.reference)}`,
 		`Input ID: ${stripTerminalControl(receipt.input_id)}`,
 		`Bound version: ${stripTerminalControl(receipt.bound_version)}`,
-		`Queue position: ${receipt.queue_position}`,
+		`Queue number: ${receipt.queue_position}`,
 		`Disposition: ${stripTerminalControl(receipt.disposition)}`,
 	].join("\n");
 }
@@ -882,21 +1016,233 @@ async function runDecision(action: "respond" | "clear", args: string[]): Promise
 	const { values, positionals } = parsed;
 	const [target, requestId, choiceId] = positionals;
 	if (action === "clear") {
-		if (!target || positionals.length !== 1) return invalid("Clear requires exactly one factory target.");
-		if (typeof values.reason !== "string" || !values.reason.trim() || typeof values.evidence !== "string" || !values.evidence.trim()) return invalid("Clear requires both --reason and --evidence.");
-		if (!values["acknowledge-unknown-effects"]) return invalid("Clear requires --acknowledge-unknown-effects; --yes does not acknowledge unknown past effects.");
-		return runConfirmedDaemonCommand(action, [target], values.yes === true, undefined, {
-			reason: values.reason, evidence: values.evidence, acknowledged_unknown_effects: true,
+		if (isBootstrapWorkerSession(process.env)) {
+			process.stderr.write('Refusing to run changing command "clear" from inside a Bootstrap worker session.\n');
+			return DAEMON_EXIT_CODES.error;
+		}
+		if (positionals.length > 1) return invalid("Clear takes at most one factory target.");
+		const isInteractive = Boolean(process.stdin.isTTY && process.stderr.isTTY);
+		let reason = typeof values.reason === "string" && values.reason.trim() ? values.reason.trim() : undefined;
+		let evidence = typeof values.evidence === "string" && values.evidence.trim() ? values.evidence.trim() : undefined;
+		let acknowledged = values["acknowledge-unknown-effects"] === true;
+		if (!isInteractive) {
+			if (!target) return invalid("Clear requires exactly one factory target.");
+			// Check eligibility with the daemon before failing on missing flags so ineligible holds explain why first.
+			if (!reason || !evidence || !acknowledged) {
+				try {
+					const check = await sendDaemonRequest(resolveDaemonSocketPath(process.env), {
+						action: "clear",
+						args: [target],
+						answers: { check_only: true },
+					});
+					if (!check.ok) {
+						if (check.confirmation_required) {
+							process.stderr.write("The factory daemon does not support preflight clearance checks; restart it so it runs the same version as this command.\n");
+							return DAEMON_EXIT_CODES.error;
+						}
+						writeMessages(check.messages, process.stderr, safeCommandText);
+						process.stderr.write(`${safeCommandText(check.error)}\n`);
+						return DAEMON_EXIT_CODES.error;
+					}
+				} catch (error) {
+					if (!(error instanceof DaemonDownError)) throw error;
+				}
+			}
+			if (!reason || !evidence) return invalid("Clear requires both --reason and --evidence.");
+			if (!acknowledged) return invalid("Clear requires --acknowledge-unknown-effects; --yes does not acknowledge unknown past effects.");
+			return runConfirmedDaemonCommand(action, [target], values.yes === true, undefined, {
+				reason, evidence, acknowledged_unknown_effects: true,
+			});
+		}
+		let clearTarget = target;
+		if (!clearTarget) {
+			const res = await sendDaemonRequest(resolveDaemonSocketPath(process.env), { action: "clear", args: [] });
+			if (!res.ok) {
+				writeMessages(res.messages, process.stderr, safeCommandText);
+				process.stderr.write(`${safeCommandText(res.error)}\n`);
+				return DAEMON_EXIT_CODES.error;
+			}
+			if (!isClearChoices(res.data)) {
+				throw new Error("The factory daemon did not return a clear list; restart it so it runs the same version as this command.");
+			}
+			for (const item of res.data.ineligible) {
+				process.stderr.write(`Ineligible: ${stripTerminalControl(item.factory_name)} (${stripTerminalControl(item.factory_id)}) — ${stripTerminalControl(item.reason)}\n`);
+			}
+			if (res.data.factories.length === 0) {
+				if (res.data.ineligible.length > 0) {
+					process.stderr.write(`${safeCommandText(res.data.empty_message)}\n`);
+					return DAEMON_EXIT_CODES.error;
+				}
+				process.stdout.write(`${safeCommandText(res.data.empty_message)}\n`);
+				return DAEMON_EXIT_CODES.ok;
+			}
+			if (res.data.factories.length === 1) {
+				const only = res.data.factories[0]!;
+				process.stderr.write(`Selected factory: ${stripTerminalControl(only.factory_name)} (${stripTerminalControl(only.factory_id)})\n`);
+				clearTarget = only.factory_id;
+			} else {
+				const idx = await runChooser("Select an eligible held factory to clear", res.data.factories.map(formatFactoryChoiceItem));
+				if (idx === undefined) {
+					process.stderr.write("Cancelled; nothing changed.\n");
+					return DAEMON_EXIT_CODES.error;
+				}
+				clearTarget = res.data.factories[idx]!.factory_id;
+			}
+		}
+		// Check eligibility before prompting for any value (also when all flags are given).
+		const check = await sendDaemonRequest(resolveDaemonSocketPath(process.env), {
+			action: "clear",
+			args: [clearTarget],
+			answers: { check_only: true },
 		});
-	}
-	if (!target || !requestId || (values.decline ? positionals.length !== 2 : positionals.length !== 3 || !choiceId)) {
-		return invalid("Respond requires a factory, request ID, and either a choice ID or --decline.");
+		if (!check.ok) {
+			if (check.confirmation_required) {
+				process.stderr.write("The factory daemon does not support preflight clearance checks; restart it so it runs the same version as this command.\n");
+				return DAEMON_EXIT_CODES.error;
+			}
+			writeMessages(check.messages, process.stderr, safeCommandText);
+			process.stderr.write(`${safeCommandText(check.error)}\n`);
+			return DAEMON_EXIT_CODES.error;
+		}
+		const factoryName = (check.data && typeof check.data === "object" && typeof (check.data as { factory_name?: unknown }).factory_name === "string")
+			? (check.data as { factory_name: string }).factory_name
+			: clearTarget;
+		if (!reason) {
+			const input = await promptOptionalLine("Reason for clearing this hold: ");
+			if (input === undefined || !input.trim()) {
+				process.stderr.write("Cancelled; nothing changed.\n");
+				return DAEMON_EXIT_CODES.error;
+			}
+			reason = input.trim();
+		}
+		if (!evidence) {
+			const input = await promptOptionalLine("Evidence that the original work cannot resume: ");
+			if (input === undefined || !input.trim()) {
+				process.stderr.write("Cancelled; nothing changed.\n");
+				return DAEMON_EXIT_CODES.error;
+			}
+			evidence = input.trim();
+		}
+		if (!acknowledged) {
+			process.stderr.write("Warning: the original run may have changed the checkout in ways that are not recorded, and clearing does not resolve them.\n");
+			const typed = await promptOptionalLine(`Type the factory name "${stripTerminalControl(factoryName)}" to acknowledge unknown past effects: `);
+			if (typed === undefined || typed !== factoryName) {
+				process.stderr.write("Factory name did not match; clearance cancelled and nothing changed.\n");
+				return DAEMON_EXIT_CODES.error;
+			}
+			acknowledged = true;
+		}
+		return runConfirmedDaemonCommand(action, [clearTarget], values.yes === true, undefined, {
+			reason, evidence, acknowledged_unknown_effects: true,
+		});
 	}
 	if (values.file === "") return invalid("--file path cannot be empty.");
 	if (values.file === "-" && values.yes !== true) return invalid("--file - requires --yes; use --file <path> to confirm interactively.");
 	if (isBootstrapWorkerSession(process.env)) {
 		process.stderr.write('Refusing to run changing command "respond" from inside a Bootstrap worker session.\n');
 		return DAEMON_EXIT_CODES.error;
+	}
+	const needsChooser = !target || !requestId || (!values.decline && positionals.length === 2);
+	if (needsChooser) {
+		if (!process.stdin.isTTY || !process.stderr.isTTY) {
+			return invalid("Respond requires a factory, request ID, and either a choice ID or --decline.");
+		}
+		const listArgs = [target, requestId].filter((x): x is string => x !== undefined);
+		const res = await sendDaemonRequest(resolveDaemonSocketPath(process.env), {
+			action: "respond",
+			args: listArgs,
+			answers: { list_choices: true },
+		});
+		if (!res.ok) {
+			writeMessages(res.messages, process.stderr, safeCommandText);
+			process.stderr.write(`${safeCommandText(res.error)}\n`);
+			return DAEMON_EXIT_CODES.error;
+		}
+		if (!isRespondChoices(res.data)) {
+			throw new Error("The factory daemon did not return a respond list; restart it so it runs the same version as this command.");
+		}
+		const { requests } = res.data;
+		if (requests.length === 0) {
+			process.stdout.write(`${safeCommandText(res.data.empty_message)}\n`);
+			return DAEMON_EXIT_CODES.ok;
+		}
+		let pickedReq = requests[0]!;
+		if (requests.length > 1) {
+			const uniqueFactories = [...new Map(requests.map(r => [r.factory_id, r.factory_name])).entries()];
+			let pool = requests;
+			if (!target && uniqueFactories.length > 1) {
+				const facIdx = await runChooser(
+					"Select a factory with a pending Direction request",
+					uniqueFactories.map(([id, name]) => `${name} (${id}) — ${requests.filter(r => r.factory_id === id).length} pending`),
+				);
+				if (facIdx === undefined) {
+					process.stderr.write("Cancelled; nothing changed.\n");
+					return DAEMON_EXIT_CODES.error;
+				}
+				const chosenFacId = uniqueFactories[facIdx]![0];
+				pool = requests.filter(r => r.factory_id === chosenFacId);
+			} else if (!target && uniqueFactories.length === 1) {
+				process.stderr.write(`Selected factory: ${stripTerminalControl(uniqueFactories[0]![1])} (${stripTerminalControl(uniqueFactories[0]![0])})\n`);
+			}
+			if (pool.length === 1) {
+				pickedReq = pool[0]!;
+			} else {
+				const reqIdx = await runChooser("Select a pending Direction request", pool.map(formatRespondRequestChoice));
+				if (reqIdx === undefined) {
+					process.stderr.write("Cancelled; nothing changed.\n");
+					return DAEMON_EXIT_CODES.error;
+				}
+				pickedReq = pool[reqIdx]!;
+			}
+		} else if (!target) {
+			process.stderr.write(`Selected factory: ${stripTerminalControl(pickedReq.factory_name)} (${stripTerminalControl(pickedReq.factory_id)})\n`);
+		}
+		const optLabels = pickedReq.choices.map(c => {
+			const rec = pickedReq.recommendation?.choice_id === c.choice_id ? " (recommended)" : "";
+			const route = c.route ? ` → ${c.route}` : "";
+			return `${c.choice_id}: ${c.label}${route}${rec}`;
+		});
+		if (pickedReq.can_decline) optLabels.push("Decline (explicit; not approval)");
+		const choiceTitle = `${pickedReq.node_id} asks: ${stripTerminalControl(pickedReq.question)}`;
+		const choiceIdx = await runChooser(choiceTitle, optLabels);
+		if (choiceIdx === undefined) {
+			process.stderr.write("Cancelled; nothing changed.\n");
+			return DAEMON_EXIT_CODES.error;
+		}
+		const pickedDecline = pickedReq.can_decline && choiceIdx === pickedReq.choices.length;
+		const chosenOption = pickedDecline ? undefined : pickedReq.choices[choiceIdx]!;
+		let guidance = typeof values.guidance === "string" ? values.guidance : undefined;
+		let brief = typeof values.file === "string" ? await readSubmitBrief(values.file) : undefined;
+		if (pickedReq.exhaustion && chosenOption?.choice_id === "retry") {
+			while (brief === undefined) {
+				const pathInput = await promptOptionalLine("Replacement brief file path (Enter to cancel): ");
+				if (pathInput === undefined || !pathInput.trim()) {
+					process.stderr.write("Cancelled; nothing changed.\n");
+					return DAEMON_EXIT_CODES.error;
+				}
+				try {
+					brief = await readSubmitBrief(pathInput.trim());
+				} catch (error) {
+					process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+				}
+			}
+		} else if (!pickedReq.exhaustion && guidance === undefined) {
+			const rawGuidance = await promptOptionalLine("Guidance (optional, Enter for none): ");
+			if (rawGuidance === undefined) {
+				process.stderr.write("Cancelled; nothing changed.\n");
+				return DAEMON_EXIT_CODES.error;
+			}
+			if (rawGuidance.trim()) guidance = rawGuidance.trim();
+		}
+		return runConfirmedDaemonCommand(action, [pickedReq.factory_id, pickedReq.request_id], values.yes === true, undefined, {
+			choice_id: chosenOption?.choice_id,
+			decline: pickedDecline ? true : undefined,
+			guidance,
+			brief,
+		});
+	}
+	if (!target || !requestId || (values.decline ? positionals.length !== 2 : positionals.length !== 3 || !choiceId)) {
+		return invalid("Respond requires a factory, request ID, and either a choice ID or --decline.");
 	}
 	const brief = typeof values.file === "string" ? await readSubmitBrief(values.file) : undefined;
 	return runConfirmedDaemonCommand(action, [target, requestId], values.yes === true, undefined, {

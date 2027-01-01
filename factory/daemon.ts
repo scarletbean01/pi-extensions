@@ -1327,27 +1327,42 @@ export async function runDaemonServe(options: {
 }
 
 /** One line typed at the terminal; empty when standard input has ended. */
-async function promptLine(text: string, signal?: AbortSignal): Promise<string> {
-	if (process.stdin.readableEnded || process.stdin.destroyed) return "";
+export async function promptOptionalLine(text: string, signal?: AbortSignal): Promise<string | undefined> {
+	if (process.stdin.readableEnded || process.stdin.destroyed) return undefined;
+	process.stdin.ref?.();
+	process.stdin.resume();
 	process.stderr.write(text);
 	const rl = createInterface({ input: process.stdin, output: process.stderr, terminal: false, signal });
 	try {
-		return await new Promise<string>(resolveAnswer => {
+		return await new Promise<string | undefined>(resolveAnswer => {
 			let done = false;
 			rl.once("line", line => {
 				if (done) return;
 				done = true;
 				resolveAnswer(line);
 			});
+			rl.once("SIGINT", () => {
+				if (done) return;
+				done = true;
+				resolveAnswer(undefined);
+			});
 			rl.once("close", () => {
 				if (done) return;
 				done = true;
-				resolveAnswer("");
+				resolveAnswer(undefined);
 			});
 		});
 	} finally {
 		rl.close();
+		if (process.stdin.listenerCount("data") === 0) {
+			try { process.stdin.pause(); } catch { /* ignore */ }
+			try { process.stdin.unref?.(); } catch { /* ignore */ }
+		}
 	}
+}
+
+export async function promptLine(text: string, signal?: AbortSignal): Promise<string> {
+	return (await promptOptionalLine(text, signal)) ?? "";
 }
 
 export async function promptConfirmation(prompt: Pick<DaemonConfirmationPrompt, "title" | "message">, signal?: AbortSignal): Promise<boolean> {

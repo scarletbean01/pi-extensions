@@ -416,6 +416,10 @@ test("pi-factory monitor keeps status detail content and uses a narrow Run graph
 	const before = snapshotStateDir(f.root);
 	const status = runCli(["status", "monitor-detail"], env);
 	assert.equal(status.status, 0, `stderr: ${status.stderr}`);
+	assert.match(status.stdout, /Queue \(1 active · 20\/32 queued · 10 closed omitted\)/);
+	assert.match(status.stdout, /\bhistory-open-1\b/);
+	assert.match(status.stdout, /\+17 more waiting/);
+	assert.match(status.stdout, /Slots: factory \+ checkout held by/);
 	for (const width of [28, 40, 80]) {
 		const monitor = runInPty(["monitor", "monitor-detail", "--interval", "0.1"], env, 0.1, width, 24);
 		assert.equal(monitor.status, 0, `stderr: ${monitor.stderr}`);
@@ -426,9 +430,8 @@ test("pi-factory monitor keeps status detail content and uses a narrow Run graph
 		assert.match(detailFrame, /^! monitor-detail v1\b/m);
 		assert.match(detailFrame, /RUNNING/);
 		assert.doesNotMatch(detailFrame, /STOPPED/);
-		assert.match(detailFrame, /Queue: 20 waiting/);
-		assert.match(detailFrame, /#\d+ history-open-1\b/);
-		assert.match(detailFrame, /\+17 more waiting/);
+		assert.match(detailFrame, width >= 40 ? /Queue \(1 active · 20\/32 queued/ : /Queue \(1 active/);
+		assert.match(detailFrame, /Slots:/);
 		assert.match(detailFrame, /Action needed \(1\)/);
 		assert.match(detailFrame, /^Run {2}…[0-9a-f]{8}\b/m);
 		assert.match(detailFrame, /build/);
@@ -483,7 +486,7 @@ test("pi-factory monitor keeps status detail content and uses a narrow Run graph
 		assert.match(damagedFrame, /UNCERTAIN/);
 		assert.match(damagedFrame, /Evidence: uncertain/);
 		assert.doesNotMatch(damagedFrame, /STOPPED|Nothing needs attention/);
-		assert.match(damagedFrame, /Queue:/);
+		assert.match(damagedFrame, /Queue \(/);
 
 		const damagedList = runInPty(["monitor", "--interval", "0.1"], env, 0.1, width, 24);
 		assert.equal(damagedList.status, 0, `stderr: ${damagedList.stderr}`);
@@ -640,7 +643,7 @@ test("pi-factory monitor preserves five-node Run graph, late failure, explanatio
 		assert.match(short, /^! five-node[^\n]*(ENDED|\n[^\n]*ENDED)/m);
 		assert.match(short, /↳ failed: late-failure[^\n]*…$/im);
 		assert.doesNotMatch(short, /^Run {2}[^\n]*\n…/m);
-		if (rows === 18) assert.match(short, /Queue: /);
+		if (rows === 18) assert.match(short, /Queue \(/);
 	}
 	const crowded = runInPty(["monitor", "five-node-monitor"], env, 0.1, 28, 29);
 	assert.equal(crowded.status, 0, crowded.stderr);
