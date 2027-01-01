@@ -845,6 +845,31 @@ Priorities:
 - **What happens:** `pi-factory discard`, `stop`, `cancel` and other daemon commands refuse correctly, but advise closing that session or running `/factory` in it. The helper does not check `isManagedByRun`. Found by reading.
 - **Fix:** say that a `pi-factory run` is managing the factory.
 
+### BUG-248: `--takeover` can take a factory from a daemon whose Pi is in restart backoff
+- **Where:** `factory/run.ts`, `factory/run-manager.ts`. **Found:** one-shot run ticket 13 review 1. **Owner:** none yet.
+- **What happens:** with repeated crashes the daemon supervisor is alive but its Pi is not. `run --takeover` takes the daemon member over, the restarted daemon logs "Refused takeover", and the factory stays unmanaged afterwards. Without the flag the refusal recommends `--takeover` in that window. Reproduced.
+- **Fix:** check the daemon lock or membership, or warn.
+
+### BUG-249: A submit refused after `--takeover` leaves the factory released
+- **Where:** `bootstrap.ts`. **Found:** one-shot run ticket 13 review 1. **Owner:** none yet.
+- **What happens:** for example the same reference with a different brief; the guide says `run` refuses without changing the factory. Found by reading.
+- **Fix:** validate the submit before claiming, or say what changed.
+
+### BUG-250: The refusal after a hard kill does not name the reference needed to rejoin
+- **Where:** `factory/run-manager.ts`. **Found:** one-shot run ticket 13 review 1. **Owner:** none yet.
+- **What happens:** a rerun without the original `--reference` is refused with the run and input ID only.
+- **Fix:** include the reference.
+
+### BUG-251: A result lost to a closed pipe still exits 0
+- **Where:** `factory/run.ts`. **Found:** one-shot run ticket 13 review 1. **Owner:** none yet.
+- **What happens:** the no-op stdout `error` listener stays after `dispose()`.
+- **Fix:** remove it on dispose or record the error.
+
+### BUG-252: `finish_run` can report success without releasing
+- **Where:** `bootstrap.ts` (`finish_run`). **Found:** one-shot run ticket 13 review 2. **Owner:** none yet.
+- **What happens:** it takes "no longer watched" to mean already released. The watcher also unwatches when `verify_manager` throws, for example on a locked store, which would leave the factory managed by a dead process without saying so. Found by reading.
+- **Fix:** check the management record, or flag the leave request.
+
 ## Known limits (no fix requested)
 
 - A model with no credential configured at all is rejected before the run starts, so no cause is recorded. The README says so. (03 review 1)

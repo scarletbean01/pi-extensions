@@ -32,13 +32,29 @@ function describe(request: DirectionRequestView): string {
 	].join("\n");
 }
 
-/** Returns undefined when the person leaves the request unanswered: an empty answer, Ctrl-C, Ctrl-D or `deadlineAt`. */
-export async function askDirection(request: DirectionRequestView, deadlineAt?: number): Promise<DirectionAnswer | undefined> {
+export interface PromptEnd {
+	deadlineAt?: number;
+	/** Aborted by a signal to the command. */
+	signal: AbortSignal;
+	/** Ctrl-C typed at the question, which the terminal does not turn into a signal here. */
+	onInterrupt: () => void;
+}
+
+/**
+ * Returns undefined when the request stays unanswered: an empty answer, Ctrl-D, Ctrl-C, a signal or `deadlineAt`.
+ */
+export async function askDirection(request: DirectionRequestView, { deadlineAt, signal, onInterrupt }: PromptEnd): Promise<DirectionAnswer | undefined> {
 	const terminal = createInterface({ input: process.stdin, output: process.stderr });
 	const abandoned = new AbortController();
 	const abandon = () => abandoned.abort();
-	terminal.once("SIGINT", abandon);
+	const interrupt = () => {
+		onInterrupt();
+		abandon();
+	};
+	terminal.once("SIGINT", interrupt);
 	terminal.once("close", abandon);
+	terminal.once("error", abandon);
+	signal.addEventListener("abort", abandon, { once: true });
 	const timer = deadlineAt === undefined ? undefined
 		: setTimeout(abandon, Math.min(Math.max(0, deadlineAt - Date.now()), MAX_TIMER_MS));
 	const ask = async (question: string) => (await terminal.question(question, { signal: abandoned.signal })).trim();
@@ -67,6 +83,7 @@ export async function askDirection(request: DirectionRequestView, deadlineAt?: n
 		throw error;
 	} finally {
 		clearTimeout(timer);
+		signal.removeEventListener("abort", abandon);
 		terminal.removeListener("close", abandon);
 		terminal.close();
 	}

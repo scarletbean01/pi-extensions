@@ -3,7 +3,7 @@
  * `hc` on PATH and Command nodes, so no model is called. Only what a user can observe is checked.
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { createManagerAuthority } from "../factory/operations.ts";
@@ -82,9 +82,9 @@ test("pi-factory run refuses a factory it must not touch, says why and changes n
 			attempts: view.attempts.map(attempt => [attempt.attempt_id, attempt.state]),
 		};
 	};
-	const refuses = async (name: string, factoryId: string, reason: RegExp) => {
+	const refuses = async (name: string, factoryId: string, reason: RegExp, flags: string[] = []) => {
 		const before = record(factoryId);
-		const result = await runCli(["run", name, "--file", brief], env, runCwd);
+		const result = await runCli(["run", name, "--file", brief, ...flags], env, runCwd);
 		assert.equal(result.status, 1, `${name}: ${result.stderr}`);
 		assert.equal(result.stdout, "");
 		assert.match(result.stderr, reason);
@@ -106,6 +106,7 @@ test("pi-factory run refuses a factory it must not touch, says why and changes n
 	await refuses("queued", queued, /other inputs are queued: earlier/);
 	const live = await prepared("live", () => undefined, false);
 	await refuses("live", live, new RegExp(`a live process manages it \\(PID ${process.pid}\\)`));
+	await refuses("live", live, /A live manager is never replaced/, ["--takeover"]);
 	const dead = publish("dead", "console.log('ok')").factory_id;
 	leaveDeadManager(dead, "resume");
 	await refuses("dead", dead, /recorded as managed by a process that is gone/);
@@ -235,3 +236,232 @@ test("pi-factory status does not advise starting a daemon for a factory while ru
 	assert.equal(result.status, 0, result.stderr);
 	for (const stdout of await statuses()) assert.match(stdout, advice);
 });
+
+const socketDirectories = (tmpDir: string) => readdirSync(tmpDir).filter(entry => entry.startsWith("pi-run-"));
+
+/** What the terminal does on Ctrl-C: interrupt the foreground process group. */
+const pressCtrlC = (run: ReturnType<typeof startCli>) => process.kill(-run.child.pid!, "SIGINT");
+
+test("pi-factory run cancels the run on the first Ctrl-C, waits for it to settle and releases the factory", { timeout: 150_000 }, async t => {
+	const { env, stateDir, tmpDir, ops, startGatedRun } = setupRun(t);
+	if (!await hasPi(t, env)) return;
+	const { published, run } = await startGatedRun();
+	t.after(() => { run.child.kill("SIGKILL"); });
+
+	pressCtrlC(run);
+	const result = await run.done;
+
+	assert.equal(result.status, 5, result.stderr);
+	assert.equal(JSON.parse(result.stdout).outcome, "cancelled");
+	assert.match(result.stderr, /Press Ctrl-C again/);
+	const view = ops({ action: "inspect", factory_id: published.factory_id });
+	assert.equal(view.factory.management, "unmanaged");
+	assert.equal(view.capacity.blocking_hold, undefined);
+	assert.deepEqual(processesUsing(stateDir), []);
+	assert.deepEqual(socketDirectories(tmpDir), []);
+});
+
+const privateManagers = (stateDir: string) => processesUsing(stateDir).filter(line => !line.includes("command-runner.ts") && !line.includes("fake-hc-bin"));
+
+test("pi-factory run releases the factory and exits at once on a second Ctrl-C, saying what is still running", { timeout: 180_000 }, async t => {
+	const { env, runCwd, stateDir, tmpDir, brief, ops, startGatedRun, freezeNode } = setupRun(t);
+	if (!await hasPi(t, env)) return;
+	const { published, run } = await startGatedRun(["--reference", "ticket-13"]);
+	t.after(() => { run.child.kill("SIGKILL"); });
+	const wake = freezeNode();
+
+	pressCtrlC(run);
+	await waitFor(async () => run.progress(), stderr => /Cancellation recorded/.test(stderr));
+	assert.equal(run.child.exitCode, null, "run must wait for the cancelled run to settle");
+	pressCtrlC(run);
+	const result = await run.done;
+
+	assert.equal(result.status, 7, result.stderr);
+	assert.equal(result.stdout, "");
+	const view = ops({ action: "inspect", factory_id: published.factory_id });
+	assert.ok(result.stderr.includes(`Still running: run ${view.attempts[0]!.task_id} of input ${view.queue[0]!.input_id}`), result.stderr);
+	assert.match(result.stderr, /--reference ticket-13/);
+	assert.equal(view.factory.management, "unmanaged");
+	assert.equal(view.capacity.blocking_hold?.task_id, view.attempts[0]!.task_id);
+	assert.deepEqual(privateManagers(stateDir), []);
+	assert.deepEqual(socketDirectories(tmpDir), []);
+
+	// The same reference and brief reach the same input, whose run still holds capacity.
+	wake();
+	const again = await runCli(["run", "demo", "--file", brief, "--reference", "ticket-13", "--json"], env, runCwd);
+	assert.equal(again.status, 5, again.stderr);
+	assert.equal(JSON.parse(again.stdout).outcome, "cancelled");
+	const after = ops({ action: "inspect", factory_id: published.factory_id });
+	assert.equal(after.queue.length, 1);
+	assert.equal(after.attempts.length, 1);
+	assert.equal(after.factory.management, "unmanaged");
+	assert.equal(after.capacity.blocking_hold, undefined);
+});
+
+for (const signal of ["SIGTERM", "SIGHUP"] as const) {
+	test(`pi-factory run releases the factory and leaves no private manager on ${signal}`, { timeout: 150_000 }, async t => {
+		const { env, stateDir, tmpDir, ops, startGatedRun } = setupRun(t);
+		if (!await hasPi(t, env)) return;
+		const { published, run } = await startGatedRun();
+		t.after(() => { run.child.kill("SIGKILL"); });
+
+		// A closed terminal takes the output with it, so nothing run writes on its way out can arrive.
+		if (signal === "SIGHUP") { run.child.stdout.destroy(); run.child.stderr.destroy(); }
+		process.kill(-run.child.pid!, signal);
+		const result = await run.done;
+
+		assert.equal(result.status, 7, result.stderr);
+		if (signal === "SIGTERM") assert.match(result.stderr, /Still running: run [\s\S]*It was not cancelled\./);
+		const view = ops({ action: "inspect", factory_id: published.factory_id });
+		assert.equal(view.factory.management, "unmanaged");
+		assert.equal(view.capacity.blocking_hold?.task_id, view.attempts[0]!.task_id);
+		assert.deepEqual(privateManagers(stateDir), []);
+		assert.deepEqual(socketDirectories(tmpDir), []);
+	});
+}
+
+test("pi-factory run claims nothing when interrupted before the input is accepted", { timeout: 120_000 }, async t => {
+	const { f, env, runCwd, stateDir, tmpDir, brief, publish, ops } = setupRun(t);
+	if (!await hasPi(t, env)) return;
+	const published = publish("demo", "console.log('ok')");
+
+	// A private manager that never gets ready keeps `run` before the claim.
+	const binDir = join(f.root, "stuck-bin");
+	mkdirSync(binDir);
+	writeFileSync(join(binDir, "pi"), "#!/bin/sh\nexec sleep 60\n", { mode: 0o755 });
+	const run = startCli(["run", "demo", "--file", brief], { ...env, PATH: `${binDir}:${env.PATH}` }, runCwd, 60_000, true);
+	t.after(() => { run.child.kill("SIGKILL"); });
+	await waitFor(async () => socketDirectories(tmpDir), directories => directories.length === 1);
+	pressCtrlC(run);
+	const result = await run.done;
+
+	assert.equal(result.status, 1, result.stderr);
+	assert.match(result.stderr, /nothing was started/);
+	assert.equal(ops({ action: "inspect", factory_id: published.factory_id }).factory.management, "unmanaged");
+	assert.deepEqual(processesUsing(stateDir), []);
+	assert.deepEqual(socketDirectories(tmpDir), []);
+});
+
+test("pi-factory run after a hard kill takes the dead manager over only with --takeover, and reaches the same input", { timeout: 180_000 }, async t => {
+	const { env, runCwd, stateDir, brief, ops, openGate, startGatedRun } = setupRun(t);
+	if (!await hasPi(t, env)) return;
+	const { published, run } = await startGatedRun(["--reference", "ticket-13"]);
+	const inspect = () => ops({ action: "inspect", factory_id: published.factory_id });
+	const input = inspect().queue[0]!.input_id;
+	run.child.kill("SIGKILL");
+	await run.done;
+	await waitFor(async () => privateManagers(stateDir), left => left.length === 0, 20_000);
+	const args = ["run", "demo", "--file", brief, "--reference", "ticket-13", "--json"];
+	const managerBefore = ops({ action: "publication_target", factory_id: published.factory_id });
+
+	const refused = await runCli(args, env, runCwd);
+
+	assert.equal(refused.status, 1, refused.stderr);
+	assert.match(refused.stderr, /process that is gone .*--takeover/);
+	assert.deepEqual(ops({ action: "publication_target", factory_id: published.factory_id }), managerBefore);
+
+	const again = startCli([...args, "--takeover"], env, runCwd, 120_000);
+	t.after(() => { again.child.kill("SIGKILL"); });
+	await waitFor(async () => again.progress(), stderr => /Accepted input/.test(stderr));
+	openGate();
+	const result = await again.done;
+
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(JSON.parse(result.stdout).input_id, input);
+	assert.equal(inspect().queue.length, 1);
+	assert.equal(inspect().attempts.length, 1);
+	assert.equal(inspect().factory.management, "unmanaged");
+	assert.equal(inspect().capacity.blocking_hold, undefined);
+});
+
+test("pi-factory run discards on Ctrl-C an input whose launch cannot start", { timeout: 150_000 }, async t => {
+	const { env, runCwd, brief, publish, ops, breakLaunches } = setupRun(t);
+	if (!await hasPi(t, env)) return;
+	const published = publish("demo", "console.log('ok')");
+	breakLaunches();
+	const run = startCli(["run", "demo", "--file", brief, "--json"], env, runCwd, 120_000, true);
+	t.after(() => { run.child.kill("SIGKILL"); });
+	await waitFor(async () => run.progress(), stderr => /automatic advance failed/.test(stderr));
+
+	pressCtrlC(run);
+	const result = await run.done;
+
+	assert.equal(result.status, 5, result.stderr);
+	assert.equal(JSON.parse(result.stdout).outcome, "discarded");
+	const view = ops({ action: "inspect", factory_id: published.factory_id });
+	assert.equal(view.factory.management, "unmanaged");
+	assert.equal(view.capacity.blocking_hold, undefined);
+});
+
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+	const what = signal === "SIGINT" ? "a second Ctrl-C" : signal;
+	test(`pi-factory run does not wait for an ended run's terminals to close after ${what}`, { timeout: 150_000 }, async t => {
+		const { env, stateDir, tmpDir, ops, openGate, startGatedRun, stallHc } = setupRun(t);
+		if (!await hasPi(t, env)) return;
+		const { published, run } = await startGatedRun();
+		t.after(() => { run.child.kill("SIGKILL"); });
+		const inspect = () => ops({ action: "inspect", factory_id: published.factory_id });
+		const letHcGo = stallHc("kill", "rm");
+		openGate();
+		await waitFor(async () => inspect().queue[0]!.disposition, disposition => disposition === "settled");
+
+		if (signal === "SIGINT") {
+			pressCtrlC(run);
+			await waitFor(async () => run.progress(), stderr => /Press Ctrl-C again/.test(stderr));
+		}
+		const asked = Date.now();
+		process.kill(-run.child.pid!, signal);
+		const result = await run.done;
+
+		// One stalled `hc` call alone holds the closing passes for 15 s.
+		assert.ok(Date.now() - asked < 10_000, `took ${Date.now() - asked} ms\n${result.stderr}`);
+		assert.equal(result.status, 0, result.stderr);
+		assert.equal(JSON.parse(result.stdout).outcome, "succeeded");
+		assert.match(result.stderr, /without waiting for the ended run's terminals to close/);
+		assert.doesNotMatch(result.stderr, /Could not release/);
+		assert.equal(inspect().factory.management, "unmanaged");
+		assert.equal(inspect().capacity.blocking_hold, undefined);
+		assert.deepEqual(processesUsing(stateDir).filter(line => /^\d+: pi\b/.test(line)), []);
+		assert.deepEqual(socketDirectories(tmpDir), []);
+		letHcGo();
+	});
+}
+
+for (const launch of ["a launch that failed", "a launch still starting"] as const) {
+	test(`pi-factory run does not report anything as running when it leaves ${launch}`, { timeout: 150_000 }, async t => {
+		const { env, runCwd, brief, publish, ops, breakLaunches, stallHc, restoreHc } = setupRun(t);
+		if (!await hasPi(t, env)) return;
+		const published = publish("demo", "console.log('ok')");
+		const inspect = () => ops({ action: "inspect", factory_id: published.factory_id });
+		if (launch === "a launch that failed") breakLaunches();
+		else stallHc("run");
+		const args = ["run", "demo", "--file", brief, "--reference", "ticket-13", "--json"];
+		const run = startCli(args, env, runCwd, 120_000, true);
+		t.after(() => { run.child.kill("SIGKILL"); });
+		if (launch === "a launch that failed") await waitFor(async () => run.progress(), stderr => /automatic advance failed/.test(stderr));
+		else await waitFor(async () => inspect().capacity.blocking_hold?.state, state => state === "reserved");
+
+		process.kill(-run.child.pid!, "SIGTERM");
+		const result = await run.done;
+
+		assert.equal(result.status, 7, result.stderr);
+		const hold = inspect().capacity.blocking_hold!;
+		assert.doesNotMatch(result.stderr, /Still running|keep running|To wait for it again/);
+		assert.ok(result.stderr.includes(`The launch of run ${hold.task_id} was not released`), result.stderr);
+		assert.match(result.stderr, /capacity stays held/);
+		assert.ok(result.stderr.includes(`pi-factory retry ${published.factory_id} ${hold.input_id} ${hold.attempt_id}`), result.stderr);
+		const discard = ["discard", published.factory_id, hold.input_id];
+		assert.ok(result.stderr.includes(`pi-factory ${discard.join(" ")}`), result.stderr);
+
+		// The advice to discard leads somewhere.
+		restoreHc();
+		const daemon = startCli(["serve"], env, runCwd, 150_000);
+		t.after(async () => { daemon.child.kill("SIGTERM"); await daemon.done; });
+		await waitFor(() => runCli(["status"], env, runCwd), status => /Daemon: running/.test(status.stdout));
+		assert.equal((await runCli(["add", published.factory_id, "--yes"], env, runCwd)).status, 0);
+		await waitFor(async () => inspect().attempts.at(-1)!.state, state => state === "proven_not_released");
+		const discarded = await runCli([...discard, "--yes"], env, runCwd);
+		assert.equal(discarded.status, 0, discarded.stderr);
+		assert.equal(inspect().capacity.blocking_hold, undefined);
+	});
+}

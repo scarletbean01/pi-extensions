@@ -12,8 +12,11 @@ import type { AddManagerConflict, Inspection } from "./operations.ts";
 /** Set on the wrapped Pi that `run` starts: it manages one factory and takes over no daemon member. */
 export const RUN_MANAGER_ENV = "PI_FACTORY_RUN_MANAGER";
 
-/** Throw why `run` must leave this factory alone. `reference` names the run's own input, which may already be queued. */
-export function assertRunnable(view: Inspection, reference: string, conflict: AddManagerConflict | undefined): void {
+/**
+ * Throw why `run` must leave this factory alone. `reference` names the run's own input, which an earlier `run` may
+ * have left queued or running. `takeover` allows replacing a manager that is proven gone, never another one.
+ */
+export function assertRunnable(view: Inspection, reference: string, conflict: AddManagerConflict | undefined, takeover: boolean): void {
 	const { name, factory_id: factoryId } = view.factory;
 	const refuse = (reason: string): never => {
 		throw new Error(`Cannot run factory "${name}" (${factoryId}): ${reason}`);
@@ -22,13 +25,14 @@ export function assertRunnable(view: Inspection, reference: string, conflict: Ad
 	if (conflict?.kind === "live") {
 		refuse(`a live process manages it (PID ${conflict.pid}), a Pi session or another run. A live manager is never replaced.`);
 	}
-	if (conflict?.kind === "dead") {
-		refuse(`it is still recorded as managed by a process that is gone (PID ${conflict.pid}), and run does not take it over. With the daemon running, release it with \`pi-factory add ${factoryId}\` then \`pi-factory remove ${factoryId}\`.`);
+	if (conflict?.kind === "dead" && !takeover) {
+		refuse(`it is still recorded as managed by a process that is gone (PID ${conflict.pid}). Run again with --takeover to take it over.`);
 	}
-	if (conflict) refuse(conflict.message);
+	if (conflict && conflict.kind !== "dead") refuse(conflict.message);
 	if (view.stopped) refuse("it is stopped, and run does not clear the stop fence. Resume it first.");
 	const hold = view.capacity.blocking_hold;
-	if (hold) {
+	const own = view.queue.find(entry => entry.reference === reference);
+	if (hold && !(hold.factory_id === factoryId && hold.input_id === own?.input_id)) {
 		const owner = hold.factory_id === factoryId ? "" : ` of factory ${hold.factory_id}, which works on the same checkout`;
 		refuse(`capacity is held by run ${hold.task_id} (input ${hold.input_id})${owner}`);
 	}

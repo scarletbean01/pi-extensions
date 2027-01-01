@@ -87,7 +87,7 @@ function usage(): string {
 		"    Without <input-id>, discard shows a numbered list and needs a terminal.",
 		"  pi-factory retry <factory> <input-id> <previous-attempt-id> [--yes]",
 		"  pi-factory submit <factory> [reference] [--file <path>] [--reference <ref>] [--json]",
-		"  pi-factory run <factory> [--file <path|->] [--reference <ref>] [--timeout <seconds>] [--json]",
+		"  pi-factory run <factory> [--file <path|->] [--reference <ref>] [--takeover] [--timeout <seconds>] [--json]",
 		"  pi-factory respond <factory> <request-id> (<choice-id> | --decline) [--guidance <text>] [--file <path|->] [--yes]",
 		"    For respond, --file - requires --yes.",
 		"  pi-factory clear <factory> --reason <text> --evidence <text> --acknowledge-unknown-effects [--yes]",
@@ -195,7 +195,7 @@ async function runConfirmedDaemonCommand(
 	confirmedTimeoutMs?: number,
 	answers?: DaemonRequest["answers"],
 	/** `pi-factory run` sends to its own private manager, and keeps stdout for its one result. */
-	route: { socketPath?: string; out: NodeJS.WriteStream } = { out: process.stdout },
+	route: { socketPath?: string; out: NodeJS.WriteStream; abandon?: AbortSignal } = { out: process.stdout },
 ): Promise<number> {
 	if (isBootstrapWorkerSession(process.env)) {
 		process.stderr.write(`Refusing to run changing command "${action}" from inside a Bootstrap worker session.\n`);
@@ -238,7 +238,7 @@ async function runConfirmedDaemonCommand(
 		if (attempt > 0) {
 			process.stderr.write("The target changed since the previous prompt. Please review the updated facts:\n");
 		}
-		const accepted = await promptConfirmation(prompt);
+		const accepted = await promptConfirmation(prompt, route.abandon);
 		if (!accepted) {
 			process.stderr.write("Cancelled; nothing changed.\n");
 			return DAEMON_EXIT_CODES.error;
@@ -1401,7 +1401,7 @@ async function main(argv: string[]): Promise<number> {
 	if (subcommand === "submit") return runSubmit(rest);
 	if (subcommand === "run") return runRunCommand(rest, {
 		env: process.env, cwd: process.cwd(), bootstrapPath: BOOTSTRAP_EXTENSION_PATH, readBrief: readSubmitBrief,
-		respond: (socketPath, factoryId, requestId, answers) => runConfirmedDaemonCommand("respond", [factoryId, requestId], false, undefined, answers, { socketPath, out: process.stderr }),
+		respond: (socketPath, factoryId, requestId, answers, abandon) => runConfirmedDaemonCommand("respond", [factoryId, requestId], false, undefined, answers, { socketPath, out: process.stderr, abandon }),
 	});
 	if (subcommand === "respond" || subcommand === "clear") return runDecision(subcommand, rest);
 	process.stderr.write(`Unknown subcommand: ${subcommand}\n${usage()}\n`);

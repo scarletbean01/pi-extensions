@@ -25,7 +25,7 @@ const NON_RELEASE_PROOF_MS = 20_000;
 /** Head blockers that do not clear by waiting. A held factory or checkout does. */
 const LASTING_HEAD_BLOCKERS: ReadonlySet<string> = new Set(["preflight", "compatibility", "ceiling", "uncertain", "stopped", "unmanaged"]);
 
-export type RunState = "finished" | "needs_you" | "launch_failed" | "not_started" | "held" | "uncertain" | "timed_out";
+export type RunState = "finished" | "needs_you" | "launch_failed" | "not_started" | "held" | "uncertain" | "timed_out" | "interrupted";
 
 export interface RunStop {
 	state: RunState;
@@ -42,6 +42,9 @@ export interface WaitContext {
 	deadline?: { at: number; seconds: number };
 	advanceErrors: () => Promise<DaemonAdvanceError[]>;
 	assertAlive: () => void;
+	/** What the operator's signals ask for: cancel the run and keep waiting, or leave at once. */
+	signals: { readonly cancel: boolean; readonly leave: boolean };
+	requestCancel: (restartPending: boolean) => void;
 	/** Ask the person at the terminal and send the answer; false leaves the request unanswered. Absent without a terminal. */
 	answer?: (request: DirectionRequestView) => Promise<boolean>;
 }
@@ -181,9 +184,12 @@ function timedOutStop(context: WaitContext, observation: Observation | undefined
 	};
 }
 
-/** Poll the stored records until the input is final, which waits through every pending **Restart**, or `run` has to stop. */
-export async function waitForStop(context: WaitContext): Promise<RunStop> {
-	const { factoryId, inputId, deadline } = context;
+/**
+ * Poll the stored records until the input is final, which waits through every pending **Restart**, or `run` has to
+ * stop. Returns nothing when the operator asked to leave first.
+ */
+export async function waitForStop(context: WaitContext): Promise<RunStop | undefined> {
+	const { factoryId, inputId, deadline, signals } = context;
 	const since = new Map<string, number>();
 	/** True once `holds` has stayed true for `ms`. */
 	const lasted = (key: string, holds: boolean, ms: number): boolean => {
@@ -208,13 +214,15 @@ export async function waitForStop(context: WaitContext): Promise<RunStop> {
 			const { view, detail, input, attempt, requests } = observation;
 			const final = isInputFinal(input);
 			const outcome = final ? inputOutcome(view, input) : undefined;
-			if (requests.length && (!final || outcome === "needs_attention")) {
+			// After Ctrl-C the run is being cancelled: nothing is asked, and only a run that is stuck ends the wait.
+			const cancelling = signals.cancel;
+			if (requests.length && !cancelling && !signals.leave && (!final || outcome === "needs_attention")) {
 				if (!context.answer) return requestsStop(context, requests);
 				const timeLeft = () => !deadline || Date.now() < deadline.at;
 				for (const request of requests) {
-					if (!await context.answer(request)) {
-						return timeLeft() ? requestsStop(context, requests) : timedOutStop(context, observation, deadline!.seconds);
-					}
+					if (await context.answer(request)) continue;
+					if (signals.cancel || signals.leave) break;
+					return timeLeft() ? requestsStop(context, requests) : timedOutStop(context, observation, deadline!.seconds);
 				}
 				since.clear();
 				observation = undefined;
@@ -223,23 +231,25 @@ export async function waitForStop(context: WaitContext): Promise<RunStop> {
 			if (outcome === "needs_attention") return needsYouStop(context, detail);
 			if (outcome === "uncertain") return { state: "uncertain", reason: detail.uncertainty.join("; ") || "The run outcome is uncertain.", nextSteps: [inspectStep(factoryId)] };
 			if (final) return { state: "finished" };
+			if (signals.leave) return undefined;
 
 			const restartPending = Boolean(input.has_pending_restart);
 			const unreleased = attempt && !attempt.release_authorized && (attempt.state === "failed_before_release" || attempt.state === "proven_not_released")
 				? attempt : undefined;
 			const released = Boolean(attempt?.release_authorized) && !restartPending;
+			if (cancelling) context.requestCancel(restartPending);
 			// A Restart is decided with the proof of non-release; until then one may still be queued.
 			const proven = unreleased?.state === "proven_not_released";
 			const willRestart = proven && restartPending && !unreleased?.retry_eligibility?.replaces_pending_restart;
 			const unprovenTooLong = lasted("unproven", Boolean(unreleased) && !proven, NON_RELEASE_PROOF_MS);
-			if (unreleased && ((proven && !willRestart) || unprovenTooLong)) return launchFailedStop(context, unreleased);
-			const launchError = released ? undefined
+			if (unreleased && !cancelling && ((proven && !willRestart) || unprovenTooLong)) return launchFailedStop(context, unreleased);
+			const launchError = released || cancelling ? undefined
 				: (await context.advanceErrors()).find(entry => entry.factory_id === factoryId && entry.phase === "launch");
 			if (lasted("launch-error", Boolean(launchError), LAUNCH_BLOCKED_MS)) return notStartedStop(context, input, launchError!.reason);
 			const head = view.head_status;
-			const blocked = !released && !unreleased && head.input_id === inputId && !head.eligible && LASTING_HEAD_BLOCKERS.has(head.blocking_kind ?? "");
+			const blocked = !cancelling && !released && !unreleased && head.input_id === inputId && !head.eligible && LASTING_HEAD_BLOCKERS.has(head.blocking_kind ?? "");
 			if (lasted("blocked", blocked, LAUNCH_BLOCKED_MS)) return notStartedStop(context, input, head.reason ?? "");
-			const needsYou = released && detail.needs_you_items.some(item => !item.request_id);
+			const needsYou = !cancelling && released && detail.needs_you_items.some(item => !item.request_id);
 			if (lasted("needs-you", needsYou, NEEDS_YOU_MS)) return needsYouStop(context, detail);
 			if (lasted("uncertain", detail.uncertain, STILL_HELD_MS)) {
 				return { state: "uncertain", reason: detail.uncertainty.join("; ") || "The run's evidence is uncertain.", nextSteps: [inspectStep(factoryId), handOver(factoryId)] };
@@ -251,6 +261,7 @@ export async function waitForStop(context: WaitContext): Promise<RunStop> {
 				return { state: "held", reason: `The run ended but its capacity is still held${why ? `: ${why}` : "."}`, nextSteps: [inspectStep(factoryId), handOver(factoryId)] };
 			}
 		}
+		if (signals.leave) return undefined;
 		if (deadline && Date.now() >= deadline.at) return timedOutStop(context, observation, deadline.seconds);
 		context.assertAlive();
 		await delay(WAIT_POLL_MS);

@@ -34,7 +34,9 @@ export function setupRun(t: TestContext) {
 	const agentDir = join(f.home, ".pi", "agent");
 	const bootstrapStateDir = join(agentDir, "bootstrap-sessions");
 	const runCwd = join(f.root, "run-cwd");
-	for (const dir of [stateDir, coordDir, agentDir, bootstrapStateDir, runCwd]) mkdirSync(dir, { recursive: true });
+	// The private manager's socket directory is made here, so a leftover one is seen and removed with the fixture.
+	const tmpDir = join(f.root, "tmp");
+	for (const dir of [stateDir, coordDir, agentDir, bootstrapStateDir, runCwd, tmpDir]) mkdirSync(dir, { recursive: true });
 	const statePath = join(stateDir, "factories.sqlite");
 	const coordinationPath = join(coordDir, "factory-coordination.sqlite");
 	const ops = factoryOperations(statePath, f.service, { coordinationPath });
@@ -47,6 +49,7 @@ export function setupRun(t: TestContext) {
 		PI_BOOTSTRAP_STATE_DIR: bootstrapStateDir,
 		PI_FACTORY_COORDINATION_DIR: coordDir,
 		PI_BOOTSTRAP_HOST: "hc",
+		TMPDIR: tmpDir,
 	};
 	const publish = (name: string, script: string, extra: Partial<GenerateRequest> = {}) =>
 		ops({ action: "publish", name, draft: commandDraft(f.cwd, script, extra), sessionModel });
@@ -91,13 +94,49 @@ export function setupRun(t: TestContext) {
 			`esac`,
 		].join("\n"));
 	};
-	return { f, ops, env, runCwd, stateDir, statePath, coordinationPath, agentDir, brief, publish, leaveDeadManager, breakLaunches, breakHost, restoreHc, stubAgentNodes };
+	/** A Command node that finishes when the gate opens, or when a failed test has already removed the fixture. */
+	const gatePath = join(f.root, "gate");
+	const gated = `const fs = require("node:fs"); const wait = () => fs.existsSync(${JSON.stringify(gatePath)}) || !fs.existsSync(${JSON.stringify(f.root)}) ? process.exit(0) : setTimeout(wait, 50); wait();`;
+	const openGate = () => writeFileSync(gatePath, "");
+	/** Start `run` on the gated factory and return once its node is running. `detached` gives the CLI its own process group, as a terminal's job has. */
+	const startGatedRun = async (args: string[] = []) => {
+		const published = publish("demo", gated);
+		const run = startCli(["run", "demo", "--file", brief, "--json", ...args], env, runCwd, 120_000, true);
+		await waitFor(() => runCli(["status", "demo", "--json"], env, runCwd), result => JSON.parse(result.stdout).state === "running");
+		return { published, run };
+	};
+	/** Freeze the Command node's runner, so that a cancelled run cannot settle until it is woken. */
+	const freezeNode = () => {
+		const runner = processesUsing(stateDir).find(line => line.includes("command-runner.ts"));
+		assert.ok(runner, "no command runner");
+		const pid = Number(runner.split(":")[0]);
+		process.kill(pid, "SIGSTOP");
+		const wake = () => { try { process.kill(pid, "SIGCONT"); } catch { /* already gone */ } };
+		t.after(wake);
+		return wake;
+	};
+	/**
+	 * Make the chosen `hc` subcommands hang until the returned function lets them go. Whatever still hangs when the
+	 * test ends is killed, so that no process outlives it.
+	 */
+	const stallHc = (...subcommands: string[]) => {
+		const open = join(f.root, "hc-open");
+		const matches = subcommands.map(name => `[ "$1" = ${name} ]`).join(" || ");
+		interceptHc(`if ${matches}; then while [ -d ${JSON.stringify(f.root)} ] && [ ! -e ${JSON.stringify(open)} ]; do sleep 0.1; done; fi`);
+		t.after(() => {
+			for (const line of processesUsing(stateDir)) {
+				try { process.kill(Number(line.split(":")[0]), "SIGKILL"); } catch { /* already gone */ }
+			}
+		});
+		return () => writeFileSync(open, "");
+	};
+	return { f, ops, env, runCwd, stateDir, statePath, tmpDir, coordinationPath, agentDir, brief, publish, leaveDeadManager, breakLaunches, breakHost, restoreHc, stubAgentNodes, openGate, startGatedRun, freezeNode, stallHc };
 }
 
 interface CliResult { status: number | null; stdout: string; stderr: string }
 
-export function startCli(args: string[], env: NodeJS.ProcessEnv, cwd: string, timeoutMs = 60_000) {
-	const child = spawn(PI_FACTORY_BIN, args, { env, cwd, stdio: ["ignore", "pipe", "pipe"] });
+export function startCli(args: string[], env: NodeJS.ProcessEnv, cwd: string, timeoutMs = 60_000, detached = false) {
+	const child = spawn(PI_FACTORY_BIN, args, { env, cwd, stdio: ["ignore", "pipe", "pipe"], detached });
 	let stdout = "";
 	let stderr = "";
 	child.stdout.on("data", chunk => { stdout += chunk.toString(); });
@@ -110,7 +149,7 @@ export function startCli(args: string[], env: NodeJS.ProcessEnv, cwd: string, ti
 		child.once("error", error => { clearTimeout(timer); rejectDone(error); });
 		child.once("close", status => { clearTimeout(timer); resolveDone({ status, stdout, stderr }); });
 	});
-	return { child, done };
+	return { child, done, progress: () => stderr };
 }
 
 export const runCli = (args: string[], env: NodeJS.ProcessEnv, cwd: string) => startCli(args, env, cwd).done;

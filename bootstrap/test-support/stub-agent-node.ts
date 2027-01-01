@@ -38,8 +38,10 @@ if (!config.intervention) {
 			evidence: ["src/api.ts removes a flag"],
 			choices: config.intervention.choices.map(choice => choice.choice_id),
 		});
-		if (answered.isError) throw new Error(answered.content[0].text);
-		await worker.complete({ status: "success", summary: "Done", detail: "Done as directed" });
+		if (!answered.isError) await worker.complete({ status: "success", summary: "Done", detail: "Done as directed" });
+		// The request closes when the run is cancelled; a real agent records that as it ends its turn.
+		else if (answered.details?.status === "terminated") await worker.beforeStart();
+		else throw new Error(answered.content[0].text);
 	} catch (error) {
 		atomicJson(join(config.session_dir, `${config.instance_id}.stub-error.json`), String(error instanceof Error ? error.stack : error));
 		process.exitCode = 1;

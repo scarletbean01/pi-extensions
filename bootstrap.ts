@@ -1099,15 +1099,19 @@ export default function (pi: ExtensionAPI) {
 			const brief = requireControlText(req, "brief");
 			const { factoryId } = resolveFactoryTarget(target);
 			const authority = ensureAuthority(ctx);
+			const takeover = req.answers?.takeover === true;
 			const assertStillRunnable = () => {
 				const view = factory({ action: "inspect", factory_id: factoryId });
-				assertRunnable(view, reference, inspectAddManagerConflict(factoryStore, factoryId, authority));
-				return view;
+				const conflict = inspectAddManagerConflict(factoryStore, factoryId, authority);
+				assertRunnable(view, reference, conflict, takeover);
+				return { view, conflict };
 			};
-			const view = assertStillRunnable();
+			const { view, conflict } = assertStillRunnable();
 			const { env, home } = service.getEnvironment();
 			assertProjectTrusted(ctx, piAgentDir(env, home), view.definition?.project_cwd, "Factory run");
-			factory({ action: "resume", factory_id: factoryId, authority, keep_stop_fence: true });
+			// Both keep the stop fence, and both refuse if another process has claimed the factory meanwhile.
+			if (conflict?.kind === "dead") factory({ action: "takeover", factory_id: factoryId, authority, confirmed_manager_incarnation_id: conflict.incarnation_id });
+			else factory({ action: "resume", factory_id: factoryId, authority, keep_stop_fence: true });
 			try {
 				// The claim is exclusive, so what is still true here stays true until the input is accepted.
 				assertStillRunnable();
@@ -1122,24 +1126,53 @@ export default function (pi: ExtensionAPI) {
 				throw error;
 			}
 		}
+		if (runManagerMode && action === "cancel_input") {
+			const [target, inputId] = rest;
+			const { factoryId } = resolveFactoryTarget(target);
+			const authority = ensureAuthority(ctx);
+			const view = factory({ action: "inspect", factory_id: factoryId });
+			const entry = listRemovableInputs(view).find(item => item.input_id === inputId);
+			// The operator's Ctrl-C is the confirmation, of a cancellation and of a discard alike.
+			const confirm = async () => true;
+			if (entry?.kind === "running_input") {
+				await factory({ action: "cancel_run", factory_id: factoryId, input_id: inputId, attempt_id: entry.attempt_id!, task_id: entry.task_id!, authority, confirm });
+				return { cancelled: "run" };
+			}
+			if (entry) {
+				await factory({ action: "discard", factory_id: factoryId, input_id: inputId, authority, confirm });
+				return { cancelled: "input" };
+			}
+			if (view.queue.some(item => item.input_id === inputId && !isInputFinal(item))) throw new Error("its launch is still starting");
+			return { cancelled: "nothing" };
+		}
 		if (runManagerMode && action === "finish_run") {
 			const { factoryId } = resolveFactoryTarget(rest[0]);
 			const authority = ensureAuthority(ctx);
+			// A `run` that is leaving asks again while the passes below are in flight, and does not wait for them.
+			const leaving = options.controlRequest?.answers?.leaving === true;
 			const watch = watchedFactories.get(factoryId);
-			try {
-				if (watch && factory({ action: "inspect", factory_id: factoryId }).queue.every(isInputFinal)) {
-					// Finish any pass in flight, then one more, so that what the ended run left is closed before handing back.
-					for (let pass = 0; pass < 2; pass++) await watch.scheduler.advance().catch(() => { /* reported by the watcher */ });
+			if (!leaving) {
+				try {
+					if (watch && factory({ action: "inspect", factory_id: factoryId }).queue.every(isInputFinal)) {
+						// Finish any pass in flight, then one more, so that what the ended run left is closed before handing back.
+						for (let pass = 0; pass < 2; pass++) await watch.scheduler.advance().catch(() => { /* reported by the watcher */ });
+						if (watchedFactories.get(factoryId) !== watch) return;
+					}
+				} catch (error) {
+					ctx.ui.notify(`Factory ${factoryId}: closing passes skipped: ${errorMessage(error)}`, "warning");
 				}
-			} catch (error) {
-				ctx.ui.notify(`Factory ${factoryId}: closing passes skipped: ${errorMessage(error)}`, "warning");
 			}
 			unwatchFactory(factoryId);
 			// Let a launch or settlement in flight, which has its own timeouts, record its evidence under this authority.
-			await watch?.scheduler.idle();
-			const released = factory({ action: "release", factory_id: factoryId, authority });
+			if (!leaving) await watch?.scheduler.idle();
+			try {
+				factory({ action: "release", factory_id: factoryId, authority });
+			} catch (error) {
+				// The request this one replaces may have released it just before.
+				if (factory({ action: "inspect", factory_id: factoryId }).factory.management !== "unmanaged") throw error;
+			}
 			removeRunMarker(factoryStore, factoryId);
-			return released;
+			return;
 		}
 		return executeLegacyFactoryCommand(tokens, ctx, options);
 	};

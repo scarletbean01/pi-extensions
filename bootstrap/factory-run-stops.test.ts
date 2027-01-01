@@ -199,6 +199,8 @@ function runInTerminal(t: TestContext, { env, runCwd, brief }: Setup, factory: s
 	return {
 		done,
 		output: () => output,
+		/** Close the terminal, as closing its window does: the command gets a hang-up. */
+		close: () => { child.kill("SIGKILL"); },
 		async reply(question: RegExp, answer: string) {
 			await waitFor(async () => output.slice(read), unread => question.test(unread));
 			read = output.length;
@@ -223,6 +225,50 @@ test("pi-factory run asks a pending Direction request at the terminal, sends the
 	const [request] = setup.ops({ action: "requests", factory_id: factoryId });
 	assert.equal(request!.response_recorded, true);
 });
+
+/** No process of the run is left but what its nodes started. */
+const ownProcesses = (stateDir: string) => processesUsing(stateDir).filter(line => /--mode rpc|factory\/cli\.ts/.test(line));
+
+test("pi-factory run cancels the run on Ctrl-C typed at the Direction question", { timeout: 150_000 }, async t => {
+	const setup = setupRun(t);
+	if (!await hasPi(t, setup.env)) return;
+	const factoryId = publishAsking(setup);
+
+	const run = runInTerminal(t, setup, "ask");
+	await run.reply(/Choose 1-2 or d/, "\x03");
+
+	assert.equal(await run.done, 5, run.output());
+	assert.match(run.output(), /Press Ctrl-C again/);
+	assert.match(run.output(), /Outcome: cancelled/);
+	const view = inspect(setup, factoryId);
+	assert.equal(view.factory.management, "unmanaged");
+	assert.equal(view.capacity.blocking_hold, undefined);
+	assert.deepEqual(ownProcesses(setup.stateDir), []);
+	const [request] = setup.ops({ action: "requests", factory_id: factoryId });
+	assert.equal(request!.response_recorded, false);
+});
+
+for (const end of ["SIGTERM", "a closed terminal"] as const) {
+	test(`pi-factory run releases the factory on ${end} at the Direction question`, { timeout: 150_000 }, async t => {
+		const setup = setupRun(t);
+		if (!await hasPi(t, setup.env)) return;
+		const factoryId = publishAsking(setup);
+
+		const run = runInTerminal(t, setup, "ask");
+		await waitFor(async () => run.output(), output => /Choose 1-2 or d/.test(output));
+		if (end === "SIGTERM") {
+			const cli = ownProcesses(setup.stateDir).find(line => line.includes("factory/cli.ts"))!;
+			process.kill(Number(cli.split(":")[0]), "SIGTERM");
+			assert.equal(await run.done, 7, run.output());
+			assert.match(run.output(), /Interrupted: released the factory/);
+		} else {
+			run.close();
+		}
+
+		await waitFor(async () => ownProcesses(setup.stateDir), left => left.length === 0, 20_000);
+		assertReleasedAndHeld(setup, factoryId, "released");
+	});
+}
 
 test("pi-factory run exits 6 for a used-up revision loop after its response, and does not clear it", { timeout: 180_000 }, async t => {
 	const setup = setupRun(t);
