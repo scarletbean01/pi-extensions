@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
-import { isInputFinal } from "../bootstrap/factory-records.ts";
+import type { DirectionRequestView } from "../bootstrap/factory-requests.ts";
 import { errorMessage } from "../bootstrap/session-store.ts";
 import {
 	DAEMON_EXIT_CODES,
@@ -22,21 +22,21 @@ import {
 	resolveFactoryStatePath,
 	sendDaemonRequest,
 	spawnManagerPi,
+	type DaemonAdvanceError,
 	type DaemonRequest,
 } from "./daemon.ts";
 import type { Inspection } from "./operations.ts";
-import { deriveRunOutcome } from "./queue.ts";
 import { RUN_MANAGER_ENV } from "./run-manager.ts";
-import { resolveFactoryTarget, stripTerminalControl, type ViewerReader } from "./status.ts";
+import { askDirection } from "./run-prompt.ts";
+import { holdsCapacity, inputOutcome, waitForStop, type RunState, type RunStop } from "./run-wait.ts";
+import { resolveFactoryTarget, stripTerminalControl } from "./status.ts";
 import { createViewerReader } from "./viewer/server.ts";
 
 /** Exit codes of `run` only. The others keep the daemon CLI's meanings. */
-const RUN_EXIT_CODES = { succeeded: 0, notSucceeded: 5 } as const;
+const RUN_EXIT_CODES = { succeeded: 0, notSucceeded: 5, needsYou: 6, stillHeld: 7 } as const;
 
-const HELP = "Usage: pi-factory run <factory> [--file <path|->] [--reference <ref>] [--json]";
+const HELP = "Usage: pi-factory run <factory> [--file <path|->] [--reference <ref>] [--timeout <seconds>] [--json]";
 const MANAGER_READY_TIMEOUT_MS = 120_000;
-const WAIT_POLL_MS = 250;
-const MAX_CONSECUTIVE_READ_FAILURES = 40;
 
 export interface RunCommandContext {
 	env: NodeJS.ProcessEnv;
@@ -44,6 +44,8 @@ export interface RunCommandContext {
 	bootstrapPath: string;
 	/** Reads the brief from a file, or from standard input when no path or `-` is given. */
 	readBrief: (filePath: string | undefined) => Promise<string>;
+	/** Confirm and send a response to the manager at `socketPath`, as `respond` does; returns its exit code. */
+	respond: (socketPath: string, factoryId: string, requestId: string, answers: Record<string, unknown>) => Promise<number>;
 }
 
 interface RunResult {
@@ -52,7 +54,12 @@ interface RunResult {
 	input_id: string;
 	reference: string;
 	run_ids: string[];
+	/** The **Run outcome**, or where the input is while it has none. */
 	outcome: string;
+	state: RunState;
+	reason?: string;
+	request_ids?: string[];
+	next_steps?: string[];
 }
 
 interface StartedRun {
@@ -67,6 +74,7 @@ function isStartedRun(value: unknown): value is StartedRun {
 }
 
 interface PrivateManager {
+	socketPath: string;
 	/** Send one control request; a refusal or a lost manager throws with the reason. */
 	request(request: Omit<DaemonRequest, "id">): Promise<unknown>;
 	assertAlive(): void;
@@ -140,6 +148,7 @@ async function startPrivateManager(context: RunCommandContext, statePath: string
 	}
 
 	return {
+		socketPath,
 		assertAlive,
 		stop,
 		async request(request) {
@@ -157,31 +166,11 @@ async function startPrivateManager(context: RunCommandContext, statePath: string
 	};
 }
 
-function inspectFactory(reader: ViewerReader, factoryId: string): Inspection {
-	return reader.op({ action: "inspect", factory_id: factoryId });
-}
-
-/** Poll the stored records until the input is final, which waits through every pending **Restart**. */
-async function waitUntilFinal(reader: ViewerReader, factoryId: string, inputId: string, manager: PrivateManager): Promise<Inspection> {
-	let failures = 0;
-	for (;;) {
-		try {
-			const view = inspectFactory(reader, factoryId);
-			const input = view.queue.find(entry => entry.input_id === inputId);
-			if (input && isInputFinal(input)) return view;
-			failures = 0;
-		} catch (error) {
-			if (++failures >= MAX_CONSECUTIVE_READ_FAILURES) throw error;
-		}
-		manager.assertAlive();
-		await delay(WAIT_POLL_MS);
-	}
-}
-
-function buildResult(view: Inspection, inputId: string): RunResult {
+function buildResult(view: Inspection, inputId: string, stop: RunStop): RunResult {
 	const input = view.queue.find(entry => entry.input_id === inputId)!;
 	const runs = view.attempts.filter(attempt => attempt.input_id === inputId && attempt.release_authorized);
-	const outcome = input.disposition === "settled" ? deriveRunOutcome(runs.at(-1)) ?? "uncertain" : input.disposition;
+	const outcome = inputOutcome(view, input);
+	const leftHeld = stop.state === "finished" && holdsCapacity(view, inputId);
 	return {
 		factory_id: view.factory.factory_id,
 		factory_name: view.factory.name,
@@ -189,24 +178,54 @@ function buildResult(view: Inspection, inputId: string): RunResult {
 		reference: input.reference,
 		run_ids: runs.map(attempt => attempt.task_id),
 		outcome,
+		state: leftHeld ? "held" : stop.state,
+		...(leftHeld ? {
+			reason: `The run finished but its capacity is still held by run ${view.capacity.blocking_hold!.task_id}.`,
+			next_steps: [`Look: pi-factory status ${view.factory.factory_id}`],
+		} : {}),
+		...(stop.reason ? { reason: stop.reason } : {}),
+		...(stop.requestIds ? { request_ids: stop.requestIds } : {}),
+		...(stop.nextSteps ? { next_steps: stop.nextSteps } : {}),
 	};
 }
 
 function formatResult(result: RunResult): string {
+	const clean = (value: string) => stripTerminalControl(value);
 	return [
-		`Outcome: ${stripTerminalControl(result.outcome)}`,
-		`Factory: ${stripTerminalControl(result.factory_name)} (${result.factory_id})`,
+		...(result.state === "finished" ? [] : [`State: ${result.state.replaceAll("_", " ")}`]),
+		...(result.reason ? [`Reason: ${clean(result.reason)}`] : []),
+		`Outcome: ${clean(result.outcome)}`,
+		`Factory: ${clean(result.factory_name)} (${result.factory_id})`,
 		`Input ID: ${result.input_id}`,
-		`Reference: ${stripTerminalControl(result.reference)}`,
+		`Reference: ${clean(result.reference)}`,
 		`Run IDs: ${result.run_ids.join(", ") || "none"}`,
+		...(result.request_ids ? [`Request IDs: ${result.request_ids.join(", ")}`] : []),
+		...(result.next_steps ? ["Next:", ...result.next_steps.map(step => `  ${clean(step)}`)] : []),
 	].join("\n");
 }
 
-async function runOneInput(context: RunCommandContext, target: string, reference: string, brief: string): Promise<RunResult> {
+function exitCodeOf(result: RunResult, held: boolean): number {
+	if (result.state === "finished") return result.outcome === "succeeded" ? RUN_EXIT_CODES.succeeded : RUN_EXIT_CODES.notSucceeded;
+	if (result.state === "needs_you") return RUN_EXIT_CODES.needsYou;
+	// Nothing ran and nothing is held: the launch is simply refused.
+	if (result.state === "not_started" && !held) return DAEMON_EXIT_CODES.error;
+	return RUN_EXIT_CODES.stillHeld;
+}
+
+interface RunRequest {
+	target: string;
+	reference: string;
+	brief: string;
+	timeoutSeconds?: number;
+}
+
+async function runOneInput(context: RunCommandContext, { target, reference, brief, timeoutSeconds }: RunRequest): Promise<{ result: RunResult; held: boolean }> {
+	const deadline = timeoutSeconds === undefined ? undefined : { at: Date.now() + timeoutSeconds * 1000, seconds: timeoutSeconds };
 	const statePath = resolveFactoryStatePath(context.env);
 	const reader = createViewerReader({ statePath, env: context.env });
 	const { factoryId } = resolveFactoryTarget(reader, target);
-	const current = inspectFactory(reader, factoryId);
+	const inspect = () => reader.op({ action: "inspect", factory_id: factoryId });
+	const current = inspect();
 	if (current.factory.management === "managed") {
 		const daemon = await probeDaemon(resolveDaemonSocketPath(context.env));
 		if (daemon.running && current.manager_pid !== undefined && current.manager_pid === (daemon.manager_pid ?? daemon.pid)) {
@@ -215,12 +234,31 @@ async function runOneInput(context: RunCommandContext, target: string, reference
 	}
 
 	const manager = await startPrivateManager(context, statePath);
+	const answer = async (request: DirectionRequestView): Promise<boolean> => {
+		const given = await askDirection(request, deadline?.at);
+		if (!given) return false;
+		const { briefPath, ...answers } = given;
+		const newBrief = briefPath ? { brief: await context.readBrief(briefPath) } : {};
+		return await context.respond(manager.socketPath, factoryId, request.request_id, { ...answers, ...newBrief }) === DAEMON_EXIT_CODES.ok;
+	};
 	try {
 		const started = await manager.request({ action: "start_run", args: [factoryId, reference], answers: { brief } });
 		if (!isStartedRun(started)) throw new Error("The private manager did not return the accepted input.");
+		let stop: RunStop;
 		try {
 			process.stderr.write(`Accepted input ${started.input_id} (reference ${stripTerminalControl(started.reference)}); waiting until it is final.\n`);
-			return buildResult(await waitUntilFinal(reader, factoryId, started.input_id, manager), started.input_id);
+			stop = await waitForStop({
+				reader,
+				factoryId,
+				inputId: started.input_id,
+				deadline,
+				assertAlive: manager.assertAlive,
+				advanceErrors: async () => {
+					const status = await manager.request({ action: "ping" }) as { advance_errors?: DaemonAdvanceError[] };
+					return status.advance_errors ?? [];
+				},
+				...(process.stdin.isTTY && process.stderr.isTTY && !process.stdin.readableEnded ? { answer } : {}),
+			});
 		} finally {
 			try {
 				await manager.request({ action: "finish_run", args: [factoryId] });
@@ -228,6 +266,8 @@ async function runOneInput(context: RunCommandContext, target: string, reference
 				process.stderr.write(`Could not release the factory: ${errorMessage(error)}\n`);
 			}
 		}
+		const view = inspect();
+		return { result: buildResult(view, started.input_id, stop), held: holdsCapacity(view, started.input_id) };
 	} finally {
 		await manager.stop();
 	}
@@ -242,6 +282,7 @@ export async function runRunCommand(args: string[], context: RunCommandContext):
 				help: { type: "boolean", short: "h" },
 				file: { type: "string", short: "f" },
 				reference: { type: "string" },
+				timeout: { type: "string" },
 				json: { type: "boolean" },
 			},
 			allowPositionals: true,
@@ -260,12 +301,17 @@ export async function runRunCommand(args: string[], context: RunCommandContext):
 		process.stderr.write(`${HELP}\n`);
 		return DAEMON_EXIT_CODES.usage;
 	}
+	const timeoutSeconds = values.timeout === undefined ? undefined : Number(values.timeout);
+	if (timeoutSeconds !== undefined && !(Number.isFinite(timeoutSeconds) && timeoutSeconds > 0)) {
+		process.stderr.write(`--timeout needs a positive number of seconds\n${HELP}\n`);
+		return DAEMON_EXIT_CODES.usage;
+	}
 	if (isBootstrapWorkerSession(context.env)) {
 		process.stderr.write('Refusing to run changing command "run" from inside a Bootstrap worker session.\n');
 		return DAEMON_EXIT_CODES.error;
 	}
 	const reference = values.reference ?? `run-${randomUUID()}`;
-	const result = await runOneInput(context, target, reference, await context.readBrief(values.file));
+	const { result, held } = await runOneInput(context, { target, reference, brief: await context.readBrief(values.file), timeoutSeconds });
 	process.stdout.write(`${values.json ? JSON.stringify(result, null, 2) : formatResult(result)}\n`);
-	return result.outcome === "succeeded" ? RUN_EXIT_CODES.succeeded : RUN_EXIT_CODES.notSucceeded;
+	return exitCodeOf(result, held);
 }

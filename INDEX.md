@@ -355,6 +355,7 @@ Folder: `bootstrap/`
 | [factory-daemon-status.test.ts](bootstrap/factory-daemon-status.test.ts) | Plain-Node `pi-factory status` CLI tests (wrapper, list, detail, graph, queue, requests, attention, damaged/uncertain) |
 | [factory-daemon-control.test.ts](bootstrap/factory-daemon-control.test.ts) | Real `pi-factory serve` / `add` daemon control socket tests (permissions, confirmations, stopped preservation, live-manager refusal, down vs lost connection, worker and trust refusals) |
 | [factory-run.test.ts](bootstrap/factory-run.test.ts) | Real `pi-factory run` tests with a private manager and fake `hc`: outcomes and exit codes, Restarts, refusals, trust, release, daemon coexistence, `status` advice |
+| [factory-run-stops.test.ts](bootstrap/factory-run-stops.test.ts) | Real `pi-factory run` tests of each early stop: Direction requests with and without a terminal, needs you, launch failures, `--timeout`, uncertain evidence |
 | [factory-daemon-discard.test.ts](bootstrap/factory-daemon-discard.test.ts) | Real `pi-factory discard` process tests (numbered lists on a pseudo-terminal, confirmations, cancellation of the running input, refusals) |
 | [factory-daemon-submit.test.ts](bootstrap/factory-daemon-submit.test.ts) | Real `pi-factory submit` / daemon unattended execution tests with executable fake `hc` on `PATH` (file/stdin preservation, idempotent receipts, Command node launch/settlement, watcher context isolation, daemon logs, multi-checkout, terminal cleanup behavior) |
 | [factory-daemon-monitor.test.ts](bootstrap/factory-daemon-monitor.test.ts) | Plain-Node `pi-factory monitor` process tests (cadence, SIGQUIT/SIGTSTP restoration, cell-width content, bounded queue, retries, arguments) |
@@ -384,6 +385,8 @@ Folder: `bootstrap/test-support/`
 | [fake-hc.ts](bootstrap/test-support/fake-hc.ts) | Stateful fake `hc` executor |
 | [fake-hc-bin.mjs](bootstrap/test-support/fake-hc-bin.mjs) | Executable fake `hc` binary for process-seam tests (`server status`, `run`, `get`, `ls`, `kill`, `rm`, `send`, detached background launchers) |
 | [fake-hc-path.ts](bootstrap/test-support/fake-hc-path.ts) | Test helper placing `fake-hc-bin.mjs` on `PATH` and inspecting recorded calls, terminals, and sent messages |
+| [factory-run-fixture.ts](bootstrap/test-support/factory-run-fixture.ts) | Shared fixture of the `pi-factory run` tests |
+| [stub-agent-node.ts](bootstrap/test-support/stub-agent-node.ts) | Stands in for an agent node under the fake `hc`: asks for direction, or idles |
 | [factory-ladder-helpers.ts](bootstrap/test-support/factory-ladder-helpers.ts) | Shared factory ladder helpers |
 | [factory-viewer-fixture.ts](bootstrap/test-support/factory-viewer-fixture.ts) | Proves the viewer leaves state unchanged |
 | [factory-viewer-manual-fixture.ts](bootstrap/test-support/factory-viewer-manual-fixture.ts) | Builds a factory fixture for manual viewer acceptance |
@@ -489,7 +492,9 @@ Folder: `factory/`
 | [viewer/server.ts](factory/viewer/server.ts) | Loopback-only, GET-only HTTP server |
 | [cli.ts](factory/cli.ts) | Entry point of the plain-Node [`pi-factory` CLI](docs/factory-guide.md#pi-factory-command-reference), invoked by the root `pi-factory` wrapper |
 | [daemon.ts](factory/daemon.ts) | Daemon control socket server/client, protocol framing, lockfile, `pi --mode rpc` wrapper, confirmation prompt, and worker-session guard |
-| [run.ts](factory/run.ts) | `pi-factory run`: private manager, wait until the input is final, release, result and exit code |
+| [run.ts](factory/run.ts) | `pi-factory run`: private manager, release, result and exit code |
+| [run-wait.ts](factory/run-wait.ts) | What `run` waits for, and why it stops early |
+| [run-prompt.ts](factory/run-prompt.ts) | The terminal question `run` asks for a Direction request |
 | [run-manager.ts](factory/run-manager.ts) | What the private manager refuses, and the marker that tells `status` a run manages a factory |
 | [status.ts](factory/status.ts) | Read-only terminal status projection and formatter reusing viewer snapshot, queue table, and Run graph renderers |
 

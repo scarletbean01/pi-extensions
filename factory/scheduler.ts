@@ -22,6 +22,10 @@ export function createFactoryQueueScheduler(options: {
 	};
 	let inFlight: Promise<void> | undefined;
 	return {
+		/** Wait for a pass in flight, without starting one. */
+		idle(): Promise<void> {
+			return inFlight?.catch(() => { /* reported by the watcher */ }) ?? Promise.resolve();
+		},
 		advance(): Promise<void> {
 			return inFlight ??= (() => {
 				let phase: DaemonAdvanceErrorPhase = "advance";

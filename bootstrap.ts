@@ -1126,11 +1126,17 @@ export default function (pi: ExtensionAPI) {
 			const { factoryId } = resolveFactoryTarget(rest[0]);
 			const authority = ensureAuthority(ctx);
 			const watch = watchedFactories.get(factoryId);
-			if (watch && factory({ action: "inspect", factory_id: factoryId }).queue.every(isInputFinal)) {
-				// Finish any pass in flight, then one more, so that what the ended run left is closed before handing back.
-				for (let pass = 0; pass < 2; pass++) await watch.scheduler.advance().catch(() => { /* reported by the watcher */ });
+			try {
+				if (watch && factory({ action: "inspect", factory_id: factoryId }).queue.every(isInputFinal)) {
+					// Finish any pass in flight, then one more, so that what the ended run left is closed before handing back.
+					for (let pass = 0; pass < 2; pass++) await watch.scheduler.advance().catch(() => { /* reported by the watcher */ });
+				}
+			} catch (error) {
+				ctx.ui.notify(`Factory ${factoryId}: closing passes skipped: ${errorMessage(error)}`, "warning");
 			}
 			unwatchFactory(factoryId);
+			// Let a launch or settlement in flight, which has its own timeouts, record its evidence under this authority.
+			await watch?.scheduler.idle();
 			const released = factory({ action: "release", factory_id: factoryId, authority });
 			removeRunMarker(factoryStore, factoryId);
 			return released;

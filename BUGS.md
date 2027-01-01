@@ -795,11 +795,6 @@ Priorities:
 - **What happens:** factories whose inspection throws are counted and mentioned only when zero factories have removable work; if at least one other factory has work, skipped factories are omitted silently.
 - **Fix:** mention skipped uninspectable factories in a warning or picker note even when other candidates exist.
 
-### BUG-236: A failed inspection skips releasing the factory after `run`
-- **Where:** `bootstrap.ts` (`finish_run`), `factory/run.ts`. **Found:** one-shot run ticket 11 review 1. **Owner:** none yet.
-- **What happens:** the optional closing passes are guarded by an `inspect` that can throw; a throw skips `release`. `run` prints "Could not release the factory", still exits 0 or 5, and the factory stays recorded under a dead process, which the next `run` refuses. Found by reading, not reproduced.
-- **Fix:** attempt the release even if the inspection fails.
-
 ### BUG-237: `PI_FACTORY_RUN_MANAGER` is not stripped like the daemon variables
 - **Where:** `bootstrap/launch.ts` (three strip lists), `factory/daemon.ts` (`runDaemonServe`). **Found:** one-shot run ticket 11 review 1. **Owner:** none yet.
 - **What happens:** `serve` started with the variable set reports ready but attempts no member takeover and says nothing. Reach is small: Command nodes did not receive it.
@@ -809,11 +804,6 @@ Priorities:
 - **Where:** `factory/run-manager.ts`. **Found:** one-shot run ticket 11 review 1. **Owner:** none yet.
 - **What happens:** if the daemon manages the factory but misses the probe, or listens on another socket, the refusal says "a Pi session or another run".
 - **Fix:** name the daemon in the text.
-
-### BUG-239: The killed-run test leaves a temporary directory
-- **Where:** `bootstrap/factory-run.test.ts`. **Found:** one-shot run ticket 11 review 1. **Owner:** none yet.
-- **What happens:** each run leaves an empty `/tmp/pi-run-*` directory.
-- **Fix:** set `TMPDIR` inside the fixture, or remove the directory.
 
 ### BUG-240: The guide does not say that `hc` may keep running after `run`
 - **Where:** `docs/factory-guide.md`. **Found:** one-shot run ticket 11 review 1. **Owner:** none yet.
@@ -884,3 +874,4 @@ Priorities:
 - **Factory daemon ticket 08, review 1:** BUG-232 (direction-request schema check omitted the v20 apply provenance table) and BUG-233 (stale v19 references in the direction and alignment docs) are fixed.
 - **Status performance review 1:** BUG-222 (inspection scanning the checkout for a waiting direction request) and BUG-223 (a remembered record skipping the symlink check) are fixed.
 - **Ticket 09 review 1:** F3 (duplicate factory-list completion cache lookup in `getFactoryArgumentCompletions`) and F4 (unused `cannot_settle`/`clearance_eligible` fields on `RemovableInputEntry`) are fixed alongside S1 and S2.
+- **One-shot run ticket 12:** BUG-236 (a failed inspection skipped releasing the factory after `run`) and BUG-239 (the killed-run test left a temporary directory) are fixed.

@@ -57,20 +57,35 @@ To get a result from one brief without `pi-factory serve`, for example in a scri
 pi-factory run check-project --file brief.txt --reference check-001 --json
 ```
 
-`run` needs `pi` and a reachable Host backend (an `hc` core may be running); "without a daemon" means without `pi-factory serve`. It starts a private manager, a wrapped Pi as `serve` is, for that one factory on its own socket, and neither takes the daemon's lock or socket nor takes over daemon members. It claims the factory, accepts the brief as one Factory input, waits until the input is final (through any automatic **Restarts**, each reported), releases the factory and exits. Start it from a trusted directory: launching needs the same trust as in Pi. It asks for no confirmation and is refused inside Bootstrap worker sessions.
+`run` needs `pi` and a reachable Host backend (an `hc` core may be running); "without a daemon" means without `pi-factory serve`. It starts a private manager, a wrapped Pi as `serve` is, for that one factory on its own socket, and neither takes the daemon's lock or socket nor takes over daemon members. It claims the factory, accepts the brief as one Factory input, waits until the input is final (through any automatic **Restarts**, each reported) or until it [has to stop](#when-run-stops-early), releases the factory and exits. Start it from a trusted directory: launching needs the same trust as in Pi. It asks for no confirmation and is refused inside Bootstrap worker sessions.
 
-Progress goes to stderr and one result to stdout: the outcome in **Run outcome** words (or `cleared` or `discarded`), the input ID, its reference and the run IDs. `--json` gives the same as `factory_id`, `factory_name`, `input_id`, `reference`, `run_ids` and `outcome`. The brief is read as for `submit`, and `--reference` sets the input's reference (`run-<uuid>` otherwise); the same reference and identical brief reach the same input again instead of repeating the work.
+Progress goes to stderr and one result to stdout: the outcome in **Run outcome** words (or `cleared` or `discarded`), the input ID, its reference and the run IDs. `--json` gives the same as `factory_id`, `factory_name`, `input_id`, `reference`, `run_ids`, `outcome` and `state`. `state` is `finished`, or says why `run` stopped: `needs_you`, `launch_failed`, `not_started`, `held`, `uncertain` or `timed_out`; `outcome` is then where the input is (for example `running`). Such a result also has `reason`, `next_steps` (the commands to run next) and, for pending **Direction requests**, `request_ids`; the text result shows the same. The brief is read as for `submit`, and `--reference` sets the input's reference (`run-<uuid>` otherwise); the same reference and identical brief reach the same input again instead of repeating the work.
 
 | `run` exit code | Meaning |
 | --- | --- |
 | `0` | The input is final and its run succeeded. |
 | `5` | The input is final but its run did not succeed. |
-| `1` | Refused or failed; the reason is on stderr. |
+| `6` | The run needs you. |
+| `7` | A launch failed, the run is still held or uncertain, or `--timeout` passed. |
+| `1` | Refused or failed (the reason is on stderr), or the launch could not start (the reason is in the result). |
 | `2` | Usage error. |
 
 `run` refuses, without changing the factory, when the factory is stopped (it does not clear the stop fence), its capacity or its checkout is held, other inputs are queued, or it already has a manager: the daemon (use `submit`), a Pi session, another `run`, or a record left by a process that is gone. It does not take over such a record; with the daemon running, release it with `pi-factory add <factory>` then `pi-factory remove <factory>`. A factory last managed from Pi is in that state after the session closes.
 
-Two limits apply for now. `run` does not yet return for a run that needs a person or a launch that cannot start: it keeps waiting, and the cause is in its progress or in `pi-factory status <factory>`. Interrupting or killing it stops the private manager without releasing the factory; nodes already started keep running, and the factory is then recorded as managed by a process that is gone.
+#### When `run` stops early
+
+`run` does not wait for what will not happen by itself. It releases the factory on each of these stops, and neither clears a Capacity hold nor cancels anything: nodes already started keep running, and a held run is settled by the next manager (`pi-factory add <factory>` with a daemon running, or `/factory resume` in Pi).
+
+- **A Direction request is pending.** With terminal stdin and stderr, `run` shows it, asks for a choice (and guidance), confirms the response as [`respond`](#pi-factory-command-reference) does, sends it and carries on. An empty answer, Ctrl-C or Ctrl-D leaves it unanswered. Without a terminal, or when left unanswered, `run` leaves the run held, prints the commands that answer it and exits `6`. Pass the brief with `--file` to be asked: a brief typed into standard input closes it.
+- **The run needs a person and has no request to answer**, including a used-up revision loop after its response: exit `6`, with where to look. `run` never performs [**Operator clearance**](factory-settlement.md).
+- **A launch failed** and no automatic **Restart** will relaunch it: exit `7` with the cause and, once non-release is proven, the `retry` and `discard` commands. The input and its holds stay.
+- **A launch cannot start** (for example the **Host backend** preflight fails): exit `1` with the cause. The input stays queued; run again with the same `--reference` and brief.
+- **The evidence is uncertain, or the run ended and still holds capacity:** exit `7`.
+- **`--timeout <seconds>` passed**, counted from the start of the command: exit `7`, saying what is still running or held. A launch or settlement in progress is allowed to finish first, so `run` can exit somewhat later.
+
+Apart from a request and `--timeout`, a condition has to last some seconds (up to about 20) before `run` stops for it, so that work the watcher is about to do does not end the wait.
+
+Interrupting or killing `run` still stops the private manager without releasing the factory; nodes already started keep running, and the factory is then recorded as managed by a process that is gone.
 
 ### Run in the foreground instead
 
@@ -96,7 +111,7 @@ Run `./pi-factory serve` (or `pi-factory serve` if installed). It needs no syste
 | `add <factory> [--yes]` | Give an existing factory to the daemon and persist membership, leaving stopped factories stopped. Refuses a live competing manager. If replacing a proven-dead manager, the prompt identifies it. | Yes |
 | `remove <factory> [--yes]` | Release the daemon's management and remove membership without deleting anything or changing the queue, running work, holds or stop fence. The daemon won't reclaim it on restart. | Yes |
 | `submit <factory> [reference] [--file <path>] [--reference <ref>] [--json]` | Accept a brief and return a [receipt](factory-submission.md). Choose the positional reference or `--reference`, not both. | None; submitting the brief is the action. |
-| `run <factory> [--file <path\|->] [--reference <ref>] [--json]` | [Run one input without the daemon](#run-one-input-without-the-daemon), wait for its outcome and release the factory. | None |
+| `run <factory> [--file <path\|->] [--reference <ref>] [--timeout <seconds>] [--json]` | [Run one input without the daemon](#run-one-input-without-the-daemon), wait for its outcome and release the factory. | None |
 | `status [<factory>] [--json] [--all]` | Print a read-only snapshot once. Without a target, list all active factories; `--all` also shows deleted ones. | None |
 | `monitor [<factory>] [--interval <seconds>] [--all]` | Refresh the read-only view in a terminal; `--all` is for the list view only, as with `status`. | None |
 | `viewer [status \| stop]` | Start the standalone [Factory Web Viewer](factory-web-viewer.md#starting-and-stopping-from-the-cli-pi-factory-viewer) detached on loopback (or reuse the running viewer and print its URL), report whether it is running, or stop it. Requires no daemon. | None |
@@ -130,6 +145,8 @@ For commands marked **Yes**, read the facts and type `y` or `yes` followed by En
 | `3` | The control request could not reach the daemon; that request wasn't sent. Start the daemon or check the socket settings. |
 | `4` | The connection was lost or timed out after sending; the outcome is unclear. Check `status` and daemon logs before repeating. For `submit`, retry only with the reported reference and identical brief. |
 | `5` | `run` only: the input is final but its run did not succeed. |
+| `6` | `run` only: the run needs you. |
+| `7` | `run` only: a launch failed, the run is still held or uncertain, or `--timeout` passed. |
 
 **This is not a security boundary.** Any agent with `bash` can run `pi-factory`, including to submit work to its own factory or answer its own Direction requests, if it can access the CLI and socket as your user. The CLI refuses changing commands and `serve` when it detects a Bootstrap worker session (`PI_BOOTSTRAP_WORKER=1` or nonempty `BOOTSTRAP_ATTEMPT_ID`). That refusal is a guard, not enforcement of human-only access.
 
