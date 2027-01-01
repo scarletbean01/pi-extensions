@@ -5979,7 +5979,8 @@ test("readiness timeout before release where abort was written, release is absen
 	assert.equal(att.run?.release_marker_present, false);
 	assert.equal(att.run?.abort_marker_present, true);
 	assert.equal(att.state, "proven_not_released");
-	assert.deepEqual(att.non_release_proof, { status: "proven", reason: "release permission was never committed" });
+	assert.equal(att.non_release_proof?.status, "proven");
+	assert.match(att.error ?? "", /Readiness timeout/);
 	assert.deepEqual(att.retry_eligibility, { eligible: true, reason: "attempt is durably fenced from release" });
 
 	// Same managing session can immediately retry without exiting Pi or running /factory takeover

@@ -673,7 +673,7 @@ export function reconcileProvenNonRelease(
 			const priorError = attempt.error;
 			const priorState = attempt.state;
 			const nowIso = new Date().toISOString();
-			const next = buildAttemptRow({ ...attempt, state: "proven_not_released", error: PROVEN_NON_RELEASE_ERROR, updated_at: nowIso });
+			const next = buildAttemptRow({ ...attempt, state: "proven_not_released", error: attempt.error?.trim() ? attempt.error : PROVEN_NON_RELEASE_ERROR, updated_at: nowIso });
 			const updated = db.prepare("UPDATE factory_attempts SET state = ?, error = ?, updated_at = ?, record_digest = ? WHERE attempt_id = ? AND state = ? AND release_authorized = 0").run(next.state, next.error, next.updated_at, next.record_digest, next.attempt_id, priorState);
 			const nextFactoryHold = buildFactoryHoldRow({ ...vf, state: "failed_before_release", updated_at: next.updated_at });
 			db.prepare("UPDATE factory_holds SET state = ?, updated_at = ?, record_digest = ? WHERE factory_id = ? AND attempt_id = ?").run(nextFactoryHold.state, nextFactoryHold.updated_at, nextFactoryHold.record_digest, factoryId, attempt.attempt_id);
@@ -819,7 +819,7 @@ export function verifyHistoricalNonReleaseRun(
 	coordDbPath: string,
 	bootstrap: NonReleaseEvidenceReader,
 ): void {
-	if (attempt.state !== "proven_not_released" || attempt.release_authorized !== 0 || attempt.release_authorized_at !== null || attempt.release_token_digest !== null || attempt.release_nonce_digest !== null || attempt.error !== PROVEN_NON_RELEASE_ERROR) {
+	if (attempt.state !== "proven_not_released" || attempt.release_authorized !== 0 || attempt.release_authorized_at !== null || attempt.release_token_digest !== null || attempt.release_nonce_digest !== null || !attempt.error?.trim()) {
 		throw new Error(`Attempt ${attempt.attempt_id} is not an exact proven non-release history row`);
 	}
 	validateNonReleaseEvidence(attempt, factoryId, factoryName, factoryDbPath, coordDbPath, bootstrap);
@@ -1370,7 +1370,7 @@ export async function settleRun(ctx: SettlementContext, request: SettleRun): Pro
 			}
 			const priorError = attempt.error;
 			const nowIso = new Date().toISOString();
-			const next = buildAttemptRow({ ...attempt, state: "proven_not_released", error: PROVEN_NON_RELEASE_ERROR, updated_at: nowIso });
+			const next = buildAttemptRow({ ...attempt, state: "proven_not_released", error: attempt.error?.trim() ? attempt.error : PROVEN_NON_RELEASE_ERROR, updated_at: nowIso });
 			db.prepare("UPDATE factory_attempts SET state = ?, error = ?, updated_at = ?, record_digest = ? WHERE attempt_id = ? AND state = 'failed_before_release' AND release_authorized = 0")
 				.run(next.state, next.error, next.updated_at, next.record_digest, next.attempt_id);
 			const planned = planNonReleaseRestart(db, {

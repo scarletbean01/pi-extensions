@@ -17,7 +17,6 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { PROVEN_NON_RELEASE_ERROR } from "./factory-evidence.ts";
 import { buildDaemonMemberRow, FACTORY_STORAGE_VERSION } from "./factory-records.ts";
 import { createManagerAuthority, factoryOperations, listDaemonMembersForTakeover, revokeManagerAuthority } from "../factory/operations.ts";
 import { readFactoryStatusDetail, readFactoryStatusList } from "../factory/status.ts";
@@ -2215,9 +2214,9 @@ test("fake hc launch failure raises bounded scrubbed attention with retry comman
 		queue: { inputs: Array<{ input_id: string; attempt_state: string | null }> };
 	};
 	const failedAtt = ops({ action: "inspect", factory_id: published.factory_id }).attempts.find(a => a.input_id === submitted.input_id)!;
-	// 5. Non-release proof sentinel in DB row is untouched.
+	// 5. The proven non-release attempt retains the original launch failure.
 	assert.equal(failedAtt.state, "proven_not_released");
-	assert.equal(failedAtt.error, PROVEN_NON_RELEASE_ERROR);
+	assert.match(failedAtt.error ?? "", /fake-hc-launch-boom/);
 	assert.equal(detailJson.queue.inputs.find(i => i.input_id === submitted.input_id)?.attempt_state, "proven_not_released");
 
 	const item = detailJson.attention.items.find(i => i.source === "failed_run" && i.attemptId === failedAtt.attempt_id)!;

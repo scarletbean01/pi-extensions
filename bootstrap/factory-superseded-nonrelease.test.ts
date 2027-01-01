@@ -534,7 +534,7 @@ test("negative guards: any contradiction on a superseded attempt keeps uncertain
 		await assertStuckRowSurvivesTakeoverAndSettle(dbPath, coordPath, open, fac, first.attempt_id, "no-later-terminal");
 	});
 
-	await t.test("old attempt nonzero release_authorized, non-null digest/timestamp, or wrong error stays uncertain and stuck row survives", async t => {
+	await t.test("old attempt nonzero release_authorized, non-null digest/timestamp, or missing error stays uncertain and stuck row survives", async t => {
 		for (const variant of ["release_authorized", "token_digest", "nonce_digest", "authorized_at", "error"] as const) {
 			await t.test(variant, async t => {
 				const { fix, dbPath, coordPath, open, fac, first, auth2 } = await setupSupersededSettledFixture(t);
@@ -543,7 +543,7 @@ test("negative guards: any contradiction on a superseded attempt keeps uncertain
 					...(variant === "token_digest" ? { release_token_digest: "a".repeat(64) } : {}),
 					...(variant === "nonce_digest" ? { release_nonce_digest: "b".repeat(64) } : {}),
 					...(variant === "authorized_at" ? { release_authorized_at: new Date().toISOString() } : {}),
-					...(variant === "error" ? { error: "tampered error message" } : {}),
+					...(variant === "error" ? { error: null } : {}),
 				}));
 				open()({ action: "submit", factory_id: fac.factory_id, reference: "r2", brief: "Brief 2", authority: auth2 });
 				assertUncertain(open, fac.factory_id, variant);

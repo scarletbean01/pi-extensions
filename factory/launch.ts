@@ -1216,7 +1216,7 @@ export async function launchOrRetryFactory(ctx: LaunchContext, request: Launch |
 										const proof = checkSelfSessionPreReleaseNonRelease(attemptRow, factoryId, failureFactory.name, canonicalDb, canonicalCoord, bootstrap);
 										if (proof.ok) {
 											nextAttemptState = "proven_not_released";
-											nextAttemptError = "release permission was never committed";
+											nextAttemptError = errorText.trim() ? errorText : (attemptRow.error?.trim() ? attemptRow.error : "release permission was never committed");
 										}
 									}
 								} catch { /* fall back to failed_before_release */ }

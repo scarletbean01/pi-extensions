@@ -563,7 +563,7 @@ export function evaluateTerminallySupersededStructure(params: {
 		|| attempt.release_authorized_at !== null
 		|| attempt.release_token_digest !== null
 		|| attempt.release_nonce_digest !== null
-		|| attempt.error !== PROVEN_NON_RELEASE_ERROR
+		|| !attempt.error?.trim()
 	) {
 		return { matched: true, ok: false, reason: `Superseded proven_not_released attempt ${attempt.attempt_id} has invalid release or error metadata` };
 	}
@@ -665,7 +665,7 @@ export function evaluateDiscardedNonReleaseStructure(params: {
 		|| attempt.release_authorized_at !== null
 		|| attempt.release_token_digest !== null
 		|| attempt.release_nonce_digest !== null
-		|| attempt.error !== PROVEN_NON_RELEASE_ERROR
+		|| !attempt.error?.trim()
 		|| inputRow.factory_id !== expectedFactoryId
 		|| inputRow.bound_version !== attempt.bound_version
 		|| tail.factory_id !== expectedFactoryId
@@ -868,7 +868,7 @@ export function verifyDiscardedNonReleaseAttempt(params: {
 /**
  * Verify whether an attempt is a "terminally superseded non-release" attempt:
  * `proven_not_released`, `release_authorized = 0`, all release digests/timestamps null,
- * exact error `"release permission was never committed"`, a strictly later sibling attempt of the
+ * recorded error, a strictly later sibling attempt of the
  * same factory+input in `settled` or `cleared` with `release_authorized = 1` matching `input.disposition`,
  * no hold referencing the attempt (or settled/cleared input), exact `coord.managed_runs` match if present,
  * and full non-release evidence (manifests error/pre-release, `release.json` absent, abort and index intact).
@@ -1342,7 +1342,7 @@ export function inspectFactoryReleaseState(params: {
 			} catch (error) {
 				return fail(errorMessage(error), attemptFailExtra);
 			}
-			const historicalProof = attempt.state === "proven_not_released" && attempt.release_authorized === 0 && attempt.release_authorized_at === null && attempt.error === PROVEN_NON_RELEASE_ERROR && attempt.release_token_digest === null && attempt.release_nonce_digest === null;
+			const historicalProof = attempt.state === "proven_not_released" && attempt.release_authorized === 0 && attempt.release_authorized_at === null && Boolean(attempt.error?.trim()) && attempt.release_token_digest === null && attempt.release_nonce_digest === null;
 			const historicalAttempt = historicalProof && (fHold.attempt_id !== meta.attempt_id || fHold.input_id !== meta.input_id || fHold.request_id !== meta.request_id || fHold.task_id !== taskId);
 			if (!historicalAttempt && (fHold.attempt_id !== meta.attempt_id || fHold.input_id !== meta.input_id || fHold.request_id !== meta.request_id || fHold.task_id !== taskId)) {
 				return fail("Factory slot hold is missing or mismatched", attemptFailExtra);

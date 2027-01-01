@@ -18,7 +18,6 @@ import { deriveLastRun, formatFactoryEndedWord, formatFactoryStateLabel, formatL
 import { formatStatusDetail, formatStatusList } from "../factory/status-view.ts";
 import { liveSnapshot } from "../factory/viewer/live.ts";
 import { createViewerReader } from "../factory/viewer/server.ts";
-import { PROVEN_NON_RELEASE_ERROR } from "./factory-evidence.ts";
 import { buildAttemptRow, buildCheckoutHoldRow, buildDaemonMemberRow, buildFactoryHoldRow, buildInputRow, type StoredAttempt, type StoredCheckoutHold, type StoredFactoryHold } from "./factory-records.ts";
 import { createRequest, directionProcess, inTransaction, openRequestDatabase } from "./factory-requests.ts";
 import type { GenerateRequest } from "./lifecycle.ts";
@@ -1766,7 +1765,7 @@ test("pending launch_not_released restart shows cause with no retry command, and
 	};
 	const att1 = ops({ action: "inspect", factory_id: published.factory_id }).attempts.find(a => a.input_id === submitted.input_id)!;
 	assert.equal(att1.state, "proven_not_released");
-	assert.equal(att1.error, PROVEN_NON_RELEASE_ERROR);
+	assert.match(att1.error ?? "", /hc-restart-boom/);
 	const launchReceipt = runCli(["receipt", "restart-attn-factory", "rst-ref-1", "--json"], env);
 	assert.equal(launchReceipt.status, 0, launchReceipt.stderr);
 	const launchError: string = JSON.parse(launchReceipt.stdout).runs[0].error;
@@ -1822,7 +1821,7 @@ test("pending launch_not_released restart shows cause with no retry command, and
 	const att2 = ops({ action: "inspect", factory_id: published.factory_id }).attempts.find(a => a.input_id === submitted.input_id && a.attempt_id !== att1.attempt_id)!;
 	assert.notEqual(att2.attempt_id, att1.attempt_id);
 	assert.equal(att2.state, "proven_not_released");
-	assert.equal(att2.error, PROVEN_NON_RELEASE_ERROR);
+	assert.match(att2.error ?? "", /hc-restart-boom/);
 	assert.equal(exhaustedJson.queue.inputs.find(i => i.input_id === submitted.input_id)?.attempt_state, "proven_not_released");
 	assert.equal(exhaustedJson.attention.items.some(i => i.attemptId === att1.attempt_id), false, "prior attempt attention must clear when restart launches");
 	const exhaustedItem = exhaustedJson.attention.items.find(i => i.source === "restart_exhausted" && i.attemptId === att2.attempt_id)!;
