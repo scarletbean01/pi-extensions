@@ -978,10 +978,10 @@ export async function runDaemonServe(options: {
 }
 
 /** One line typed at the terminal; empty when standard input has ended. */
-async function promptLine(text: string): Promise<string> {
+async function promptLine(text: string, signal?: AbortSignal): Promise<string> {
 	if (process.stdin.readableEnded || process.stdin.destroyed) return "";
 	process.stderr.write(text);
-	const rl = createInterface({ input: process.stdin, output: process.stderr, terminal: false });
+	const rl = createInterface({ input: process.stdin, output: process.stderr, terminal: false, signal });
 	try {
 		return await new Promise<string>(resolveAnswer => {
 			let done = false;
@@ -1001,8 +1001,8 @@ async function promptLine(text: string): Promise<string> {
 	}
 }
 
-export async function promptConfirmation(prompt: Pick<DaemonConfirmationPrompt, "title" | "message">): Promise<boolean> {
-	return /^y(es)?$/i.test((await promptLine(`${prompt.title}\n${prompt.message}\nProceed? [y/N] `)).trim());
+export async function promptConfirmation(prompt: Pick<DaemonConfirmationPrompt, "title" | "message">, signal?: AbortSignal): Promise<boolean> {
+	return /^y(es)?$/i.test((await promptLine(`${prompt.title}\n${prompt.message}\nProceed? [y/N] `, signal)).trim());
 }
 
 /** A numbered list; returns the chosen index, or undefined for anything that is not a listed number. */

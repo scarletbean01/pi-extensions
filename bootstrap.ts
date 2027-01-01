@@ -40,7 +40,7 @@ import {
 import { sanitizeOperatorText } from "./factory/viewer/sanitize.ts";
 import { buildQueueView, classifyHeldSettlement, formatDiscardFactoryChoice, formatQueueTable, formatRemovableInputChoice, listRemovableInputs, type DiscardChoices, type DiscardFactoryChoice, type RemovableInputEntry } from "./factory/queue.ts";
 import { classifyRunAttentionForDaemon, createDaemonRunLogStore, planDaemonRunLogLines, type DaemonRunLogStore } from "./factory/daemon-run-log.ts";
-import { createFactoryQueueScheduler } from "./factory/scheduler.ts";
+import { createFactoryQueueScheduler, type WatcherState } from "./factory/scheduler.ts";
 import { assertRunnable, removeRunMarker, RUN_MANAGER_ENV, writeRunMarker } from "./factory/run-manager.ts";
 import { readFactoryFile } from "./factory/draft.ts";
 import { applyFactory } from "./factory/publication.ts";
@@ -1151,12 +1151,20 @@ export default function (pi: ExtensionAPI) {
 			// A `run` that is leaving asks again while the passes below are in flight, and does not wait for them.
 			const leaving = options.controlRequest?.answers?.leaving === true;
 			const watch = watchedFactories.get(factoryId);
-			if (!leaving && watch && factory({ action: "inspect", factory_id: factoryId }).queue.every(isInputFinal)) {
-				// Finish any pass in flight, then one more, so that what the ended run left is closed before handing back.
-				for (let pass = 0; pass < 2; pass++) await watch.scheduler.advance().catch(() => { /* reported by the watcher */ });
-				if (watchedFactories.get(factoryId) !== watch) return;
+			if (!leaving) {
+				try {
+					if (watch && factory({ action: "inspect", factory_id: factoryId }).queue.every(isInputFinal)) {
+						// Finish any pass in flight, then one more, so that what the ended run left is closed before handing back.
+						for (let pass = 0; pass < 2; pass++) await watch.scheduler.advance().catch(() => { /* reported by the watcher */ });
+						if (watchedFactories.get(factoryId) !== watch) return;
+					}
+				} catch (error) {
+					ctx.ui.notify(`Factory ${factoryId}: closing passes skipped: ${errorMessage(error)}`, "warning");
+				}
 			}
 			unwatchFactory(factoryId);
+			// Let a launch or settlement in flight, which has its own timeouts, record its evidence under this authority.
+			if (!leaving) await watch?.scheduler.idle();
 			try {
 				factory({ action: "release", factory_id: factoryId, authority });
 			} catch (error) {
@@ -1345,6 +1353,12 @@ export default function (pi: ExtensionAPI) {
 		return errors;
 	};
 
+	/** Where the private manager's one watcher is, so that `run` does not judge a run in the middle of a pass. */
+	const getRunWatcherState = (): WatcherState => {
+		const [watch] = watchedFactories.values();
+		return watch ? { watching: true, ...watch.scheduler.progress() } : { watching: false, busy: false, passes: 0 };
+	};
+
 	const handleDaemonControlRequest = async (req: DaemonRequest): Promise<DaemonResponse> => {
 		if (req.action === "ping") {
 			// Never block ping on startup takeover; probeDaemon uses a 1.5s timeout.
@@ -1365,6 +1379,7 @@ export default function (pi: ExtensionAPI) {
 					...(daemonStartupPromise ? { starting: true } : {}),
 					...(takeoverFailures.length > 0 ? { takeover_failures: takeoverFailures } : {}),
 					...(advanceErrors.length > 0 ? { advance_errors: advanceErrors } : {}),
+					...(runManagerMode ? { watcher: getRunWatcherState() } : {}),
 				},
 				messages: [],
 			};

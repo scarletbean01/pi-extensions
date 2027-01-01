@@ -3,174 +3,11 @@
  * `hc` on PATH and Command nodes, so no model is called. Only what a user can observe is checked.
  */
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import test, { type TestContext } from "node:test";
-import { fileURLToPath } from "node:url";
-import { createManagerAuthority, factoryOperations } from "../factory/operations.ts";
-import type { GenerateRequest } from "./lifecycle.ts";
-import { probeCommand, gate } from "./test-harness.ts";
-import { serviceFixture } from "./test-support/chain-fixture.ts";
-import { setupFakeHcOnPath } from "./test-support/fake-hc-path.ts";
-
-const REPO_ROOT = resolve(fileURLToPath(import.meta.url), "../..");
-const PI_FACTORY_BIN = join(REPO_ROOT, "pi-factory");
-const sessionModel = { provider: "test-provider", id: "test-model", thinkingLevel: "medium" as const };
-
-function commandDraft(projectCwd: string, script: string, extra: Partial<GenerateRequest> = {}): GenerateRequest {
-	return {
-		project_cwd: projectCwd,
-		topology: "graph",
-		task: "Run deterministic command node",
-		agents: [{ node_id: "check", kind: "command", sub_task: "Execute script", command: process.execPath, args: ["-e", script] }],
-		...extra,
-	};
-}
-
-function setupRun(t: TestContext) {
-	const f = serviceFixture(t, ["builder"]);
-	const fakeHc = setupFakeHcOnPath(f.root);
-	t.after(() => fakeHc.cleanup());
-	const stateDir = join(f.root, "state");
-	const coordDir = join(f.root, "coord");
-	const agentDir = join(f.home, ".pi", "agent");
-	const bootstrapStateDir = join(agentDir, "bootstrap-sessions");
-	const runCwd = join(f.root, "run-cwd");
-	// The private manager's socket directory is made here, so a leftover one is seen and removed with the fixture.
-	const tmpDir = join(f.root, "tmp");
-	for (const dir of [stateDir, coordDir, agentDir, bootstrapStateDir, runCwd, tmpDir]) mkdirSync(dir, { recursive: true });
-	const statePath = join(stateDir, "factories.sqlite");
-	const coordinationPath = join(coordDir, "factory-coordination.sqlite");
-	const ops = factoryOperations(statePath, f.service, { coordinationPath });
-	const env: NodeJS.ProcessEnv = {
-		PATH: `${fakeHc.binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
-		HOME: f.home,
-		XDG_DATA_HOME: join(f.root, "xdg"),
-		PI_CODING_AGENT_DIR: agentDir,
-		PI_FACTORY_STATE_DIR: stateDir,
-		PI_BOOTSTRAP_STATE_DIR: bootstrapStateDir,
-		PI_FACTORY_COORDINATION_DIR: coordDir,
-		PI_BOOTSTRAP_HOST: "hc",
-		TMPDIR: tmpDir,
-	};
-	const publish = (name: string, script: string, extra: Partial<GenerateRequest> = {}) =>
-		ops({ action: "publish", name, draft: commandDraft(f.cwd, script, extra), sessionModel });
-	const brief = join(runCwd, "brief.md");
-	writeFileSync(brief, "Run the check\n");
-	/** Let a process that then exits take the factory over, as a Pi session or daemon that went away leaves it. */
-	const leaveDeadManager = (factoryId: string, action: "resume" | "add") => {
-		const module = (path: string) => JSON.stringify(join(REPO_ROOT, path));
-		const script = `
-			const { createManagerAuthority, factoryOperations } = await import(${module("factory/operations.ts")});
-			const { BootstrapService } = await import(${module("bootstrap/lifecycle.ts")});
-			const service = new BootstrapService({ exec: async () => ({ stdout: "", stderr: "", code: 0, killed: false }), extensionDir: ${JSON.stringify(REPO_ROOT)} });
-			const ops = factoryOperations(${JSON.stringify(statePath)}, service, { coordinationPath: ${JSON.stringify(coordinationPath)} });
-			const authority = createManagerAuthority({ pi_session_id: "gone" });
-			ops({ action: ${JSON.stringify(action)}, factory_id: ${JSON.stringify(factoryId)}, authority });
-			ops({ action: "submit", factory_id: ${JSON.stringify(factoryId)}, reference: "left-behind", brief: "left behind", authority });
-		`;
-		const done = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", env, timeout: 30_000 });
-		assert.equal(done.status, 0, done.stderr);
-	};
-	/** Make the Host refuse to start nodes, so that a launch attempt fails before release. */
-	const breakLaunches = () => {
-		writeFileSync(
-			join(fakeHc.binDir, "hc"),
-			`#!/bin/sh\n[ "$1" = run ] && { echo 'host cannot start a node' >&2; exit 1; }\nexec ${JSON.stringify(`${fakeHc.executablePath}.real`)} "$@"\n`,
-		);
-	};
-	copyFileSync(fakeHc.executablePath, `${fakeHc.executablePath}.real`);
-	chmodSync(`${fakeHc.executablePath}.real`, 0o755);
-	/** A Command node that finishes when the gate opens, or when a failed test has already removed the fixture. */
-	const gatePath = join(f.root, "gate");
-	const gated = `const fs = require("node:fs"); const wait = () => fs.existsSync(${JSON.stringify(gatePath)}) || !fs.existsSync(${JSON.stringify(f.root)}) ? process.exit(0) : setTimeout(wait, 50); wait();`;
-	const openGate = () => writeFileSync(gatePath, "");
-	/** Start `run` on the gated factory and return once its node is running. `detached` gives the CLI its own process group, as a terminal's job has. */
-	const startGatedRun = async (args: string[] = []) => {
-		const published = publish("demo", gated);
-		const run = startCli(["run", "demo", "--file", brief, "--json", ...args], env, runCwd, 120_000, true);
-		await waitFor(() => runCli(["status", "demo", "--json"], env, runCwd), result => JSON.parse(result.stdout).state === "running");
-		return { published, run };
-	};
-	/** Freeze the Command node's runner, so that a cancelled run cannot settle until it is woken. */
-	const freezeNode = () => {
-		const runner = processesUsing(stateDir).find(line => line.includes("command-runner.ts"));
-		assert.ok(runner, "no command runner");
-		const pid = Number(runner.split(":")[0]);
-		process.kill(pid, "SIGSTOP");
-		const wake = () => { try { process.kill(pid, "SIGCONT"); } catch { /* already gone */ } };
-		t.after(wake);
-		return wake;
-	};
-	/**
-	 * Make the chosen `hc` subcommands hang until the returned function lets them go. Whatever still hangs when the
-	 * test ends is killed, so that no process outlives it.
-	 */
-	const stallHc = (...subcommands: string[]) => {
-		const open = join(f.root, "hc-open");
-		const matches = subcommands.map(name => `[ "$1" = ${name} ]`).join(" || ");
-		writeFileSync(
-			join(fakeHc.binDir, "hc"),
-			`#!/bin/sh\nif ${matches}; then while [ -d ${JSON.stringify(f.root)} ] && [ ! -e ${JSON.stringify(open)} ]; do sleep 0.1; done; fi\nexec ${JSON.stringify(`${fakeHc.executablePath}.real`)} "$@"\n`,
-		);
-		t.after(() => {
-			for (const line of processesUsing(stateDir)) {
-				try { process.kill(Number(line.split(":")[0]), "SIGKILL"); } catch { /* already gone */ }
-			}
-		});
-		return () => writeFileSync(open, "");
-	};
-	const restoreHc = () => copyFileSync(`${fakeHc.executablePath}.real`, join(fakeHc.binDir, "hc"));
-	return { f, ops, env, runCwd, stateDir, statePath, tmpDir, agentDir, brief, publish, leaveDeadManager, breakLaunches, openGate, startGatedRun, freezeNode, stallHc, restoreHc };
-}
-
-interface CliResult { status: number | null; stdout: string; stderr: string }
-
-function startCli(args: string[], env: NodeJS.ProcessEnv, cwd: string, timeoutMs = 60_000, detached = false) {
-	const child = spawn(PI_FACTORY_BIN, args, { env, cwd, stdio: ["ignore", "pipe", "pipe"], detached });
-	let stdout = "";
-	let stderr = "";
-	child.stdout.on("data", chunk => { stdout += chunk.toString(); });
-	child.stderr.on("data", chunk => { stderr += chunk.toString(); });
-	const done = new Promise<CliResult>((resolveDone, rejectDone) => {
-		const timer = setTimeout(() => {
-			child.kill("SIGKILL");
-			rejectDone(new Error(`CLI timed out: pi-factory ${args.join(" ")}\nstdout: ${stdout}\nstderr: ${stderr}`));
-		}, timeoutMs);
-		child.once("error", error => { clearTimeout(timer); rejectDone(error); });
-		child.once("close", status => { clearTimeout(timer); resolveDone({ status, stdout, stderr }); });
-	});
-	return { child, done, progress: () => stderr };
-}
-
-const runCli = (args: string[], env: NodeJS.ProcessEnv, cwd: string) => startCli(args, env, cwd).done;
-
-async function waitFor<T>(observe: () => Promise<T>, done: (value: T) => boolean, timeoutMs = 60_000): Promise<void> {
-	const deadline = Date.now() + timeoutMs;
-	for (;;) {
-		const value = await observe();
-		if (done(value)) return;
-		if (Date.now() >= deadline) throw new Error(`Timed out, last observed ${JSON.stringify(value)}`);
-		await new Promise(resolveWait => setTimeout(resolveWait, 200));
-	}
-}
-
-/** Processes that still carry this test's state directory, which only processes descended from its CLI calls do. */
-function processesUsing(stateDir: string): string[] {
-	return readdirSync("/proc").filter(entry => /^\d+$/.test(entry)).flatMap(pid => {
-		try {
-			if (!readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").includes(`PI_FACTORY_STATE_DIR=${stateDir}`)) return [];
-			return [`${pid}: ${readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").join(" ")}`];
-		} catch {
-			return [];
-		}
-	});
-}
-
-async function hasPi(t: TestContext, env: NodeJS.ProcessEnv): Promise<boolean> {
-	return gate(t, await probeCommand("pi", ["--version"], env));
-}
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+import { createManagerAuthority } from "../factory/operations.ts";
+import { hasPi, processesUsing, runCli, setupRun, startCli, waitFor } from "./test-support/factory-run-fixture.ts";
 
 test("pi-factory run returns the succeeded result, then leaves the factory released and nothing running", { timeout: 120_000 }, async t => {
 	const { env, runCwd, stateDir, brief, publish, ops } = setupRun(t);
@@ -400,24 +237,6 @@ test("pi-factory status does not advise starting a daemon for a factory while ru
 	for (const stdout of await statuses()) assert.match(stdout, advice);
 });
 
-test("pi-factory status does not point a failed launch of a running run at the daemon", { timeout: 150_000 }, async t => {
-	const { env, runCwd, stateDir, brief, publish, breakLaunches } = setupRun(t);
-	if (!await hasPi(t, env)) return;
-	publish("demo", "console.log('ok')");
-	breakLaunches();
-
-	const run = startCli(["run", "demo", "--file", brief], env, runCwd, 120_000);
-	t.after(() => { run.child.kill("SIGKILL"); });
-	await waitFor(() => runCli(["status", "demo"], env, runCwd), result => /pi-factory run manages this factory/.test(result.stdout));
-	const { stdout } = await runCli(["status", "demo"], env, runCwd);
-	assert.doesNotMatch(stdout, /pi-factory serve|To install the service|To start it/);
-
-	// The private manager must not outlive a run that is killed.
-	run.child.kill("SIGTERM");
-	await run.done;
-	await waitFor(async () => processesUsing(stateDir).filter(line => line.includes("--mode rpc")), left => left.length === 0, 20_000);
-});
-
 const socketDirectories = (tmpDir: string) => readdirSync(tmpDir).filter(entry => entry.startsWith("pi-run-"));
 
 /** What the terminal does on Ctrl-C: interrupt the foreground process group. */
@@ -458,8 +277,14 @@ test("pi-factory run releases the factory and exits at once on a second Ctrl-C, 
 	const result = await run.done;
 
 	assert.equal(result.status, 7, result.stderr);
-	assert.equal(result.stdout, "");
 	const view = ops({ action: "inspect", factory_id: published.factory_id });
+	// With --json an interrupted exit 7 carries its reason, like every other one.
+	const left = JSON.parse(result.stdout);
+	assert.equal(left.state, "interrupted");
+	assert.equal(left.input_id, view.queue[0]!.input_id);
+	assert.deepEqual(left.run_ids, [view.attempts[0]!.task_id]);
+	assert.match(left.reason, /Still running: run /);
+	assert.match(left.next_steps.join("\n"), /--reference ticket-13/);
 	assert.ok(result.stderr.includes(`Still running: run ${view.attempts[0]!.task_id} of input ${view.queue[0]!.input_id}`), result.stderr);
 	assert.match(result.stderr, /--reference ticket-13/);
 	assert.equal(view.factory.management, "unmanaged");
@@ -631,17 +456,18 @@ for (const launch of ["a launch that failed", "a launch still starting"] as cons
 		assert.ok(result.stderr.includes(`The launch of run ${hold.task_id} was not released`), result.stderr);
 		assert.match(result.stderr, /capacity stays held/);
 		assert.ok(result.stderr.includes(`pi-factory retry ${published.factory_id} ${hold.input_id} ${hold.attempt_id}`), result.stderr);
-		assert.match(result.stderr, /--reference ticket-13 and press Ctrl-C/);
+		const discard = ["discard", published.factory_id, hold.input_id];
+		assert.ok(result.stderr.includes(`pi-factory ${discard.join(" ")}`), result.stderr);
 
 		// The advice to discard leads somewhere.
 		restoreHc();
-		const again = startCli(args, env, runCwd, 120_000, true);
-		t.after(() => { again.child.kill("SIGKILL"); });
-		await waitFor(async () => again.progress(), stderr => /Accepted input/.test(stderr));
-		pressCtrlC(again);
-		const discarded = await again.done;
-		assert.equal(discarded.status, 5, discarded.stderr);
-		assert.equal(JSON.parse(discarded.stdout).outcome, "discarded");
+		const daemon = startCli(["serve"], env, runCwd, 150_000);
+		t.after(async () => { daemon.child.kill("SIGTERM"); await daemon.done; });
+		await waitFor(() => runCli(["status"], env, runCwd), status => /Daemon: running/.test(status.stdout));
+		assert.equal((await runCli(["add", published.factory_id, "--yes"], env, runCwd)).status, 0);
+		await waitFor(async () => inspect().attempts.at(-1)!.state, state => state === "proven_not_released");
+		const discarded = await runCli([...discard, "--yes"], env, runCwd);
+		assert.equal(discarded.status, 0, discarded.stderr);
 		assert.equal(inspect().capacity.blocking_hold, undefined);
 	});
 }

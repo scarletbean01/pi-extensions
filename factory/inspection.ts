@@ -1621,7 +1621,8 @@ function readAbortError(abortPath: string): string | undefined {
 	}
 }
 
-function readLaunchFailureCause(att: {
+/** The cause a launch that failed before release left behind. */
+export function readLaunchFailureCause(att: {
 	state: string;
 	task_id: string;
 	canonical_checkout: string;
