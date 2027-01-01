@@ -295,9 +295,15 @@ function buildConsumptionWhereToLook(factoryId: string, requestId: string): stri
 	return `/factory requests ${factoryId} in Pi`;
 }
 
+/** The node's only problem is that it failed without a verified result: nothing is damaged or contradicts itself. */
+function isNodeFailure(obs: ResolvedNodeObservation | undefined): boolean {
+	return Boolean(obs?.evidence_problem) && !obs?.corrupt_or_unverified && !obs?.handoff_error && obs?.claim_outcome !== "completed";
+}
+
 function collectNodeEvidenceErrors(
 	live: LiveSnapshotResult,
 	observations?: ReadonlyMap<string, ResolvedNodeObservation>,
+	failures?: Set<string>,
 ): string[] {
 	if (live.graph.evidence !== "available") return [];
 	const errors: string[] = [];
@@ -308,6 +314,7 @@ function collectNodeEvidenceErrors(
 					? node.current_attempt.attempt_id.explanation
 					: "Node evidence is missing, damaged or contradictory.");
 			errors.push(`Node ${node.id}: ${detail}`);
+			if (isNodeFailure(observations?.get(node.id))) failures?.add(errors.at(-1)!);
 		}
 	}
 	return errors;
@@ -415,6 +422,8 @@ interface SharedFactoryEvidence {
 	pendingRequests: StatusPendingRequest[];
 	requestErrors: string[];
 	nodeErrors: string[];
+	/** The entries of `nodeErrors` that only say a node failed. */
+	nodeFailures: ReadonlySet<string>;
 	needsYou: boolean;
 	needsYouItems: StatusNeedsYouItem[];
 	uncertainty: string[];
@@ -830,7 +839,8 @@ function collectFactoryEvidence(reader: ViewerReader, factoryId: string, daemon?
 		awaitingConsumptionKeys,
 		nonAwaitingRequestKeys,
 	} = readFactoryRequestsEvidence(reader, factoryId, inspection);
-	const nodeErrors = collectNodeEvidenceErrors(live, runObservations);
+	const nodeFailures = new Set<string>();
+	const nodeErrors = collectNodeEvidenceErrors(live, runObservations, nodeFailures);
 	const { attention, summary, needsYou, needsYouItems } = enrichNeedsYouAndAttention({
 		factoryId,
 		inspection,
@@ -874,6 +884,7 @@ function collectFactoryEvidence(reader: ViewerReader, factoryId: string, daemon?
 		pendingRequests,
 		requestErrors,
 		nodeErrors,
+		nodeFailures,
 		needsYou,
 		needsYouItems,
 		uncertainty,
@@ -1133,7 +1144,13 @@ function applyDaemonRetryGate(
 	return changed ? { ...attention, items } : attention;
 }
 
-export function readFactoryStatusDetail(reader: ViewerReader, rawTarget: string, daemon?: DaemonStatusInfo): StatusDetailResult {
+/** The status of one factory, with the entries of `uncertainty` that only say a node failed. */
+export function readFactoryRunStatus(reader: ViewerReader, factoryId: string): { detail: StatusDetailResult; nodeFailures: ReadonlySet<string> } {
+	const nodeFailures = new Set<string>();
+	return { detail: readFactoryStatusDetail(reader, factoryId, undefined, nodeFailures), nodeFailures };
+}
+
+export function readFactoryStatusDetail(reader: ViewerReader, rawTarget: string, daemon?: DaemonStatusInfo, nodeFailures?: Set<string>): StatusDetailResult {
 	const { blockedPaths } = reader;
 	let factoryId: string;
 	let factoryName: string;
@@ -1176,6 +1193,7 @@ export function readFactoryStatusDetail(reader: ViewerReader, rawTarget: string,
 			explanation: error instanceof Error ? error.message : String(error),
 		}, sanitizeDaemonInfo(daemon, blockedPaths, factoryId));
 	}
+	for (const item of ev.nodeFailures) nodeFailures?.add(item);
 	const deletion = projectViewerDeletion(ev.inspection.deletion ?? undefined, blockedPaths) ?? null;
 	const controlError = ev.inspection.control_error ?? null;
 	const currentError = ev.inspection.current_error ?? null;

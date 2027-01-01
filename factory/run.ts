@@ -28,7 +28,8 @@ import {
 import type { Inspection } from "./operations.ts";
 import { RUN_MANAGER_ENV } from "./run-manager.ts";
 import { askDirection } from "./run-prompt.ts";
-import { holdsCapacity, inputOutcome, waitForStop, type RunState, type RunStop } from "./run-wait.ts";
+import { holdsCapacity, inputOutcome, waitForStop, type ManagerState, type RunState, type RunStop } from "./run-wait.ts";
+import type { WatcherState } from "./scheduler.ts";
 import { resolveFactoryTarget, stripTerminalControl, type ViewerReader } from "./status.ts";
 import { createViewerReader } from "./viewer/server.ts";
 
@@ -132,12 +133,15 @@ function watchInterrupts(): Interrupts {
 	};
 }
 
-/** The command ends without a result; the reason goes to stderr. */
+/** The command ends before the input is final; the reason goes to stderr. */
 class Interrupted extends Error {
 	readonly exitCode: number;
-	constructor(message: string, exitCode: number) {
+	/** What `--json` prints for an input that was accepted and left behind. */
+	readonly result: RunResult | undefined;
+	constructor(message: string, exitCode: number, result?: RunResult) {
 		super(message);
 		this.exitCode = exitCode;
+		this.result = result;
 	}
 }
 
@@ -351,7 +355,7 @@ interface RunRequest {
 
 /** Ask at the terminal and send the answer; false leaves the request unanswered, also when a signal ends the question. */
 function answerAtTerminal(context: RunCommandContext, manager: PrivateManager, factoryId: string, interrupts: Interrupts, deadlineAt: number | undefined) {
-	return async (request: DirectionRequestView): Promise<boolean> => {
+	const answer = async (request: DirectionRequestView): Promise<boolean> => {
 		const abandoned = new AbortController();
 		void interrupts.signalled.then(() => abandoned.abort());
 		const left = interrupts.left.then(() => undefined);
@@ -361,17 +365,27 @@ function answerAtTerminal(context: RunCommandContext, manager: PrivateManager, f
 			return false;
 		}
 		const { briefPath, ...answers } = given;
-		const newBrief = briefPath ? { brief: await context.readBrief(briefPath) } : {};
+		let newBrief: { brief?: string } = {};
+		try {
+			if (briefPath) newBrief = { brief: await context.readBrief(briefPath) };
+		} catch (error) {
+			process.stderr.write(`Could not read the brief: ${stripTerminalControl(errorMessage(error))}\n`);
+			return answer(request);
+		}
 		const sent = context.respond(manager.socketPath, factoryId, request.request_id, { ...answers, ...newBrief }, abandoned.signal);
 		return await Promise.race([sent, left]) === DAEMON_EXIT_CODES.ok;
 	};
+	return answer;
 }
 
-function advanceErrors(manager: PrivateManager, interrupts: Interrupts) {
-	return async (): Promise<DaemonAdvanceError[]> => {
-		const ping = manager.request({ action: "ping" }) as Promise<{ advance_errors?: DaemonAdvanceError[] }>;
+function managerState(manager: PrivateManager, factoryId: string, interrupts: Interrupts) {
+	return async (): Promise<ManagerState> => {
+		const ping = manager.request({ action: "ping" }) as Promise<{ watcher?: WatcherState; advance_errors?: DaemonAdvanceError[] }>;
 		const status = await Promise.race([ping, interrupts.left.then(() => undefined)]);
-		return status?.advance_errors ?? [];
+		return {
+			watcher: status?.watcher ?? { watching: true, busy: true, passes: 0 },
+			errors: (status?.advance_errors ?? []).filter(entry => entry.factory_id === factoryId),
+		};
 	};
 }
 
@@ -408,7 +422,7 @@ async function runOneInput(context: RunCommandContext, { target, reference, brie
 					inputId: started.input_id,
 					deadline,
 					assertAlive: manager.assertAlive,
-					advanceErrors: advanceErrors(manager, interrupts),
+					manager: managerState(manager, factoryId, interrupts),
 					signals: interrupts,
 					requestCancel: cancellation.request,
 					...(terminal ? { answer: answerAtTerminal(context, manager, factoryId, interrupts, deadline?.at) } : {}),
@@ -431,7 +445,12 @@ async function runOneInput(context: RunCommandContext, { target, reference, brie
 			}
 			const cancelled = cancellation.requested ? "recorded" : interrupts.cancel ? "unconfirmed" : "none";
 			if (!stop) {
-				throw new Interrupted(describeLeftBehind(reader, factoryId, started, { released, cancellation: cancelled }), RUN_EXIT_CODES.stillHeld);
+				const behind = describeLeftBehind(reader, factoryId, started, { released, cancellation: cancelled });
+				let result: RunResult | undefined;
+				try {
+					result = buildResult(inspectFactory(reader, factoryId), started.input_id, { state: "interrupted", reason: behind.reason, nextSteps: behind.nextSteps });
+				} catch { /* the message on stderr stands */ }
+				throw new Interrupted(behind.message, RUN_EXIT_CODES.stillHeld, result);
 			}
 			if (cancelled !== "none" && stop.state !== "finished") stop = { ...stop, reason: [stop.reason, CANCELLATION[cancelled]].filter(Boolean).join(" ") };
 			const view = inspectFactory(reader, factoryId);
@@ -447,7 +466,7 @@ async function runOneInput(context: RunCommandContext, { target, reference, brie
 const CANCELLATION = { recorded: "Its cancellation is recorded.", unconfirmed: "Its cancellation was not confirmed.", none: "It was not cancelled." } as const;
 
 /** What leaving at once leaves running, and how to pick it up again. */
-function describeLeftBehind(reader: ViewerReader, factoryId: string, started: StartedRun, facts: { released: boolean; cancellation: keyof typeof CANCELLATION }): string {
+function describeLeftBehind(reader: ViewerReader, factoryId: string, started: StartedRun, facts: { released: boolean; cancellation: keyof typeof CANCELLATION }): { message: string; reason: string; nextSteps: string[] } {
 	const rerun = `run the same brief with --reference ${stripTerminalControl(started.reference)}${facts.released ? "" : " --takeover"}`;
 	let state = `Input ${started.input_id} is not final; check \`pi-factory status ${factoryId}\`.`;
 	let next = `To wait for it again, ${rerun}.`;
@@ -464,12 +483,12 @@ function describeLeftBehind(reader: ViewerReader, factoryId: string, started: St
 			next = `Unless an automatic Restart relaunches it, it has to be retried or discarded. With a Factory daemon running (\`pi-factory serve\`), run \`pi-factory add ${factoryId}\`, then \`pi-factory retry ${factoryId} ${hold.input_id} ${hold.attempt_id}\` or \`pi-factory discard ${factoryId} ${hold.input_id}\`.`;
 		}
 	} catch { /* the general lines stand */ }
-	return [
+	const said = [
 		facts.released ? "Interrupted: released the factory and left without a result." : "Interrupted: left without releasing the factory.",
 		state,
 		CANCELLATION[facts.cancellation],
-		next,
-	].join("\n");
+	];
+	return { message: [...said, next].join("\n"), reason: said.join(" "), nextSteps: [next] };
 }
 
 export async function runRunCommand(args: string[], context: RunCommandContext): Promise<number> {
@@ -519,6 +538,7 @@ export async function runRunCommand(args: string[], context: RunCommandContext):
 	} catch (error) {
 		if (!(error instanceof Interrupted)) throw error;
 		process.stderr.write(`${error.message}\n`);
+		if (values.json && error.result) process.stdout.write(`${JSON.stringify(error.result, null, 2)}\n`);
 		return error.exitCode;
 	}
 	process.stdout.write(`${values.json ? JSON.stringify(result, null, 2) : formatResult(result)}\n`);

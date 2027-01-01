@@ -40,7 +40,7 @@ import {
 import { sanitizeOperatorText } from "./factory/viewer/sanitize.ts";
 import { buildQueueView, classifyHeldSettlement, formatDiscardFactoryChoice, formatQueueTable, formatRemovableInputChoice, listRemovableInputs, type DiscardChoices, type DiscardFactoryChoice, type RemovableInputEntry } from "./factory/queue.ts";
 import { classifyRunAttentionForDaemon, createDaemonRunLogStore, planDaemonRunLogLines, type DaemonRunLogStore } from "./factory/daemon-run-log.ts";
-import { createFactoryQueueScheduler } from "./factory/scheduler.ts";
+import { createFactoryQueueScheduler, type WatcherState } from "./factory/scheduler.ts";
 import { assertRunnable, removeRunMarker, RUN_MANAGER_ENV, writeRunMarker } from "./factory/run-manager.ts";
 import { readFactoryFile } from "./factory/draft.ts";
 import { applyFactory } from "./factory/publication.ts";
@@ -1353,6 +1353,12 @@ export default function (pi: ExtensionAPI) {
 		return errors;
 	};
 
+	/** Where the private manager's one watcher is, so that `run` does not judge a run in the middle of a pass. */
+	const getRunWatcherState = (): WatcherState => {
+		const [watch] = watchedFactories.values();
+		return watch ? { watching: true, ...watch.scheduler.progress() } : { watching: false, busy: false, passes: 0 };
+	};
+
 	const handleDaemonControlRequest = async (req: DaemonRequest): Promise<DaemonResponse> => {
 		if (req.action === "ping") {
 			// Never block ping on startup takeover; probeDaemon uses a 1.5s timeout.
@@ -1373,6 +1379,7 @@ export default function (pi: ExtensionAPI) {
 					...(daemonStartupPromise ? { starting: true } : {}),
 					...(takeoverFailures.length > 0 ? { takeover_failures: takeoverFailures } : {}),
 					...(advanceErrors.length > 0 ? { advance_errors: advanceErrors } : {}),
+					...(runManagerMode ? { watcher: getRunWatcherState() } : {}),
 				},
 				messages: [],
 			};

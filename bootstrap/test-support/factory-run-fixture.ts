@@ -84,13 +84,19 @@ export function setupRun(t: TestContext) {
 	};
 	/** Make the Host fail its preflight, so that no launch attempt is even recorded. */
 	const breakHost = () => interceptHc(`[ "$1" = server ] && { echo 'host core is unreachable' >&2; exit 1; }`);
-	/** Run `stub-agent-node.ts` where an agent node would start a real `pi`. */
-	const stubAgentNodes = () => {
+	/**
+	 * Run `stub-agent-node.ts` where an agent node would start a real `pi`. `only` limits that to node scripts
+	 * of that name, and a node started while the file `holdStart` exists comes up only once it is gone. `first`
+	 * is a shell line to intercept `hc` with as well.
+	 */
+	const stubAgentNodes = ({ only = "*", holdStart, first = "" }: { only?: string; holdStart?: string; first?: string } = {}) => {
+		const wait = holdStart ? `while [ -e "${holdStart}" ] && [ -d "${f.root}" ]; do sleep 0.1; done; ` : "";
 		const stub = JSON.stringify(join(REPO_ROOT, "bootstrap/test-support/stub-agent-node.ts"));
 		interceptHc([
+			first,
 			`for last; do :; done`,
-			`case "$1:$last" in run:*.sh)`,
-			`  printf 'exec %s --experimental-strip-types %s --bootstrap-worker-config "%s"\\n' ${JSON.stringify(process.execPath)} ${stub} "\${last%.sh}.config.json" > "$last" ;;`,
+			`case "$1:$last" in run:${only}.sh)`,
+			`  printf '%sexec %s --experimental-strip-types %s --bootstrap-worker-config "%s"\\n' '${wait}' ${JSON.stringify(process.execPath)} ${stub} "\${last%.sh}.config.json" > "$last" ;;`,
 			`esac`,
 		].join("\n"));
 	};
@@ -130,7 +136,7 @@ export function setupRun(t: TestContext) {
 		});
 		return () => writeFileSync(open, "");
 	};
-	return { f, ops, env, runCwd, stateDir, statePath, tmpDir, coordinationPath, agentDir, brief, publish, leaveDeadManager, breakLaunches, breakHost, restoreHc, stubAgentNodes, openGate, startGatedRun, freezeNode, stallHc };
+	return { f, ops, env, runCwd, stateDir, statePath, tmpDir, coordinationPath, agentDir, brief, publish, leaveDeadManager, breakLaunches, breakHost, interceptHc, restoreHc, stubAgentNodes, openGate, startGatedRun, freezeNode, stallHc };
 }
 
 interface CliResult { status: number | null; stdout: string; stderr: string }

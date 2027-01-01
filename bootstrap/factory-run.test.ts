@@ -277,8 +277,14 @@ test("pi-factory run releases the factory and exits at once on a second Ctrl-C, 
 	const result = await run.done;
 
 	assert.equal(result.status, 7, result.stderr);
-	assert.equal(result.stdout, "");
 	const view = ops({ action: "inspect", factory_id: published.factory_id });
+	// With --json an interrupted exit 7 carries its reason, like every other one.
+	const left = JSON.parse(result.stdout);
+	assert.equal(left.state, "interrupted");
+	assert.equal(left.input_id, view.queue[0]!.input_id);
+	assert.deepEqual(left.run_ids, [view.attempts[0]!.task_id]);
+	assert.match(left.reason, /Still running: run /);
+	assert.match(left.next_steps.join("\n"), /--reference ticket-13/);
 	assert.ok(result.stderr.includes(`Still running: run ${view.attempts[0]!.task_id} of input ${view.queue[0]!.input_id}`), result.stderr);
 	assert.match(result.stderr, /--reference ticket-13/);
 	assert.equal(view.factory.management, "unmanaged");

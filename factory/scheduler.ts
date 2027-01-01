@@ -2,6 +2,13 @@ import { heldReleasedAttempt, type factoryOperations, type Inspection, type Laun
 import type { DaemonAdvanceErrorPhase } from "./daemon.ts";
 import type { RetirementDiagnostic } from "./storage.ts";
 
+/** Where a scheduler is: whether a pass is under way, and how many have completed. */
+export interface WatcherState {
+	watching: boolean;
+	busy: boolean;
+	passes: number;
+}
+
 /** The managing Pi adapter: observe first, settle proven work, then dispatch only the observed eligible head. */
 export function createFactoryQueueScheduler(options: {
 	factory: ReturnType<typeof factoryOperations>;
@@ -21,7 +28,11 @@ export function createFactoryQueueScheduler(options: {
 		return view;
 	};
 	let inFlight: Promise<void> | undefined;
+	let passes = 0;
 	return {
+		progress(): Omit<WatcherState, "watching"> {
+			return { busy: inFlight !== undefined, passes };
+		},
 		/** Wait for a pass in flight, without starting one. */
 		idle(): Promise<void> {
 			return inFlight?.catch(() => { /* reported by the watcher */ }) ?? Promise.resolve();
@@ -113,7 +124,10 @@ export function createFactoryQueueScheduler(options: {
 				}).catch(error => {
 					options.onAdvanceError?.(error, { phase, recordedAttempt });
 					throw error;
-				}).finally(() => { inFlight = undefined; });
+				}).finally(() => {
+					inFlight = undefined;
+					passes++;
+				});
 			})();
 		},
 	};

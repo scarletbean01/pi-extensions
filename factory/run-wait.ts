@@ -9,20 +9,25 @@ import type { DaemonAdvanceError } from "./daemon.ts";
 import { readLaunchFailureCause } from "./inspection.ts";
 import type { Inspection } from "./operations.ts";
 import { deriveRunOutcome } from "./queue.ts";
-import { readFactoryStatusDetail, type StatusDetailResult, type ViewerReader } from "./status.ts";
+import type { WatcherState } from "./scheduler.ts";
+import { readFactoryRunStatus, type StatusDetailResult, type ViewerReader } from "./status.ts";
 import { sanitizeOperatorText } from "./viewer/sanitize.ts";
 
 const WAIT_POLL_MS = 500;
 const MAX_CONSECUTIVE_READ_FAILURES = 40;
 /**
- * How long a condition must last before `run` stops for it, so that what the watcher or a node is about to
- * change does not end the wait. The watcher passes every 3 s.
+ * How long a condition must last before `run` stops for it, besides the watcher passes it must outlast
+ * (`PASSES_TO_ACT`), so that what the watcher or a node is about to change does not end the wait.
  */
 const LAUNCH_BLOCKED_MS = 7_000;
 const NEEDS_YOU_MS = 10_000;
 const STILL_HELD_MS = 15_000;
 const NON_RELEASE_PROOF_MS = 20_000;
-/** Head blockers that do not clear by waiting. A held factory or checkout does. */
+/** With nothing running and nothing changing for this long, no other rule is going to apply. */
+const QUIET_MS = 60_000;
+/** Watcher passes that must complete while a condition lasts: one may already be under way when it appears. */
+const PASSES_TO_ACT = 2;
+/** Head blockers that do not clear by waiting. A held factory or checkout is judged by what its holder does. */
 const LASTING_HEAD_BLOCKERS: ReadonlySet<string> = new Set(["preflight", "compatibility", "ceiling", "uncertain", "stopped", "unmanaged"]);
 
 export type RunState = "finished" | "needs_you" | "launch_failed" | "not_started" | "held" | "uncertain" | "timed_out" | "interrupted";
@@ -34,13 +39,19 @@ export interface RunStop {
 	nextSteps?: string[];
 }
 
+/** What the private manager reports about its watcher of the factory. */
+export interface ManagerState {
+	watcher: WatcherState;
+	errors: DaemonAdvanceError[];
+}
+
 export interface WaitContext {
 	reader: ViewerReader;
 	factoryId: string;
 	inputId: string;
 	/** `Date.now()` value at which to give up, and the `--timeout` that set it. */
 	deadline?: { at: number; seconds: number };
-	advanceErrors: () => Promise<DaemonAdvanceError[]>;
+	manager: () => Promise<ManagerState>;
 	assertAlive: () => void;
 	/** What the operator's signals ask for: cancel the run and keep waiting, or leave at once. */
 	signals: { readonly cancel: boolean; readonly leave: boolean };
@@ -51,10 +62,13 @@ export interface WaitContext {
 
 type Attempt = Inspection["attempts"][number];
 type QueueEntry = Inspection["queue"][number];
+type Hold = NonNullable<Inspection["capacity"]["blocking_hold"]>;
 
 interface Observation {
 	view: Inspection;
 	detail: StatusDetailResult;
+	/** Entries of `detail.uncertainty` that only say a node failed; the rest is damaged or contradictory evidence. */
+	nodeFailures: ReadonlySet<string>;
 	input: QueueEntry;
 	/** The input's latest launch, if any. */
 	attempt: Attempt | undefined;
@@ -77,9 +91,11 @@ function observe(context: WaitContext): Observation | undefined {
 	const view = reader.op({ action: "inspect", factory_id: factoryId });
 	const input = view.queue.find(entry => entry.input_id === inputId);
 	if (!input) return undefined;
+	const { detail, nodeFailures } = readFactoryRunStatus(reader, factoryId);
 	return {
 		view,
-		detail: readFactoryStatusDetail(reader, factoryId),
+		detail,
+		nodeFailures,
 		input,
 		attempt: view.attempts.filter(attempt => attempt.input_id === inputId && !attempt.historical).at(-1),
 		// A loop that fails its run when used up ends by itself, so its request does not hold the run.
@@ -88,12 +104,58 @@ function observe(context: WaitContext): Observation | undefined {
 	};
 }
 
+function nodeStates(detail: StatusDetailResult): ReadonlyArray<{ id: string; status: string }> {
+	const graph = detail.live?.graph;
+	return graph?.evidence === "available" ? graph.nodes : [];
+}
+
+/** Whether a node is doing work now, so that the run can still change without anybody's help. */
+function nodeRunning(detail: StatusDetailResult): boolean {
+	return nodeStates(detail).some(node => node.status === "running");
+}
+
+interface Holder {
+	/** It is doing work now, or its manager is about to. */
+	moving: boolean;
+	/** Why it will not free the factory or checkout by itself. */
+	stall?: string;
+}
+
+/** The run that holds the factory or checkout for another input than ours. */
+function observeHolder(context: WaitContext, hold: Hold): Holder {
+	const { reader } = context;
+	try {
+		const view = reader.op({ action: "inspect", factory_id: hold.factory_id });
+		const { detail } = readFactoryRunStatus(reader, hold.factory_id);
+		const attempt = view.attempts.find(item => item.attempt_id === hold.attempt_id);
+		const managed = view.factory.management === "managed";
+		const released = attempt?.release_authorized === true;
+		if (released && nodeRunning(detail)) return { moving: true };
+		if (attempt && !released) {
+			const restarts = view.queue.some(entry => entry.input_id === hold.input_id && entry.has_pending_restart);
+			return managed && (attempt.state === "reserved" || restarts) ? { moving: true } : { moving: false, stall: "its launch failed" };
+		}
+		const stall = detail.needs_you_items.length ? "it needs a person"
+			: detail.uncertain ? "its evidence is uncertain"
+			: !managed ? "no process manages it"
+			: detail.state === "ended" ? "its run has ended and the capacity was not released"
+			: undefined;
+		return { moving: false, ...(stall ? { stall } : {}) };
+	} catch {
+		return { moving: false, stall: "its records cannot be read" };
+	}
+}
+
 function handOver(factoryId: string): string {
 	return `With a Factory daemon running (\`pi-factory serve\`), hand it the factory: pi-factory add ${factoryId}`;
 }
 
 function inspectStep(factoryId: string): string {
 	return `Look: pi-factory status ${factoryId}`;
+}
+
+function rerun(factoryId: string, input: QueueEntry): string {
+	return `run again with the same brief: pi-factory run ${factoryId} --reference ${input.reference}`;
 }
 
 function requestsStop(context: WaitContext, requests: readonly DirectionRequestView[]): RunStop {
@@ -130,9 +192,16 @@ function needsYouStop(context: WaitContext, detail: StatusDetailResult): RunStop
 	};
 }
 
-function launchFailedStop(context: WaitContext, attempt: Attempt): RunStop {
-	const { factoryId, inputId, reader } = context;
-	const cause = sanitizeOperatorText(readLaunchFailureCause(attempt) ?? "", 512, reader.blockedPaths) || "launch failed before release";
+function operatorText(context: WaitContext, text: string): string {
+	return sanitizeOperatorText(text, 512, context.reader.blockedPaths);
+}
+
+/** `unfinished` carries the watcher's error, if any, for a launch that was neither released nor recorded as failed. */
+function launchFailedStop(context: WaitContext, attempt: Attempt, unfinished?: { error?: string }): RunStop {
+	const { factoryId, inputId } = context;
+	const cause = unfinished
+		? `the launch was left unfinished${unfinished.error ? `: ${operatorText(context, unfinished.error)}` : ""}`
+		: operatorText(context, readLaunchFailureCause(attempt) ?? "") || "launch failed before release";
 	const replaces = attempt.retry_eligibility?.replaces_pending_restart;
 	const proven = attempt.state === "proven_not_released";
 	return {
@@ -150,12 +219,52 @@ function launchFailedStop(context: WaitContext, attempt: Attempt): RunStop {
 	};
 }
 
-function notStartedStop(context: WaitContext, input: QueueEntry, cause: string): RunStop {
-	const reason = sanitizeOperatorText(cause, 512, context.reader.blockedPaths) || "the launch is blocked";
+function notStartedStop(context: WaitContext, { view, input }: Observation, cause: string): RunStop {
+	const { factoryId, inputId } = context;
+	const reason = `Launch could not start: ${operatorText(context, cause) || "the launch is blocked"}`;
+	const hold = holdsCapacity(view, inputId) ? view.capacity.blocking_hold : undefined;
+	if (!hold) return { state: "not_started", reason, nextSteps: [`Fix the cause, then ${rerun(factoryId, input)}`] };
 	return {
 		state: "not_started",
-		reason: `Launch could not start: ${reason}`,
-		nextSteps: [`Fix the cause, then run again with the same brief: pi-factory run ${context.factoryId} --reference ${input.reference}`],
+		reason: `${reason}. The input still holds capacity (run ${hold.task_id}).`,
+		nextSteps: [
+			`Fix the cause, then ${rerun(factoryId, input)}`,
+			handOver(factoryId),
+			`Or drop the input: pi-factory discard ${factoryId} ${inputId}`,
+		],
+	};
+}
+
+function holderStop(context: WaitContext, { input }: Observation, hold: Hold, why: string): RunStop {
+	const what = hold.scope === "factory" ? "the factory" : "the checkout";
+	return {
+		state: "not_started",
+		reason: `Launch could not start: ${what} is held by run ${hold.task_id} (input ${hold.input_id}) of factory "${operatorText(context, hold.factory_name ?? "unnamed")}" (${hold.factory_id}), which is not progressing: ${why}.`,
+		nextSteps: [
+			`Look at the holder: pi-factory status ${hold.factory_id}`,
+			`When it has let go, ${rerun(context.factoryId, input)}`,
+		],
+	};
+}
+
+/** Nothing runs, nothing is about to, and no rule with a cause of its own applies. */
+function quietStop(context: WaitContext, observation: Observation, watching: boolean): RunStop {
+	const { factoryId, inputId } = context;
+	const { view, detail } = observation;
+	const why = watching
+		? `nothing of it is running and nothing has changed for ${QUIET_MS / 1000} s`
+		: "the private manager stopped watching the factory";
+	const head = view.head_status.input_id === inputId && !view.head_status.eligible ? view.head_status.reason : undefined;
+	if (!holdsCapacity(view, inputId)) return notStartedStop(context, observation, head ?? why);
+	const states = nodeStates(detail).filter(node => node.status !== "succeeded").map(node => `${node.id} ${node.status}`);
+	return {
+		state: detail.uncertain ? "uncertain" : "held",
+		reason: [
+			`Run ${view.capacity.blocking_hold!.task_id} cannot be seen to progress: ${why}.`,
+			...(states.length ? [`Nodes: ${states.join(", ")}.`] : []),
+			...detail.uncertainty,
+		].join(" "),
+		nextSteps: [inspectStep(factoryId), handOver(factoryId)],
 	};
 }
 
@@ -170,12 +279,11 @@ function timedOutStop(context: WaitContext, observation: Observation | undefined
 		return {
 			state: "timed_out",
 			reason: `${after} Input ${inputId} is still ${input.has_pending_restart ? "waiting for its Restart" : input.disposition}${blocker}.`,
-			nextSteps: [`Run again with the same brief: pi-factory run ${factoryId} --reference ${input.reference}`, inspectStep(factoryId)],
+			nextSteps: [`To wait for it again, ${rerun(factoryId, input)}`, inspectStep(factoryId)],
 		};
 	}
-	const graph = detail.live?.graph;
-	const active = graph?.evidence === "available" && attempt?.release_authorized
-		? graph.nodes.filter(node => ["running", "waiting", "needs_attention"].includes(node.status)).map(node => `${node.id} ${node.status}`)
+	const active = attempt?.release_authorized
+		? nodeStates(detail).filter(node => ["running", "waiting", "needs_attention"].includes(node.status)).map(node => `${node.id} ${node.status}`)
 		: [];
 	return {
 		state: "timed_out",
@@ -190,33 +298,50 @@ function timedOutStop(context: WaitContext, observation: Observation | undefined
  */
 export async function waitForStop(context: WaitContext): Promise<RunStop | undefined> {
 	const { factoryId, inputId, deadline, signals } = context;
-	const since = new Map<string, number>();
-	/** True once `holds` has stayed true for `ms`. */
-	const lasted = (key: string, holds: boolean, ms: number): boolean => {
+	const since = new Map<string, { at: number; passes: number; signature: string }>();
+	let watcher: WatcherState = { watching: true, busy: false, passes: 0 };
+	/**
+	 * True once `holds` has stayed true, about the same `signature`, for `ms` and through whole watcher passes, with
+	 * none under way now.
+	 */
+	const lasted = (key: string, holds: boolean, ms: number, signature = ""): boolean => {
 		if (!holds) {
 			since.delete(key);
 			return false;
 		}
-		const first = since.get(key) ?? Date.now();
-		since.set(key, first);
-		return Date.now() - first >= ms;
+		let first = since.get(key);
+		if (first?.signature !== signature) since.set(key, first = { at: Date.now(), passes: watcher.passes, signature });
+		if (Date.now() - first.at < ms) return false;
+		return !watcher.watching || (!watcher.busy && watcher.passes >= first.passes + PASSES_TO_ACT);
 	};
 	let failures = 0;
 	let observation: Observation | undefined;
 	for (;;) {
+		let errors: DaemonAdvanceError[] = [];
+		if (!signals.leave) ({ watcher, errors } = await context.manager());
 		try {
 			observation = observe(context);
 			failures = 0;
 		} catch (error) {
 			if (++failures >= MAX_CONSECUTIVE_READ_FAILURES) throw error;
 		}
+		if (observation && isInputFinal(observation.input)) {
+			const { view, detail, input, requests } = observation;
+			const outcome = inputOutcome(view, input);
+			// A used-up loop that has ended the run may still have its request to ask about.
+			if (outcome !== "needs_attention" || !requests.length || signals.cancel || signals.leave) {
+				if (outcome === "needs_attention") return needsYouStop(context, detail);
+				if (outcome === "uncertain") return { state: "uncertain", reason: detail.uncertainty.join("; ") || "The run outcome is uncertain.", nextSteps: [inspectStep(factoryId)] };
+				return { state: "finished" };
+			}
+		}
+		if (signals.leave) return undefined;
+		context.assertAlive();
 		if (observation) {
-			const { view, detail, input, attempt, requests } = observation;
-			const final = isInputFinal(input);
-			const outcome = final ? inputOutcome(view, input) : undefined;
+			const { view, detail, nodeFailures, input, attempt, requests } = observation;
 			// After Ctrl-C the run is being cancelled: nothing is asked, and only a run that is stuck ends the wait.
 			const cancelling = signals.cancel;
-			if (requests.length && !cancelling && !signals.leave && (!final || outcome === "needs_attention")) {
+			if (requests.length && !cancelling) {
 				if (!context.answer) return requestsStop(context, requests);
 				const timeLeft = () => !deadline || Date.now() < deadline.at;
 				for (const request of requests) {
@@ -228,30 +353,36 @@ export async function waitForStop(context: WaitContext): Promise<RunStop | undef
 				observation = undefined;
 				continue;
 			}
-			if (outcome === "needs_attention") return needsYouStop(context, detail);
-			if (outcome === "uncertain") return { state: "uncertain", reason: detail.uncertainty.join("; ") || "The run outcome is uncertain.", nextSteps: [inspectStep(factoryId)] };
-			if (final) return { state: "finished" };
-			if (signals.leave) return undefined;
-
 			const restartPending = Boolean(input.has_pending_restart);
+			if (cancelling) context.requestCancel(restartPending);
+
+			const running = nodeRunning(detail);
 			const unreleased = attempt && !attempt.release_authorized && (attempt.state === "failed_before_release" || attempt.state === "proven_not_released")
 				? attempt : undefined;
 			const released = Boolean(attempt?.release_authorized) && !restartPending;
-			if (cancelling) context.requestCancel(restartPending);
 			// A Restart is decided with the proof of non-release; until then one may still be queued.
 			const proven = unreleased?.state === "proven_not_released";
 			const willRestart = proven && restartPending && !unreleased?.retry_eligibility?.replaces_pending_restart;
-			const unprovenTooLong = lasted("unproven", Boolean(unreleased) && !proven, NON_RELEASE_PROOF_MS);
+			const unprovenTooLong = lasted("unproven", Boolean(unreleased) && !proven, NON_RELEASE_PROOF_MS, unreleased?.attempt_id);
 			if (unreleased && !cancelling && ((proven && !willRestart) || unprovenTooLong)) return launchFailedStop(context, unreleased);
-			const launchError = released || cancelling ? undefined
-				: (await context.advanceErrors()).find(entry => entry.factory_id === factoryId && entry.phase === "launch");
-			if (lasted("launch-error", Boolean(launchError), LAUNCH_BLOCKED_MS)) return notStartedStop(context, input, launchError!.reason);
-			const head = view.head_status;
-			const blocked = !cancelling && !released && !unreleased && head.input_id === inputId && !head.eligible && LASTING_HEAD_BLOCKERS.has(head.blocking_kind ?? "");
-			if (lasted("blocked", blocked, LAUNCH_BLOCKED_MS)) return notStartedStop(context, input, head.reason ?? "");
-			const needsYou = !cancelling && released && detail.needs_you_items.some(item => !item.request_id);
-			if (lasted("needs-you", needsYou, NEEDS_YOU_MS)) return needsYouStop(context, detail);
-			if (lasted("uncertain", detail.uncertain, STILL_HELD_MS)) {
+			// A launch is made within one watcher pass, so a reservation that outlasts passes is not going to move.
+			const reserved = attempt && !attempt.release_authorized && attempt.state === "reserved" ? attempt : undefined;
+			if (lasted("reserved", Boolean(reserved), NON_RELEASE_PROOF_MS, reserved?.attempt_id)) {
+				return launchFailedStop(context, reserved!, { error: errors.find(entry => entry.factory_id === factoryId)?.reason });
+			}
+			if (!cancelling) {
+				const launchError = released ? undefined : errors.find(entry => entry.factory_id === factoryId && entry.phase === "launch");
+				if (lasted("launch-error", Boolean(launchError), LAUNCH_BLOCKED_MS)) return notStartedStop(context, observation, launchError!.reason);
+				const head = view.head_status;
+				const blocked = !released && (!unreleased || willRestart) && head.input_id === inputId && !head.eligible
+					&& LASTING_HEAD_BLOCKERS.has(head.blocking_kind ?? "");
+				if (lasted("blocked", blocked, LAUNCH_BLOCKED_MS)) return notStartedStop(context, observation, head.reason ?? "");
+				const needsYou = released && !running && detail.needs_you_items.some(item => !item.request_id);
+				if (lasted("needs-you", needsYou, NEEDS_YOU_MS)) return needsYouStop(context, detail);
+			}
+			// A failed node waits for the watcher and for the other nodes; damaged evidence does not get better.
+			const damaged = !detail.uncertainty.length || detail.uncertainty.some(item => !nodeFailures.has(item));
+			if (lasted("uncertain", detail.uncertain && (damaged || !running), STILL_HELD_MS, detail.uncertainty.join("\n"))) {
 				return { state: "uncertain", reason: detail.uncertainty.join("; ") || "The run's evidence is uncertain.", nextSteps: [inspectStep(factoryId), handOver(factoryId)] };
 			}
 			// With a Restart pending too: settling its predecessor frees the capacity, so a lasting hold is stuck.
@@ -260,10 +391,23 @@ export async function waitForStop(context: WaitContext): Promise<RunStop | undef
 				const why = attempt?.settlement?.execution_settlement.reason;
 				return { state: "held", reason: `The run ended but its capacity is still held${why ? `: ${why}` : "."}`, nextSteps: [inspectStep(factoryId), handOver(factoryId)] };
 			}
+			const hold = view.capacity.blocking_hold;
+			const foreign = hold && hold.input_id !== inputId ? hold : undefined;
+			const holder = foreign && observeHolder(context, foreign);
+			if (lasted("holder", Boolean(holder?.stall) && !cancelling, STILL_HELD_MS, foreign?.task_id)) {
+				return holderStop(context, observation, foreign!, holder!.stall!);
+			}
+			const signature = JSON.stringify([
+				input.disposition, restartPending, attempt?.attempt_id, attempt?.state, hold?.task_id, detail.state,
+				view.head_status.blocking_kind, view.head_status.reason, detail.uncertainty,
+				nodeStates(detail).map(node => [node.id, node.status]),
+			]);
+			const idle = !running && !holder?.moving;
+			if (lasted("quiet", idle, watcher.watching ? QUIET_MS : LAUNCH_BLOCKED_MS, signature)) {
+				return quietStop(context, observation, watcher.watching);
+			}
 		}
-		if (signals.leave) return undefined;
 		if (deadline && Date.now() >= deadline.at) return timedOutStop(context, observation, deadline.seconds);
-		context.assertAlive();
 		await delay(WAIT_POLL_MS);
 	}
 }
