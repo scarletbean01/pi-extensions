@@ -375,4 +375,57 @@ describe("pi-factory run that waits", { concurrency: 5 }, () => {
 		assert.equal(JSON.parse(result.stdout).state, "uncertain");
 		assertReleasedAndHeld(setup, factoryId, "released");
 	});
+
+	test("pi-factory run ends when its cancelled run has ended and cannot settle", { timeout: 150_000 }, async t => {
+		const setup = setupRun(t);
+		const { env, runCwd, brief } = setup;
+		if (!await hasPi(t, env)) return;
+		// The stub agent of `b` stays alive and never acts on the cancellation.
+		const { factoryId, openGate } = publishLadders(setup, [agentNode("b")], { rungs: 1 });
+		const run = startCli(["run", "ladders", "--file", brief, "--json"], env, runCwd, 120_000);
+		t.after(() => { run.child.kill("SIGKILL"); });
+		await holdsRelease(setup, factoryId);
+		openGate();
+		await waitFor(() => nodeStatuses(setup, factoryId), nodes => nodes.a === "succeeded");
+
+		run.child.kill("SIGINT");
+		const result = await run.done;
+
+		assert.equal(result.status, 7, result.stdout + result.stderr);
+		const output = JSON.parse(result.stdout);
+		assert.equal(output.state, "held");
+		assert.match(output.reason, /The run ended but its capacity is still held/);
+		assertReleasedAndHeld(setup, factoryId, "released");
+	});
+
+	test("pi-factory run ends when the run that took its checkout has ended and its manager does not settle it", { timeout: 200_000 }, async t => {
+		const setup = setupRun(t);
+		const { env, runCwd, brief } = setup;
+		if (!await hasPi(t, env)) return;
+		let laddered: ReturnType<typeof publishLadders>;
+		let holder: ReturnType<typeof startCli>;
+		const { run } = await startBehind(t, setup, async () => {
+			holder = startCli(["run", laddered.factoryId, "--file", brief], env, runCwd, 170_000);
+			t.after(() => { holder.child.kill("SIGKILL"); });
+			await holdsRelease(setup, laddered.factoryId);
+		}, { prepare: first => { laddered = publishLadders(setup, [agentNode("b")], { rungs: 1, first }); } });
+		const { factoryId, openGate } = laddered!;
+		openGate();
+		await waitFor(() => nodeStatuses(setup, factoryId), nodes => nodes.a === "succeeded");
+		holder!.child.kill("SIGINT");
+		await waitFor(async () => JSON.parse((await runCli(["status", factoryId, "--json"], env, runCwd)).stdout).state, state => state === "ended");
+		// Stopped before it gives up itself, the holder's `run` leaves its private manager in charge.
+		holder!.child.kill("SIGSTOP");
+
+		// Its watcher may be closing terminals, which takes longer than our own grace periods.
+		await pause(30_000);
+		assert.equal(run.child.exitCode, null, run.progress());
+		const result = await run.done;
+
+		assert.equal(result.status, 1, result.stdout + result.stderr);
+		const output = JSON.parse(result.stdout);
+		assert.equal(output.state, "not_started");
+		assert.match(output.reason, /which is not progressing: its run has ended and the capacity was not released/);
+		assert.equal(inspect(setup, factoryId).factory.management, "managed");
+	});
 });

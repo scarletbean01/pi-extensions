@@ -28,6 +28,8 @@ const STILL_HELD_MS = 15_000;
 const NON_RELEASE_PROOF_MS = 20_000;
 /** With no node able to move for this long, no rule with a cause of its own is going to apply. */
 const STUCK_MS = 60_000;
+/** For the ended run of another process's watcher, whose closing of terminals `run` cannot see. */
+const FOREIGN_SETTLE_MS = 60_000;
 /** Watcher passes that must complete while a condition lasts: one may already be under way when it appears. */
 const PASSES_TO_ACT = 2;
 /** Head blockers that do not clear by waiting. A held factory or checkout is judged by what its holder does. */
@@ -159,6 +161,8 @@ function mayRestart(reader: ViewerReader, factoryId: string, attempt: Attempt): 
 interface Holder {
 	/** Why the records show that it will not free them by itself; absent while it may. */
 	stall?: string;
+	/** How long `stall` must last; `STILL_HELD_MS` unless given. */
+	patience?: number;
 	/** What `stall` was concluded from, so that a change starts the wait again. */
 	signature: string;
 }
@@ -170,7 +174,9 @@ interface Holder {
 function observeHolder(context: WaitContext, hold: Hold): Holder {
 	const { reader } = context;
 	const signature = [hold.task_id];
-	const judge = (stall?: string): Holder => ({ ...(stall ? { stall } : {}), signature: signature.join() });
+	const judge = (stall?: string, patience?: number): Holder => ({
+		...(stall ? { stall } : {}), ...(patience ? { patience } : {}), signature: signature.join(),
+	});
 	try {
 		const view = reader.op({ action: "inspect", factory_id: hold.factory_id });
 		const { detail, nodeFailures } = readFactoryRunStatus(reader, hold.factory_id);
@@ -188,12 +194,12 @@ function observeHolder(context: WaitContext, hold: Hold): Holder {
 		const { canMove, stuck } = outlook(detail);
 		if (canMove) return judge();
 		const asks = detail.needs_you_items.length > 0;
-		if (detail.state === "ended") {
-			if (!managed) return judge(asks ? "it needs a person" : "no process manages it");
-			const unknown = attempt?.settlement?.execution_settlement.state === "unknown";
-			return judge(unknown ? "its run has ended and the capacity cannot be released" : undefined);
-		}
 		if (asks) return judge("it needs a person");
+		// Every node is final. Its settlement is not observable here: only the manager's passes can tell.
+		if (detail.state === "ended") {
+			if (!managed) return judge("no process manages it");
+			return judge("its run has ended and the capacity was not released", ours ? undefined : FOREIGN_SETTLE_MS);
+		}
 		if (detail.uncertainty.some(item => !nodeFailures.has(item))) return judge("its evidence is uncertain");
 		if (!managed) return judge("no process manages it");
 		return judge(ours && stuck ? "none of its nodes can move" : undefined);
@@ -444,17 +450,15 @@ export async function waitForStop(context: WaitContext): Promise<RunStop | undef
 				return { state: "uncertain", reason: detail.uncertainty.join("; ") || "The run's evidence is uncertain.", nextSteps: [inspectStep(factoryId), handOver(factoryId)] };
 			}
 			// With a Restart pending too: settling its predecessor frees the capacity, so a lasting hold is stuck.
-			// An unsettled execution names something that may still finish; a settled or unreadable one does not.
-			const settlement = attempt?.release_authorized ? attempt.settlement?.execution_settlement.state : undefined;
-			const endedButHeld = holdsCapacity(view, inputId) && detail.state === "ended" && settlement !== undefined && settlement !== "unsettled";
+			// Every node is final, so no work is left to abandon: what our watcher's passes have not settled stays held.
+			const endedButHeld = Boolean(attempt?.release_authorized) && holdsCapacity(view, inputId) && detail.state === "ended";
 			if (lasted("ended-held", endedButHeld, STILL_HELD_MS)) {
-				const why = attempt?.settlement?.execution_settlement.reason;
-				return { state: "held", reason: `The run ended but its capacity is still held${why ? `: ${why}` : "."}`, nextSteps: [inspectStep(factoryId), handOver(factoryId)] };
+				return { state: "held", reason: "The run ended but its capacity is still held.", nextSteps: [inspectStep(factoryId), handOver(factoryId)] };
 			}
 			const hold = view.capacity.blocking_hold;
 			const foreign = hold && hold.input_id !== inputId ? hold : undefined;
 			const holder = foreign && observeHolder(context, foreign);
-			if (lasted("holder", Boolean(holder?.stall) && !cancelling, STILL_HELD_MS, holder?.signature)) {
+			if (lasted("holder", Boolean(holder?.stall) && !cancelling, holder?.patience ?? STILL_HELD_MS, holder?.signature)) {
 				return holderStop(context, observation, foreign!, holder!.stall!);
 			}
 			// With nobody watching, nothing is launched or settled; otherwise the run itself has to be stuck.
