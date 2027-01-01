@@ -453,3 +453,54 @@ export function formatRemovableInputChoice(entry: RemovableInputEntry): string {
 	const brief = entry.brief_preview || "(empty brief)";
 	return `${entry.reference} — ${brief} [${entry.state_label}]`;
 }
+
+/** What `pi-factory discard` picks from: the daemon builds it and the CLI shows it. */
+export interface DiscardFactoryChoice {
+	factory_id: string;
+	factory_name: string;
+	entries: RemovableInputEntry[];
+}
+
+export interface DiscardChoices {
+	factories: DiscardFactoryChoice[];
+	/** Shown when there is nothing to pick. */
+	empty_message: string;
+}
+
+export function formatDiscardFactoryChoice(choice: DiscardFactoryChoice): string {
+	const discardable = choice.entries.filter(entry => entry.discardable).length;
+	const running = choice.entries.length - discardable;
+	const parts = [
+		discardable > 0 ? `${discardable} discardable` : undefined,
+		running > 0 ? `${running} running` : undefined,
+	].filter(Boolean);
+	return `${choice.factory_name} (${choice.factory_id}) — ${parts.join(", ")}`;
+}
+
+export function isDiscardChoices(value: unknown): value is DiscardChoices {
+	const isText = (item: unknown): item is string => typeof item === "string";
+	const isEntry = (item: unknown): boolean => Boolean(
+		item
+		&& typeof item === "object"
+		&& "input_id" in item && isText(item.input_id)
+		&& "reference" in item && isText(item.reference)
+		&& "brief_preview" in item && isText(item.brief_preview)
+		&& "state_label" in item && isText(item.state_label)
+		&& "discardable" in item && typeof item.discardable === "boolean",
+	);
+	return Boolean(
+		value
+		&& typeof value === "object"
+		&& "empty_message" in value && isText(value.empty_message)
+		&& "factories" in value && Array.isArray(value.factories)
+		&& value.factories.every((factory: unknown) => Boolean(
+			factory
+			&& typeof factory === "object"
+			&& "factory_id" in factory && isText(factory.factory_id)
+			&& "factory_name" in factory && isText(factory.factory_name)
+			&& "entries" in factory && Array.isArray(factory.entries)
+			&& factory.entries.length > 0
+			&& factory.entries.every(isEntry),
+		)),
+	);
+}

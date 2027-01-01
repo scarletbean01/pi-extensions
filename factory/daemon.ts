@@ -971,12 +971,13 @@ export async function runDaemonServe(options: {
 	}
 }
 
-export async function promptConfirmation(prompt: Pick<DaemonConfirmationPrompt, "title" | "message">): Promise<boolean> {
-	if (process.stdin.readableEnded || process.stdin.destroyed) return false;
-	process.stderr.write(`${prompt.title}\n${prompt.message}\nProceed? [y/N] `);
+/** One line typed at the terminal; empty when standard input has ended. */
+async function promptLine(text: string): Promise<string> {
+	if (process.stdin.readableEnded || process.stdin.destroyed) return "";
+	process.stderr.write(text);
 	const rl = createInterface({ input: process.stdin, output: process.stderr, terminal: false });
 	try {
-		const answer = await new Promise<string>(resolveAnswer => {
+		return await new Promise<string>(resolveAnswer => {
 			let done = false;
 			rl.once("line", line => {
 				if (done) return;
@@ -989,8 +990,19 @@ export async function promptConfirmation(prompt: Pick<DaemonConfirmationPrompt, 
 				resolveAnswer("");
 			});
 		});
-		return /^y(es)?$/i.test(answer.trim());
 	} finally {
 		rl.close();
 	}
+}
+
+export async function promptConfirmation(prompt: Pick<DaemonConfirmationPrompt, "title" | "message">): Promise<boolean> {
+	return /^y(es)?$/i.test((await promptLine(`${prompt.title}\n${prompt.message}\nProceed? [y/N] `)).trim());
+}
+
+/** A numbered list; returns the chosen index, or undefined for anything that is not a listed number. */
+export async function promptChoice(title: string, labels: readonly string[]): Promise<number | undefined> {
+	const list = labels.map((label, index) => `  ${index + 1}) ${label}`).join("\n");
+	const answer = (await promptLine(`${title}\n${list}\nNumber (Enter to cancel): `)).trim();
+	const picked = /^\d+$/.test(answer) ? Number(answer) : 0;
+	return picked >= 1 && picked <= labels.length ? picked - 1 : undefined;
 }
