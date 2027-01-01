@@ -78,17 +78,27 @@ interface Interrupts {
 	readonly cancel: boolean;
 	/** A second Ctrl-C, a termination or a hang-up: release the factory and exit at once. */
 	readonly leave: boolean;
+	/** Resolve on the first signal, and once `leave` is set, for a wait that a signal has to end. */
+	readonly signalled: Promise<void>;
+	readonly left: Promise<void>;
 	dispose(): void;
 }
 
 function watchInterrupts(): Interrupts {
 	let cancel = false;
 	let leave = false;
-	const onInterrupt = () => {
-		if (cancel) leave = true;
-		else cancel = true;
+	const signalled = Promise.withResolvers<void>();
+	const left = Promise.withResolvers<void>();
+	const onLeave = () => {
+		leave = true;
+		signalled.resolve();
+		left.resolve();
 	};
-	const onLeave = () => { leave = true; };
+	const onInterrupt = () => {
+		if (cancel) return onLeave();
+		cancel = true;
+		signalled.resolve();
+	};
 	process.on("SIGINT", onInterrupt);
 	process.on("SIGTERM", onLeave);
 	process.on("SIGHUP", onLeave);
@@ -99,6 +109,8 @@ function watchInterrupts(): Interrupts {
 	return {
 		get cancel() { return cancel; },
 		get leave() { return leave; },
+		signalled: signalled.promise,
+		left: left.promise,
 		dispose() {
 			process.off("SIGINT", onInterrupt);
 			process.off("SIGTERM", onLeave);
@@ -209,6 +221,20 @@ async function startPrivateManager(context: RunCommandContext, statePath: string
 			return response.data;
 		},
 	};
+}
+
+/**
+ * Have the private manager release the factory, after it has closed what an ended run left. Leaving, also when
+ * asked for meanwhile, does not wait for that. Returns whether it was waited for.
+ */
+async function releaseFactory(manager: PrivateManager, factoryId: string, interrupts: Interrupts): Promise<boolean> {
+	const release = (leaving: boolean) => manager.request(
+		{ action: "finish_run", args: [factoryId], answers: { leaving } },
+		leaving ? LEAVE_RELEASE_TIMEOUT_MS : undefined,
+	);
+	if (!interrupts.leave && await Promise.race([release(false).then(() => true), interrupts.left.then(() => false)])) return true;
+	await release(true);
+	return false;
 }
 
 function inspectFactory(reader: ViewerReader, factoryId: string): Inspection {
@@ -328,9 +354,16 @@ async function runOneInput(context: RunCommandContext, target: string, options: 
 			try {
 				process.stderr.write(`Accepted input ${started.input_id} (reference ${stripTerminalControl(started.reference)}); waiting until it is final.\n`);
 				view = await waitUntilFinal(reader, factoryId, started.input_id, manager, interrupts, cancellation);
+				if (view) {
+					void interrupts.signalled.then(() => {
+						if (!interrupts.leave) process.stderr.write("The input is final; releasing the factory. Press Ctrl-C again to exit at once.\n");
+					});
+				}
 			} finally {
 				try {
-					await manager.request({ action: "finish_run", args: [factoryId] }, interrupts.leave ? LEAVE_RELEASE_TIMEOUT_MS : undefined);
+					if (!await releaseFactory(manager, factoryId, interrupts) && view) {
+						process.stderr.write("Released the factory without waiting for the ended run's terminals to close.\n");
+					}
 					released = true;
 				} catch (error) {
 					process.stderr.write(`Could not release the factory: ${errorMessage(error)}\n`);
@@ -354,19 +387,26 @@ async function runOneInput(context: RunCommandContext, target: string, options: 
 
 /** What leaving at once leaves running, and how to pick it up again. */
 function describeLeftBehind(reader: ViewerReader, factoryId: string, started: StartedRun, facts: { released: boolean; cancellation: "recorded" | "unconfirmed" | "none" }): string {
-	const reference = stripTerminalControl(started.reference);
-	let running = `Input ${started.input_id} is not final; check \`pi-factory status ${factoryId}\`.`;
+	const rerun = `run the same brief with --reference ${stripTerminalControl(started.reference)}${facts.released ? "" : " --takeover"}`;
+	let state = `Input ${started.input_id} is not final; check \`pi-factory status ${factoryId}\`.`;
+	let next = `To wait for it again, ${rerun}.`;
 	try {
 		const hold = inspectFactory(reader, factoryId).capacity.blocking_hold;
-		running = hold?.factory_id === factoryId && hold.input_id === started.input_id
-			? `Still running: run ${hold.task_id} of input ${started.input_id}. Its nodes keep running and capacity stays held.`
-			: `Input ${started.input_id} is not final, and no run of it holds capacity.`;
-	} catch { /* the general line stands */ }
+		if (hold?.factory_id !== factoryId || hold.input_id !== started.input_id) {
+			state = `Input ${started.input_id} is not final, and no run of it holds capacity.`;
+		} else if (hold.release_authorized) {
+			state = `Still running: run ${hold.task_id} of input ${started.input_id}. Its nodes keep running and capacity stays held.`;
+		} else {
+			// A launch that failed or was still starting: no node of it may work, so waiting alone can last for ever.
+			state = `The launch of run ${hold.task_id} was not released, so no node of input ${started.input_id} is working; capacity stays held.`;
+			next = `Unless an automatic Restart relaunches it, it has to be retried or discarded. To discard it, ${rerun} and press Ctrl-C once it is accepted. To retry it, run \`pi-factory add ${factoryId}\`, then \`pi-factory retry ${factoryId} ${hold.input_id} ${hold.attempt_id}\`.`;
+		}
+	} catch { /* the general lines stand */ }
 	return [
 		facts.released ? "Interrupted: released the factory and left without a result." : "Interrupted: left without releasing the factory.",
-		running,
+		state,
 		{ recorded: "Its cancellation is recorded.", unconfirmed: "Its cancellation was not confirmed.", none: "It was not cancelled." }[facts.cancellation],
-		`To wait for it again, run the same brief with --reference ${reference}${facts.released ? "" : " --takeover"}.`,
+		next,
 	].join("\n");
 }
 

@@ -75,6 +75,10 @@ A factory left managed by a process that is gone is taken over only with `--take
 
 **Stopping a run.** The first Ctrl-C cancels the input: a released run is cancelled as `cancel` does (no Restart follows), and an input with no released run is discarded. `run` then waits for settlement, releases the factory and prints the result, with exit `5` unless the run had already succeeded. A second Ctrl-C releases the factory and exits `7` at once, saying what is still running. SIGTERM and SIGHUP do the same as the second Ctrl-C without cancelling. Nodes already started keep running and capacity stays held; run the same brief with the same `--reference` to wait for that input again. A run that cannot settle needs Operator clearance, which `run` never records.
 
+When the input is already final, neither of these waits for the ended run's terminals to close: the factory is released, and the result is printed with its usual exit code. A later manager of the factory closes what is left.
+
+A launch that failed, or was interrupted before release, has no node working but still holds capacity. Unless an automatic Restart relaunches it, waiting does not: discard it (run the same brief with the same `--reference`, then press Ctrl-C once it is accepted), or retry it with the `pi-factory add` and `pi-factory retry` commands that `run` prints.
+
 **After a hard kill** (SIGKILL, power loss) nothing is released. Run the same brief with the same `--reference` and `--takeover`: it reaches the same input and does not create a second one. Without `--reference`, use the one `run` printed when it accepted the input.
 
 One limit applies for now: `run` does not yet return for a run that needs a person or a launch that cannot start. It keeps waiting, and the cause is in its progress or in `pi-factory status <factory>`; Ctrl-C ends it as above.

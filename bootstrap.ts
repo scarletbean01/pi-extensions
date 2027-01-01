@@ -1148,15 +1148,23 @@ export default function (pi: ExtensionAPI) {
 		if (runManagerMode && action === "finish_run") {
 			const { factoryId } = resolveFactoryTarget(rest[0]);
 			const authority = ensureAuthority(ctx);
+			// A `run` that is leaving asks again while the passes below are in flight, and does not wait for them.
+			const leaving = options.controlRequest?.answers?.leaving === true;
 			const watch = watchedFactories.get(factoryId);
-			if (watch && factory({ action: "inspect", factory_id: factoryId }).queue.every(isInputFinal)) {
+			if (!leaving && watch && factory({ action: "inspect", factory_id: factoryId }).queue.every(isInputFinal)) {
 				// Finish any pass in flight, then one more, so that what the ended run left is closed before handing back.
 				for (let pass = 0; pass < 2; pass++) await watch.scheduler.advance().catch(() => { /* reported by the watcher */ });
+				if (watchedFactories.get(factoryId) !== watch) return;
 			}
 			unwatchFactory(factoryId);
-			const released = factory({ action: "release", factory_id: factoryId, authority });
+			try {
+				factory({ action: "release", factory_id: factoryId, authority });
+			} catch (error) {
+				// The request this one replaces may have released it just before.
+				if (factory({ action: "inspect", factory_id: factoryId }).factory.management !== "unmanaged") throw error;
+			}
 			removeRunMarker(factoryStore, factoryId);
-			return released;
+			return;
 		}
 		return executeLegacyFactoryCommand(tokens, ctx, options);
 	};
