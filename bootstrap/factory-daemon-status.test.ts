@@ -81,7 +81,7 @@ test("pi-factory receipt reads historical inputs and recorded node errors withou
 	const input = ops({ action: "submit", factory_id, authority: auth, reference: "case-failed", brief: "First line\nSecond line" });
 	const run = await ops({ action: "launch", factory_id, authority: auth });
 	const node = run.manifest.pane_manifest[0]!;
-	writeFileSync(join(run.manifest.session_dir, `${node.instance_id}.error.json`), JSON.stringify({ error: "\x1b[31mprovider unavailable\x1b[0m" }));
+	writeFileSync(join(run.manifest.session_dir, `${node.instance_id}.error.json`), JSON.stringify({ error: "\x1b[31mprovider unavailable\x1b[0m", last_response: "Build reached validation", provider_error: "Bad quota: Bearer disposable-test-token" }));
 	const env = makeEnv(f.root, { HOME: f.home, PI_FACTORY_STATE_DIR: f.root,
 		PI_BOOTSTRAP_STATE_DIR: join(f.home, ".pi", "agent", "bootstrap-sessions"),
 		PI_FACTORY_COORDINATION_DIR: f.root, PI_FACTORY_DAEMON_SOCKET: join(f.root, "absent.sock") });
@@ -99,6 +99,9 @@ test("pi-factory receipt reads historical inputs and recorded node errors withou
 		assert.equal(receipt.input_id, input.input_id);
 		assert.equal(receipt.brief, "First line\nSecond line");
 		assert.equal(receipt.runs[0].nodes[0].recorded_error.message, "provider unavailable");
+		assert.equal(receipt.runs[0].nodes[0].failure.last_response, "Build reached validation");
+		assert.match(receipt.runs[0].nodes[0].failure.provider_error, /Bad quota/);
+		assert.doesNotMatch(result.stdout, /disposable-test-token/);
 	}
 	const discarded = runCli(["receipt", factory_id, "1", "--json"], env);
 	assert.equal(discarded.status, 0, discarded.stderr);

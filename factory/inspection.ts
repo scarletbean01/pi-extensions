@@ -82,6 +82,7 @@ import { reconciledRequests } from "./requests.ts";
 import { resolveRestartReportLookup } from "./restart-report.ts";
 import { readBoundedRegularJsonIfExists, resolveRunObservations } from "./viewer/attempt-resolution.ts";
 import { sanitizeOperatorText } from "./viewer/sanitize.ts";
+import { nodeFailureSummary } from "./failure-summary.ts";
 import {
 	checkSelfSessionPreReleaseNonRelease,
 	CLEARANCE_ACTION,
@@ -1705,7 +1706,7 @@ function receiptRunDetails(
 		});
 		if (digest(manifest.token) !== releaseTokenDigest) throw new Error("Run manifest token contradicts release authorization");
 		if (manifest.status === "cleaned") throw new Error("Run session evidence was removed");
-		const { observations } = resolveRunObservations(factory.factory_id, {
+		const { observations, runBlockedPaths } = resolveRunObservations(factory.factory_id, {
 			manifest, definition, attempt_id: attempt.attempt_id, bound_version: attempt.bound_version,
 		}, []);
 		return { error, nodes: [...observations].map(([node_id, obs]) => {
@@ -1713,8 +1714,10 @@ function receiptRunDetails(
 			const evidence_error = receiptDiagnostic(obs.damage_detail);
 			const summary = receiptDiagnostic(obs.summary);
 			const reason = receiptDiagnostic(obs.reason);
+			const failure = nodeFailureSummary(obs, runBlockedPaths);
 			return {
 				node_id, state: obs.status,
+				...(failure ? { failure } : {}),
 				...(obs.command ? { command: obs.command } : {}),
 				...(summary ? { summary } : {}),
 				...(message && obs.error_source ? { recorded_error: { message, source: obs.error_source, verification: "unconfirmed" as const } } : {}),

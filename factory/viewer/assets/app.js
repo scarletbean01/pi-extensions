@@ -1545,7 +1545,7 @@ function buildAttemptBodyNodes(att, attKey, ds, existingEntry, nextTrackedDisclo
       dispSec.append(el("div", att.disposition_reason, { class: "output-text" }));
       nodes.push(dispSec);
     }
-    for (const [label, value] of [["Provider error", att.provider_error], ["Last response", att.last_response]]) {
+    for (const [label, value] of [[T.provider_error, att.provider_error], [T.last_response, att.last_response]]) {
       if (!value) continue;
       const trace = el("div", undefined, { class: "section" });
       trace.append(el("h6", label), el("div", value, { class: "output-text" }));
@@ -4366,7 +4366,7 @@ function renderReceiptBody(container, data, errorInfo) {
   if (Array.isArray(data.runs) && data.runs.length > 0) {
     receiptDetailNodes.push(buildTable(
       T.receipt_runs,
-      [T.receipt_run_number, T.task_id, T.attempt_id, T.status, T.outcome, T.receipt_restart_reason],
+      [T.receipt_run_number, T.task_id, T.attempt_id, T.status, T.outcome, T.receipt_restart_reason, T.receipt_failure],
       data.runs.map((run) => [
         String(run.run_number),
         el("code", run.task_id),
@@ -4374,6 +4374,20 @@ function renderReceiptBody(container, data, errorInfo) {
         statusPill(run.state),
         run.outcome ? statusPill(run.outcome) : "—",
         run.restart ? `${run.restart.restart_seq}/${run.restart.max_restarts} (${run.restart.trigger}): ${run.restart.reason}` : "—",
+        (() => {
+          const entries = (run.nodes || []).filter(node => node.failure);
+          if (!entries.length) return run.error || run.evidence_error || "—";
+          const list = el("ul");
+          for (const node of entries) {
+            const failure = node.failure;
+            const row = el("li", `${node.node_id}: ${failure.summary}`);
+            for (const value of new Set([failure.detail, failure.provider_error, failure.last_response, failure.error_class])) {
+              if (value && value !== failure.summary) row.append(el("div", value, { class: "output-text" }));
+            }
+            list.append(row);
+          }
+          return list;
+        })(),
       ]),
     ));
   }

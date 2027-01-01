@@ -13,6 +13,7 @@ const GENERIC_PATH_RE = new RegExp(
 );
 const PEM_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g;
 const AUTH_HEADER_RE = /(["']?\bAuthorization\b["']?\s*:\s*["']?)(?:Bearer|Basic|Token)\s+[^\s"'`,;}\])]+/gi;
+const BEARER_TOKEN_RE = /(\bBearer\s+)[A-Za-z0-9._~+\/-]+={0,2}/gi;
 const CREDENTIALED_URL_RE = /\b([a-z][a-z0-9+.-]*:\/\/)([^/\s:@?#]+:[^\s@?#]+)@/gi;
 const KNOWN_SECRET_TOKEN_RE = /\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{16,}|AIza[0-9A-Za-z_-]{30,})\b/g;
 const SENSITIVE_KV_RE = /((["']?)\b(?:[A-Z0-9_]*?(?:API_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_?KEY)|(?:api[_-]?key|secret|token|password|passwd|private[_-]?key))\b\2\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*'|[^\s"'`,;}\])]+)/gi;
@@ -22,6 +23,7 @@ function scrubSecrets(text: string): string {
 	return text
 		.replace(PEM_PRIVATE_KEY_RE, "[redacted-secret]")
 		.replace(AUTH_HEADER_RE, "$1[redacted-secret]")
+		.replace(BEARER_TOKEN_RE, "$1[redacted-secret]")
 		.replace(CREDENTIALED_URL_RE, "$1[redacted-secret]@")
 		.replace(KNOWN_SECRET_TOKEN_RE, "[redacted-secret]")
 		.replace(SENSITIVE_KV_RE, (full, prefix: string, _quote: string, rawVal: string) => {

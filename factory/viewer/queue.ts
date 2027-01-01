@@ -94,6 +94,14 @@ function sanitizeReceiptRuns(
 	if (!runs?.length) return undefined;
 	return runs.map(run => ({
 		...run,
+		...(run.nodes ? { nodes: run.nodes.map(node => {
+			if (!node.failure) return node;
+			const failure = { ...node.failure };
+			for (const key of ["summary", "detail", "provider_error", "last_response", "error_class"] as const) {
+				if (failure[key]) failure[key] = sanitizeOperatorText(failure[key], key === "detail" || key === "last_response" ? 2048 : 1024, blockedPaths);
+			}
+			return { ...node, failure };
+		}) } : {}),
 		...(run.restart ? {
 			restart: {
 				...run.restart,

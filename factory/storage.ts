@@ -504,6 +504,7 @@ export interface ReceiptRunView {
 		state: string;
 		summary?: string;
 		reason?: string;
+		failure?: import("./failure-summary.ts").NodeFailureSummary;
 		recorded_error?: { message: string; source: "file" | "launch"; verification: "unconfirmed" };
 		command?: { exit_code: number | null; signal: string | null; duration_ms: number };
 		evidence_error?: string;

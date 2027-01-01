@@ -29,7 +29,10 @@ export function formatReceipt(factoryName: string, receipt: InputReceipt): strin
 			const notes = [commandError, node.reason, node.recorded_error && `${node.recorded_error.message} (recorded error, unconfirmed)`,
 				node.evidence_error && `Damaged evidence: ${node.evidence_error}`].filter(Boolean);
 			lines.push(`    ${clean(node.node_id)}: ${clean(node.state)}${notes.length ? ` — ${clean(notes.join("; "))}` : ""}`);
-			if (node.summary) lines.push(`      ${clean(node.summary)}`);
+			const failure = node.failure;
+			for (const text of new Set([failure?.summary ?? node.summary, failure?.detail, failure?.last_response, failure?.provider_error, failure?.error_class])) {
+				if (text && text !== node.recorded_error?.message) lines.push(`      ${clean(text)}`);
+			}
 		}
 	}
 	return lines.join("\n");
