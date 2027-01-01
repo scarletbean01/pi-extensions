@@ -1406,6 +1406,12 @@ function buildAttemptBodyNodes(att, attKey, ds, existingEntry, nextTrackedDisclo
   const ladderSec = buildAttemptLadderNode(att.ladder, att.status);
   if (ladderSec) nodes.push(ladderSec);
 
+  for (const [label, value] of [[T.provider_error, att.provider_error], [T.last_response, att.last_response]]) {
+    if (!value) continue;
+    const trace = el("div", undefined, { class: "section" });
+    trace.append(el("h6", label), el("div", value, { class: "output-text" }));
+    nodes.push(trace);
+  }
   if (att.evidence === "available") {
     const facts = el("dl", undefined, { class: "row" });
     facts.append(
@@ -1544,12 +1550,6 @@ function buildAttemptBodyNodes(att, attKey, ds, existingEntry, nextTrackedDisclo
       dispSec.append(el("h6", T.disposition_reason));
       dispSec.append(el("div", att.disposition_reason, { class: "output-text" }));
       nodes.push(dispSec);
-    }
-    for (const [label, value] of [[T.provider_error, att.provider_error], [T.last_response, att.last_response]]) {
-      if (!value) continue;
-      const trace = el("div", undefined, { class: "section" });
-      trace.append(el("h6", label), el("div", value, { class: "output-text" }));
-      nodes.push(trace);
     }
     if (att.error_message) {
       const errSec = el("div", undefined, { class: "section" });

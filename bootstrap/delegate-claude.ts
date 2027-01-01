@@ -1,5 +1,6 @@
 /** Pure Claude Code headless harness adapter. Never spawns, signals, or reaps processes. */
 import { resolve } from "node:path";
+import { projectFailureTrace } from "./failure-trace.ts";
 import {
 	enrichArtifactsWithProvenance,
 	formatAuthoritativeBriefWithMeta,
@@ -708,6 +709,7 @@ export const claudeDelegateAdapter: NodeRunnerAdapter = {
 		let initModel: string | null = null;
 		let initApiKeySource: string | null = null;
 		let assistantModel: string | null = null;
+		let lastAssistantText: string | undefined;
 		let assistantError: string | null = null;
 		let assistantApiError: string | null = null;
 		let assistantApiErrorStatus: number | null = null;
@@ -741,6 +743,10 @@ export const claudeDelegateAdapter: NodeRunnerAdapter = {
 					if (delegateRecord(event.message)) {
 						const msgModel = nonEmpty(event.message.model);
 						if (msgModel && msgModel !== "<synthetic>") assistantModel = msgModel;
+						if (Array.isArray(event.message.content)) {
+							const text = event.message.content.flatMap(block => delegateRecord(block) && block.type === "text" && typeof block.text === "string" ? [block.text] : []).join("\n");
+							lastAssistantText = projectFailureTrace({ last_response: text }, [config.project_cwd, config.session_dir]).last_response ?? lastAssistantText;
+						}
 					}
 					assistantError = nonEmpty(event.error) ?? assistantError;
 					assistantApiError = nonEmpty(event.api_error) ?? assistantApiError;
@@ -867,6 +873,7 @@ export const claudeDelegateAdapter: NodeRunnerAdapter = {
 					session_id: sessionId,
 					...transcript,
 					error_class: errorClass,
+					...(errorClass ? projectFailureTrace({ last_response: lastAssistantText, provider_error: resultText ?? assistantError }, [config.project_cwd, config.session_dir]) : {}),
 					usage: {
 						// Claude Code reports input_tokens as uncached input only.
 						input_tokens: tokenCount(usage.input_tokens),

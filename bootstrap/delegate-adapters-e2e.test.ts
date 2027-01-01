@@ -235,17 +235,19 @@ for (const harness of HARNESSES) {
 		withDirs(`dw12-${harness}-auth-`, ({ root, binDir, sessionDir, cwd }) => {
 			const body = harness === "claude"
 				? `console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "s-auth", claude_code_version: "2.1.346" }));
-console.log(JSON.stringify({ type: "result", subtype: "success", is_error: true, api_error_status: 401, result: "Not logged in" }));`
+console.log(JSON.stringify({ type: "result", subtype: "success", is_error: true, api_error_status: 401, result: "Not logged in; Bearer delegate-test-secret" }));`
 				: harness === "antigravity"
-					? `console.log(JSON.stringify({ event: "result", result: { conversation_id: "a-auth", status: "ERROR", error: "401 Unauthorized: not signed in" } }));`
+					? `console.log(JSON.stringify({ event: "result", result: { conversation_id: "a-auth", status: "ERROR", error: "401 Unauthorized: not signed in; Bearer delegate-test-secret" } }));`
 					: `console.log(JSON.stringify({ type: "thread.started", thread_id: "t-auth" }));
-console.log(JSON.stringify({ type: "turn.failed", error: { message: "401 Unauthorized: invalid api key" } }));`;
+console.log(JSON.stringify({ type: "turn.failed", error: { message: "401 Unauthorized: invalid api key; Bearer delegate-test-secret" } }));`;
 			installFakeHarness(binDir, harness, body);
 			const run = runRunner({ harness, binDir, sessionDir, cwd, root });
 			assert.equal(run.status, 0, run.stderr);
 			const complete = readCompletion(sessionDir, run.identity);
 			assert.equal(complete.result.status, "failure");
 			assert.equal(complete.delegate_evidence?.error_class, "authentication");
+			assert.match(complete.delegate_evidence?.provider_error ?? "", /\[redacted-secret\]/);
+			assert.doesNotMatch(complete.delegate_evidence?.provider_error ?? "", /delegate-test-secret/);
 		});
 	});
 

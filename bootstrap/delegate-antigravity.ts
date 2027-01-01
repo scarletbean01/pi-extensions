@@ -1,5 +1,6 @@
 /** Pure Antigravity CLI (`agy`) headless harness adapter. Never spawns, signals, or reaps processes. */
 import { resolve } from "node:path";
+import { projectFailureTrace } from "./failure-trace.ts";
 import {
 	enrichArtifactsWithProvenance,
 	formatAuthoritativeBriefWithMeta,
@@ -701,6 +702,7 @@ export const antigravityDelegateAdapter: NodeRunnerAdapter = {
 					session_id: sessionId,
 					...transcript,
 					error_class: errorClass,
+					...(errorClass ? projectFailureTrace({ last_response: responseText, provider_error: errorText }, [config.project_cwd, config.session_dir]) : {}),
 					usage: {
 						// Verified against agy 1.6.1: input_tokens already excludes cache_read_tokens.
 						// result.usage on --conversation resume (num_turns > 1) is cumulative across the

@@ -1,6 +1,7 @@
 /** Pure Codex CLI headless harness adapter. Never spawns, signals, or reaps processes. */
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { projectFailureTrace } from "./failure-trace.ts";
 import {
 	enrichArtifactsWithProvenance,
 	formatAuthoritativeBriefWithMeta,
@@ -868,6 +869,7 @@ export const codexDelegateAdapter: NodeRunnerAdapter = {
 					session_id: sessionId,
 					...transcript,
 					error_class: errorClass,
+					...(errorClass ? projectFailureTrace({ last_response: finalMessageText, provider_error: errorMessageText }, [config.project_cwd, config.session_dir]) : {}),
 					usage: {
 						input_tokens: normalizedInput,
 						cached_input_tokens: hasCached ? totalCachedSum : null,

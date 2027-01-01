@@ -1,6 +1,7 @@
 import { DELEGATE_AUTH_MODES, resolveDelegateAuth, type DelegateAuthMode } from "./delegate-auth.ts";
 import type { DelegateConfig } from "./delegate-config.ts";
 import { isAbsolute } from "node:path";
+import type { FailureTrace } from "./failure-trace.ts";
 
 export const DELEGATE_VERSION = 12;
 export const LADDER_VERSION = 13;
@@ -27,7 +28,7 @@ export interface DelegateEnvelope {
 	runner_extensions?: typeof DELEGATE_EXTENSIONS;
 }
 
-export interface DelegateEvidence {
+export interface DelegateEvidence extends FailureTrace {
 	version: 1;
 	harness: DelegateConfig["harness"];
 	cli_version: string | null;
@@ -88,6 +89,9 @@ export function checkDelegateEvidence(raw: unknown): void {
 		typeof raw.transcript_path !== "string" || isAbsolute(raw.transcript_path) || raw.transcript_path.split(/[\\/]/).some(part => !part || part === "." || part === "..") ||
 		typeof raw.transcript_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(raw.transcript_sha256) || !delegateRecord(raw.usage)) {
 		throw new Error("Unsupported or malformed delegate_evidence");
+	}
+	if ([raw.last_response, raw.provider_error].some(value => value !== undefined && (typeof value !== "string" || value.length > 4096))) {
+		throw new Error("Malformed delegate failure evidence");
 	}
 	const usage = raw.usage;
 	if (!nullableString(usage.model) || (usage.model === null ? usage.model_source !== null : usage.model_source !== "configured" && usage.model_source !== "reported") ||

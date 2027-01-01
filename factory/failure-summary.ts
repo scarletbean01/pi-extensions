@@ -20,7 +20,7 @@ export function nodeFailureSummary(obs: ResolvedNodeObservation, blockedPaths: r
 	const delegate = obs.result_record?.delegate_evidence ?? disp?.delegate_evidence;
 	const tokens = runMatcher ?? collectArtifactPathTokens(result?.artifacts, blockedPaths[0]);
 	const safe = (raw: string | undefined | null, limit: number) => raw ? sanitizeOperatorText(raw, limit, blockedPaths, tokens) : "";
-	const trace = projectFailureTrace(obs, blockedPaths, tokens);
+	const trace = { ...projectFailureTrace(delegate, blockedPaths, tokens), ...projectFailureTrace(obs, blockedPaths, tokens) };
 	const runnerError = command?.spawn_error || command?.termination_error || command?.stderr_excerpt;
 	const detail = safe(runnerError || result?.detail, 2048);
 	const errorClass = safe(delegate?.error_class, 80);

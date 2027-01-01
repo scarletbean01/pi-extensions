@@ -904,6 +904,7 @@ function projectAttemptFromObservation(
 		const delegate = projectAttemptDelegate(disp.delegate_evidence, blockedPaths, sharedArtifactMatcher);
 		const recordedAt = validateIsoTimestamp(disp.recorded_at);
 		const extras = {
+			...projectFailureTrace(disp.delegate_evidence, blockedPaths, sharedArtifactMatcher),
 			...recordedError,
 			disposition_state: disp.state,
 			disposition_reason: dispositionReason,
@@ -981,6 +982,7 @@ function projectAttemptFromObservation(
 			evidence: "available" as const,
 			summary,
 			detail,
+			...projectFailureTrace(record.delegate_evidence, blockedPaths, artifactMatcher),
 			...(verification ? { verification } : {}),
 			...(warnings ? { warnings } : {}),
 			...(nextSteps ? { next_steps: nextSteps } : {}),
