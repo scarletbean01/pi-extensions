@@ -31,9 +31,11 @@ Factories originally required an interactive Pi session for management. The **Fa
 - Constraint proposals are written by the managing session's model, so a daemon that never prompts its model produces none. Adding them later costs model tokens.
 - A Factory file is not the only source of a new version: a changed persona file or model alias also changes the resolved definition.
 
-## Amendment: one-shot runs (2026-12-31, not built yet)
+## Amendment: one-shot runs (2026-12-31)
 
-`pi-factory run <factory>` is an exception to "the daemon is the manager". For a factory the daemon does not manage, it starts a private manager, a wrapped Pi as `serve` is, for that one factory, runs one **Factory input** until it is final, releases management and exits. It does not take over the daemon's factories or take its lock or socket, and never replaces a live manager. When the daemon already manages the factory, `run` submits through the daemon and waits.
+`pi-factory run <factory>` is an exception to "the daemon is the manager". For a factory the daemon does not manage, it starts a private manager, a wrapped Pi as `serve` is, for that one factory, runs one **Factory input** until it is final, releases management and exits. It does not take over the daemon's factories or take its lock or socket, and never replaces a live manager. When the daemon already manages the factory, `run` submits through the daemon and waits; until that path exists, `run` refuses such a factory and points at `submit`.
+
+The private manager is the same wrapped Pi on its own socket. It claims the factory without clearing a stop fence and without making it a daemon member, and keeps its ended-run log in memory so that it never rewrites the daemon's. So that `status` can tell a run from a Pi session and not advise starting a daemon, it leaves a marker with its process identity beside the store while it holds the factory; no store format changes.
 
 This gives a command line a result without a long-running daemon, while reusing Pi's trust check, the factory handlers and the queue watcher. An in-process manager without Pi stays deferred, so that those rules do not exist twice. `run` alone waits and exits with a code for the outcome.
 

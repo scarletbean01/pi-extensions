@@ -9,6 +9,7 @@ import { readCancelRecordSafe, readRunCancelRecordSafe } from "../bootstrap/canc
 import type { DirectionRequestView } from "../bootstrap/factory-requests.ts";
 import { resolveFactoryStatePath, type DaemonAdvanceError, type DaemonAdvanceErrorPhase, type DaemonStatusInfo, type DaemonTakeoverFailure } from "./daemon.ts";
 import { type Inspection, type ReleasedFactoryRun } from "./operations.ts";
+import { isManagedByRun } from "./run-manager.ts";
 import { validateToken } from "./storage.ts";
 import { buildQueueView, deriveRunOutcome, formatQueueTable, type QueueView } from "./queue.ts";
 import { type ResolvedNodeObservation } from "./viewer/attempt-resolution.ts";
@@ -92,6 +93,8 @@ export interface StatusFactoryRow {
 	summary: FactorySummary;
 	run_attempt_id: string | null;
 	last_run: LastRunValue;
+	/** Set while `pi-factory run` is the factory's manager, so no daemon is needed for it. */
+	managed_by_run?: true;
 }
 
 export interface StatusDamagedRow {
@@ -150,6 +153,7 @@ export interface StatusDetailResult {
 		deletion: ViewerDeletionSummary | null;
 		control_error: string | null;
 		current_error: string | null;
+		managed_by_run?: true;
 	};
 	state: string;
 	reason: string;
@@ -225,13 +229,18 @@ function resolveRespondAction(params: {
 	managerPid: number | null;
 	daemon?: DaemonStatusInfo;
 	blockedPaths: readonly string[];
+	managedByRun: boolean;
 }): RespondAction {
-	const { factoryId, requestId, managerPid, daemon, blockedPaths } = params;
+	const { factoryId, requestId, managerPid, daemon, blockedPaths, managedByRun } = params;
 	if (!UUID_PATTERN.test(factoryId) || !SAFE_COMMAND_TOKEN.test(requestId)) {
 		return {};
 	}
 	const cliCmd = `pi-factory respond ${factoryId} ${requestId}`;
 	const piCmd = `/factory respond ${factoryId} ${requestId}`;
+	if (managedByRun) {
+		const blocked = "pi-factory run manages this factory, so the request cannot be answered from elsewhere while it does";
+		return { whereToLook: blocked, blockerReason: blocked };
+	}
 	if (!daemon) {
 		return { respondCommand: cliCmd };
 	}
@@ -410,6 +419,7 @@ interface SharedFactoryEvidence {
 	needsYouItems: StatusNeedsYouItem[];
 	uncertainty: string[];
 	uncertain: boolean;
+	managedByRun: boolean;
 }
 
 function liveRunAttemptIdOf(live: LiveSnapshotResult): string | null {
@@ -576,6 +586,7 @@ function enrichNeedsYouAndAttention(params: {
 	summary: FactorySummary | null;
 	daemon?: DaemonStatusInfo;
 	blockedPaths: readonly string[];
+	managedByRun: boolean;
 }): {
 	attention: StatusAttentionSummary | null;
 	summary: FactorySummary | null;
@@ -608,6 +619,7 @@ function enrichNeedsYouAndAttention(params: {
 		managerPid,
 		daemon,
 		blockedPaths,
+		managedByRun: params.managedByRun,
 	});
 	const existingItems: StatusAttentionItem[] = params.attention
 		? params.attention.items.map(item => {
@@ -810,6 +822,7 @@ function collectFactoryEvidence(reader: ViewerReader, factoryId: string, daemon?
 	}
 	const liveRunAttemptId = liveRunAttemptIdOf(live);
 	const lastRun = deriveLastRun(inspection, live, releases);
+	const managedByRun = isManagedByRun(reader.statePath, factoryId, inspection.manager_pid);
 	const {
 		pendingRequests,
 		requestErrors,
@@ -836,6 +849,7 @@ function collectFactoryEvidence(reader: ViewerReader, factoryId: string, daemon?
 		summary: rawSummary,
 		daemon,
 		blockedPaths,
+		managedByRun,
 	});
 	const uncertainty = [...new Set([
 		...queue.uncertainty,
@@ -864,10 +878,11 @@ function collectFactoryEvidence(reader: ViewerReader, factoryId: string, daemon?
 		needsYouItems,
 		uncertainty,
 		uncertain,
+		managedByRun,
 	};
 }
 
-function resolveFactoryTarget(reader: ViewerReader, rawToken: string): { factoryId: string; factoryName: string } {
+export function resolveFactoryTarget(reader: ViewerReader, rawToken: string): { factoryId: string; factoryName: string } {
 	const token = validateToken(rawToken, "factory_id");
 	const identities = reader.op({ action: "identities" });
 	const idMatch = identities.find(row => row.factory_id === token);
@@ -969,6 +984,7 @@ export function readFactoryStatusList(reader: ViewerReader, daemon?: DaemonStatu
 				summary,
 				run_attempt_id: ev.liveRunAttemptId,
 				last_run: ev.lastRun,
+				...(ev.managedByRun ? { managed_by_run: true } : {}),
 			});
 		} catch (error) {
 			const msg = error instanceof Error ? error.message : String(error);
@@ -1178,6 +1194,7 @@ export function readFactoryStatusDetail(reader: ViewerReader, rawTarget: string,
 			deletion,
 			control_error: controlError,
 			current_error: currentError,
+			...(ev.managedByRun ? { managed_by_run: true } : {}),
 		},
 		state: ev.live.state,
 		reason: ev.live.reason,
@@ -1479,10 +1496,13 @@ export function formatStatusList(result: StatusListResult, options: { all?: bool
 	const visibleDeleted = showDeleted ? result.deleted : [];
 	const takeoverFailureIds = takeoverRefusedFactoryIds(result.daemon);
 	const advanceErrorPhases = advanceErrorPhasesByFactoryId(result.daemon);
+	// A run needs no daemon. Keep the advice only while some other managed factory could still use one.
+	const daemonUnneeded = result.factories.some(row => row.managed_by_run)
+		&& result.factories.every(row => row.managed_by_run || row.management !== "managed");
 	const header = result.daemon
 		? [
 			formatDaemonStatusLine(result.daemon),
-			...(!result.daemon.running && options.daemonStartAdvice ? [options.daemonStartAdvice] : []),
+			...(!result.daemon.running && !daemonUnneeded && options.daemonStartAdvice ? [options.daemonStartAdvice] : []),
 			...formatTakeoverFailureLines(result.daemon),
 			...formatAdvanceErrorLines(result.daemon),
 		]
@@ -1642,7 +1662,7 @@ export function formatStatusDetail(detail: StatusDetailResult, width = 100, opti
 	const needsYouNodeIds = new Set(detail.needs_you_items.flatMap(item => item.node_id ? [item.node_id] : []));
 	const lines: string[] = [
 		...(detail.daemon ? [formatDaemonStatusLine(detail.daemon)] : []),
-		...(detail.daemon && !detail.daemon.running && options.daemonStartAdvice ? [options.daemonStartAdvice] : []),
+		...(detail.daemon && !detail.daemon.running && !f.managed_by_run && options.daemonStartAdvice ? [options.daemonStartAdvice] : []),
 		...formatTakeoverFailureLines(detail.daemon, f.factory_id),
 		...formatAdvanceErrorLines(detail.daemon, f.factory_id),
 		`Factory: ${stripTerminalControl(f.name)} (${f.factory_id})`,

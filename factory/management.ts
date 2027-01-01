@@ -88,7 +88,8 @@ export type ReleaseFactory = {
 	authority: ManagerAuthority;
 	remove_daemon_member?: boolean;
 };
-export type Resume = { action: "resume"; factory_id: string; authority: ManagerAuthority };
+/** `keep_stop_fence` claims management without resuming: a **Stopped factory** stays stopped. */
+export type Resume = { action: "resume"; factory_id: string; authority: ManagerAuthority; keep_stop_fence?: boolean };
 export type StopFactory = { action: "stop"; factory_id: string; authority: ManagerAuthority };
 export type Takeover = { action: "takeover"; factory_id: string; authority: ManagerAuthority; confirmed_manager_incarnation_id: string };
 export type DeleteFactory = {
@@ -770,7 +771,7 @@ export function resumeFactory(ctx: ManagementContext, request: Resume): ResumeRe
 				db.prepare("UPDATE factory_state SET established = ?, last_input_position = ?, record_digest = ? WHERE factory_id = ?").run(state.established, state.last_input_position, state.record_digest, factoryId);
 			}
 		}
-		setFactoryStopped(db, factoryId, false);
+		if (!request.keep_stop_fence) setFactoryStopped(db, factoryId, false);
 		atCommit?.("before_commit");
 		try {
 			db.exec("COMMIT");

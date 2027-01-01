@@ -74,6 +74,7 @@ import {
 } from "./admission.ts";
 import { authorityMatches, requireAuthority } from "./authority.ts";
 import { verifyConstraintProposalEligibility } from "./proposals.ts";
+import { isManagedByRun } from "./run-manager.ts";
 import { reconciledRequests } from "./requests.ts";
 import { resolveRestartReportLookup } from "./restart-report.ts";
 import { sanitizeOperatorText } from "./viewer/sanitize.ts";
@@ -2318,6 +2319,8 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 				if (!isActivelyManaged) return `factory is unmanaged; run pi-factory add ${factoryId} before retrying`;
 				if (controlError) return "control state is uncertain; inspect before retrying";
 				if (!daemonManaged) {
+					// A run's private manager is not a Pi session, and no daemon is needed while it works.
+					if (isManagedByRun(canonicalFactoryDb, factoryId, manager?.pid)) return "pi-factory run manages this factory; wait for it to finish before retrying";
 					return stopped
 						? `managed by a Pi session and stopped; use /factory resume ${factoryId}, then /factory retry ${factoryId} ${inputId} ${attemptId} in Pi`
 						: `managed by a Pi session; use /factory retry ${factoryId} ${inputId} ${attemptId} in Pi (or close that session and run pi-factory add ${factoryId})`;

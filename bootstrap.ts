@@ -41,12 +41,13 @@ import { sanitizeOperatorText } from "./factory/viewer/sanitize.ts";
 import { buildQueueView, classifyHeldSettlement, formatQueueTable, formatRemovableInputChoice, listRemovableInputs, type RemovableInputEntry } from "./factory/queue.ts";
 import { classifyRunAttentionForDaemon, createDaemonRunLogStore, planDaemonRunLogLines, type DaemonRunLogStore } from "./factory/daemon-run-log.ts";
 import { createFactoryQueueScheduler } from "./factory/scheduler.ts";
+import { assertRunnable, removeRunMarker, RUN_MANAGER_ENV, writeRunMarker } from "./factory/run-manager.ts";
 import { readFactoryFile } from "./factory/draft.ts";
 import { applyFactory } from "./factory/publication.ts";
 import { formatFactoryMetricsJson, formatFactoryMetricsReport, projectFactoryMetrics } from "./factory/telemetry.ts";
 import { listTemplates, materializeTemplate } from "./factory/templates.ts";
 import { getFactoryViewerStatus, startFactoryViewer, stopFactoryViewer } from "./factory/viewer-command.ts";
-import { INPUT_OUTCOME_KINDS, isInputOutcomeKind, VERSION_PATTERN } from "./bootstrap/factory-records.ts";
+import { INPUT_OUTCOME_KINDS, isInputFinal, isInputOutcomeKind, VERSION_PATTERN } from "./bootstrap/factory-records.ts";
 import {
 	assertFactoryStoreNotDeletedIgnoringHotJournal,
 	createManagerAuthority,
@@ -451,6 +452,9 @@ export default function (pi: ExtensionAPI) {
 	if (daemonMode && !process.env.PI_FACTORY_DAEMON_PID) {
 		process.env.PI_FACTORY_DAEMON_PID = String(process.pid);
 	}
+	// The private manager of `pi-factory run` is a daemon-mode session that manages only the factory it is asked for.
+	const runManagerMode = daemonMode && process.env[RUN_MANAGER_ENV] === "1";
+	const managerLogTag = runManagerMode ? "factory-run" : "factory-daemon";
 	let daemonServer: DaemonControlServerHandle | undefined;
 	let daemonSessionCtx: ExtensionContext | undefined;
 	let daemonWatchCtx: ExtensionContext | undefined;
@@ -745,8 +749,8 @@ export default function (pi: ExtensionAPI) {
 	const getDaemonRunLog = (): DaemonRunLogStore => {
 		if (!daemonRunLog) {
 			daemonRunLog = createDaemonRunLogStore(factoryStore, msg => {
-				process.stderr.write(`[factory-daemon] [warning] ${msg}\n`);
-			});
+				process.stderr.write(`[${managerLogTag}] [warning] ${msg}\n`);
+			}, { persist: !runManagerMode });
 		}
 		return daemonRunLog;
 	};
@@ -1088,6 +1092,49 @@ export default function (pi: ExtensionAPI) {
 			ctx.ui.notify(JSON.stringify(removed, null, 2), "info");
 			return removed;
 		}
+		if (runManagerMode && action === "start_run") {
+			const [target, reference] = rest;
+			const req = options.controlRequest;
+			if (!req) throw new Error("A run starts only over the private manager's control socket");
+			const brief = requireControlText(req, "brief");
+			const { factoryId } = resolveFactoryTarget(target);
+			const authority = ensureAuthority(ctx);
+			const assertStillRunnable = () => {
+				const view = factory({ action: "inspect", factory_id: factoryId });
+				assertRunnable(view, reference, inspectAddManagerConflict(factoryStore, factoryId, authority));
+				return view;
+			};
+			const view = assertStillRunnable();
+			const { env, home } = service.getEnvironment();
+			assertProjectTrusted(ctx, piAgentDir(env, home), view.definition?.project_cwd, "Factory run");
+			factory({ action: "resume", factory_id: factoryId, authority, keep_stop_fence: true });
+			try {
+				// The claim is exclusive, so what is still true here stays true until the input is accepted.
+				assertStillRunnable();
+				writeRunMarker(factoryStore, factoryId);
+				const receipt = factory({ action: "submit", factory_id: factoryId, reference, brief, authority });
+				// Watch only once the input is accepted, so that a refused run launches nothing.
+				watchRequests(options.watchCtx ?? ctx, factoryId, authority);
+				return receipt;
+			} catch (error) {
+				factory({ action: "release", factory_id: factoryId, authority });
+				removeRunMarker(factoryStore, factoryId);
+				throw error;
+			}
+		}
+		if (runManagerMode && action === "finish_run") {
+			const { factoryId } = resolveFactoryTarget(rest[0]);
+			const authority = ensureAuthority(ctx);
+			const watch = watchedFactories.get(factoryId);
+			if (watch && factory({ action: "inspect", factory_id: factoryId }).queue.every(isInputFinal)) {
+				// Finish any pass in flight, then one more, so that what the ended run left is closed before handing back.
+				for (let pass = 0; pass < 2; pass++) await watch.scheduler.advance().catch(() => { /* reported by the watcher */ });
+			}
+			unwatchFactory(factoryId);
+			const released = factory({ action: "release", factory_id: factoryId, authority });
+			removeRunMarker(factoryStore, factoryId);
+			return released;
+		}
 		return executeLegacyFactoryCommand(tokens, ctx, options);
 	};
 
@@ -1147,7 +1194,7 @@ export default function (pi: ExtensionAPI) {
 		ui: {
 			...baseCtx.ui,
 			notify(message: string, level: "info" | "warning" | "error" = "info") {
-				process.stderr.write(`[factory-daemon] [${level}] ${message}\n`);
+				process.stderr.write(`[${managerLogTag}] [${level}] ${message}\n`);
 			},
 			setStatus() { /* no interactive status bar in daemon mode */ },
 			async confirm() { throw new Error("Daemon watcher cannot prompt for confirmation"); },
@@ -3773,7 +3820,7 @@ export default function (pi: ExtensionAPI) {
 					process.exit(1);
 				}
 			}
-			const startup: Promise<void> = resumeDaemonMembers(ctx).finally(() => {
+			const startup: Promise<void> = (runManagerMode ? Promise.resolve() : resumeDaemonMembers(ctx)).finally(() => {
 				if (daemonStartupPromise === startup) daemonStartupPromise = undefined;
 			});
 			daemonStartupPromise = startup;

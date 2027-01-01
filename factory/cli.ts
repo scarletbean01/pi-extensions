@@ -58,6 +58,7 @@ import {
 	SERVICE_ENABLE_COMMAND,
 	SERVICE_INSTALL_COMMAND,
 } from "./service.ts";
+import { runRunCommand } from "./run.ts";
 import { getFactoryViewerStatus, startFactoryViewer, stopFactoryViewer } from "./viewer-command.ts";
 import { createViewerReader } from "./viewer/server.ts";
 
@@ -82,6 +83,7 @@ function usage(): string {
 		"  pi-factory cancel <factory> [--yes]",
 		"  pi-factory retry <factory> <input-id> <previous-attempt-id> [--yes]",
 		"  pi-factory submit <factory> [reference] [--file <path>] [--reference <ref>] [--json]",
+		"  pi-factory run <factory> [--file <path|->] [--reference <ref>] [--json]",
 		"  pi-factory respond <factory> <request-id> (<choice-id> | --decline) [--guidance <text>] [--file <path|->] [--yes]",
 		"    For respond, --file - requires --yes.",
 		"  pi-factory clear <factory> --reason <text> --evidence <text> --acknowledge-unknown-effects [--yes]",
@@ -1331,6 +1333,7 @@ async function main(argv: string[]): Promise<number> {
 	if (subcommand === "cancel") return runCancel(rest);
 	if (subcommand === "retry") return runRetry(rest);
 	if (subcommand === "submit") return runSubmit(rest);
+	if (subcommand === "run") return runRunCommand(rest, { env: process.env, cwd: process.cwd(), bootstrapPath: BOOTSTRAP_EXTENSION_PATH, readBrief: readSubmitBrief });
 	if (subcommand === "respond" || subcommand === "clear") return runDecision(subcommand, rest);
 	process.stderr.write(`Unknown subcommand: ${subcommand}\n${usage()}\n`);
 	return DAEMON_EXIT_CODES.usage;

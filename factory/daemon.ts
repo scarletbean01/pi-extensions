@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
 	chmodSync,
@@ -752,6 +752,25 @@ function formatDaemonReadyMessage(pid: number, socketPath: string): string {
 	].join("\n");
 }
 
+/** The wrapped Pi that manages factories, for `serve` and for the private manager of `run`. */
+export function spawnManagerPi(options: { bootstrapPath: string; cwd: string; env: NodeJS.ProcessEnv }): ChildProcessWithoutNullStreams {
+	return spawn("pi", [
+		"--no-extensions",
+		"--no-skills",
+		"--no-prompt-templates",
+		"--no-mcp",
+		"--no-context-files",
+		"--offline",
+		"--no-session",
+		"--mode", "rpc",
+		"-e", options.bootstrapPath,
+	], {
+		cwd: options.cwd,
+		env: options.env,
+		stdio: ["pipe", "pipe", "pipe"],
+	});
+}
+
 export async function runDaemonServe(options: {
 	env: NodeJS.ProcessEnv;
 	cwd: string;
@@ -889,27 +908,13 @@ export async function runDaemonServe(options: {
 		let nextRestartDelayMs = INITIAL_RESTART_DELAY_MS;
 		while (!shuttingDown) {
 			const startedAt = Date.now();
-			const child = spawn("pi", [
-				"--no-extensions",
-				"--no-skills",
-				"--no-prompt-templates",
-				"--no-mcp",
-				"--no-context-files",
-				"--offline",
-				"--no-session",
-				"--mode", "rpc",
-				"-e", bootstrapPath,
-			], {
-				cwd,
-				env: childEnv,
-				stdio: ["pipe", "pipe", "pipe"],
-			});
+			const child = spawnManagerPi({ bootstrapPath, cwd, env: childEnv });
 			currentChild = child;
 			watchUntilReady(child);
 
 			// Drain Pi RPC stdout so the child never blocks on a full pipe; command results travel over the control socket.
-			child.stdout?.on("data", () => { /* intentionally drained */ });
-			child.stderr?.on("data", chunk => {
+			child.stdout.on("data", () => { /* intentionally drained */ });
+			child.stderr.on("data", chunk => {
 				process.stderr.write(chunk);
 			});
 

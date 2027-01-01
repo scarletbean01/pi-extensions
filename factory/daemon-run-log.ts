@@ -79,12 +79,14 @@ function errorCode(error: unknown): string | undefined {
 export function createDaemonRunLogStore(
 	statePath: string,
 	onWarning?: (message: string) => void,
+	/** `persist: false` keeps the record in memory, for a manager that must not rewrite the daemon's record. */
+	{ persist: durable = true }: { persist?: boolean } = {},
 ): DaemonRunLogStore {
 	const logPath = resolveDaemonRunLogPath(statePath);
 	let record = emptyRecord();
 	let persistWarned = false;
 	try {
-		const raw = JSON.parse(readFileSync(logPath, "utf8")) as unknown;
+		const raw = durable ? JSON.parse(readFileSync(logPath, "utf8")) as unknown : emptyRecord();
 		record = parseDaemonRunLog(raw);
 	} catch (error) {
 		if (errorCode(error) !== "ENOENT") {
@@ -115,6 +117,7 @@ export function createDaemonRunLogStore(
 	};
 
 	const persist = () => {
+		if (!durable) return;
 		try {
 			atomicJson(logPath, record, true);
 			persistWarned = false;
