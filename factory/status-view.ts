@@ -255,7 +255,7 @@ function queueRows(detail: StatusDetailResult, verbose: boolean, width: number):
 	for (const [idx, line] of section.tableLines.entries()) {
 		out.push({
 			row: { text: line, ...(idx === 0 ? { tone: "dim" as Tone } : {}), raw: true },
-			priority: idx === 0 ? 12 : 12,
+			priority: 12,
 		});
 	}
 	if (section.moreLine) out.push({ row: { text: section.moreLine, tone: "dim" }, priority: 12 });

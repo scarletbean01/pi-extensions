@@ -453,6 +453,10 @@ async function runRetry(rest: string[]): Promise<number> {
 		}
 		const res = await sendDaemonRequest(resolveDaemonSocketPath(process.env), { action: "retry", args: positional });
 		if (!res.ok) {
+			if (res.error.startsWith("Usage: /factory retry")) {
+				process.stderr.write("The factory daemon did not return a retry list; restart it so it runs the same version as this command.\n");
+				return DAEMON_EXIT_CODES.error;
+			}
 			writeMessages(res.messages, process.stderr, safeCommandText);
 			process.stderr.write(`${safeCommandText(res.error)}\n`);
 			return DAEMON_EXIT_CODES.error;
@@ -1027,27 +1031,6 @@ async function runDecision(action: "respond" | "clear", args: string[]): Promise
 		let acknowledged = values["acknowledge-unknown-effects"] === true;
 		if (!isInteractive) {
 			if (!target) return invalid("Clear requires exactly one factory target.");
-			// Check eligibility with the daemon before failing on missing flags so ineligible holds explain why first.
-			if (!reason || !evidence || !acknowledged) {
-				try {
-					const check = await sendDaemonRequest(resolveDaemonSocketPath(process.env), {
-						action: "clear",
-						args: [target],
-						answers: { check_only: true },
-					});
-					if (!check.ok) {
-						if (check.confirmation_required) {
-							process.stderr.write("The factory daemon does not support preflight clearance checks; restart it so it runs the same version as this command.\n");
-							return DAEMON_EXIT_CODES.error;
-						}
-						writeMessages(check.messages, process.stderr, safeCommandText);
-						process.stderr.write(`${safeCommandText(check.error)}\n`);
-						return DAEMON_EXIT_CODES.error;
-					}
-				} catch (error) {
-					if (!(error instanceof DaemonDownError)) throw error;
-				}
-			}
 			if (!reason || !evidence) return invalid("Clear requires both --reason and --evidence.");
 			if (!acknowledged) return invalid("Clear requires --acknowledge-unknown-effects; --yes does not acknowledge unknown past effects.");
 			return runConfirmedDaemonCommand(action, [target], values.yes === true, undefined, {
@@ -1154,6 +1137,10 @@ async function runDecision(action: "respond" | "clear", args: string[]): Promise
 			answers: { list_choices: true },
 		});
 		if (!res.ok) {
+			if (res.error.startsWith("Usage: /factory respond")) {
+				process.stderr.write("The factory daemon did not return a respond list; restart it so it runs the same version as this command.\n");
+				return DAEMON_EXIT_CODES.error;
+			}
 			writeMessages(res.messages, process.stderr, safeCommandText);
 			process.stderr.write(`${safeCommandText(res.error)}\n`);
 			return DAEMON_EXIT_CODES.error;

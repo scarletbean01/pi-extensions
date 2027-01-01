@@ -4,9 +4,16 @@ import { heldReleasedAttempt, type AttemptSummary, type FactoryDeletionInfo, typ
 const BRIEF_PREVIEW_MAX = 60;
 const SHORT_TASK_ID_MAX = 16;
 
-function stripControlToSingleLine(text: string): string {
+const fullBriefsByQueueView = new WeakMap<QueueView, Map<string, string>>();
+
+function stripControlSequences(text: string): string {
 	return text
-		.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
+		.replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "")
+		.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "");
+}
+
+function stripControlToSingleLine(text: string): string {
+	return stripControlSequences(text)
 		.replace(/[\r\n\t\u2028\u2029]+/g, " ")
 		.replace(/[\x00-\x1f\x7f-\x9f]/g, "")
 		.replace(/[\u202a-\u202e\u2066-\u2069\p{Cf}]/gu, "")
@@ -37,7 +44,7 @@ function truncateText(text: string, maxLen: number): string {
 }
 
 export function sanitizeBriefPreview(brief: string, maxLen = BRIEF_PREVIEW_MAX): string {
-	const cleaned = stripControlToSingleLine(stripMarkdownForPreview(brief.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")));
+	const cleaned = stripControlToSingleLine(stripMarkdownForPreview(stripControlSequences(brief)));
 	return truncateText(cleaned, maxLen);
 }
 
@@ -266,9 +273,11 @@ export function buildQueueView(view: Inspection, openOnly = false): QueueView {
 		attemptCounts.set(attempt.input_id, (attemptCounts.get(attempt.input_id) ?? 0) + 1);
 	}
 	const sortedInputs = [...view.queue].sort((a, b) => a.queue_position - b.queue_position);
+	const fullBriefs = new Map<string, string>();
 	const allRows: QueueRowView[] = sortedInputs.map(item => {
 		const attempt = item.attempt;
 		const attemptCount = attemptCounts.get(item.input_id) ?? (attempt ? 1 : 0);
+		fullBriefs.set(item.input_id, sanitizeBriefPreview(item.brief, 512));
 		return {
 			queue_position: item.queue_position,
 			input_id: item.input_id,
@@ -301,7 +310,7 @@ export function buildQueueView(view: Inspection, openOnly = false): QueueView {
 		...(view.proposal_evidence_error ? [view.proposal_evidence_error] : []),
 	])];
 
-	return {
+	const result: QueueView = {
 		factory: {
 			factory_id: view.factory.factory_id,
 			name: view.factory.name,
@@ -345,12 +354,14 @@ export function buildQueueView(view: Inspection, openOnly = false): QueueView {
 			} : null,
 		},
 	};
+	fullBriefsByQueueView.set(result, fullBriefs);
+	return result;
 }
 
 const SHORT_RUN_SUFFIX_LEN = 8;
 const SHORT_ATTEMPT_RE = /^((?:att|sub)-)?([0-9a-f]{8})-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 
-function shortRunSuffix(taskId: string | null | undefined): string {
+export function shortRunSuffix(taskId: string | null | undefined): string {
 	if (!taskId) return "";
 	const clean = stripControlToSingleLine(taskId);
 	if (clean.length <= SHORT_RUN_SUFFIX_LEN + 1) return clean;
@@ -491,13 +502,14 @@ export function formatQueueSection(q: QueueView, options: QueueSectionFormatOpti
 		};
 	}
 
+	const fullBriefs = fullBriefsByQueueView.get(q);
 	const rawData = visibleRows.map(row => ({
 		num: String(row.queue_position),
 		ref: formatRef(row.reference),
 		state: queueRowStateLabel(row),
 		run: shortRunSuffix(row.task_id),
 		time: formatQueueTime(row.accepted_at),
-		brief: sanitizeBriefPreview(row.brief_preview, 200),
+		brief: sanitizeBriefPreview(fullBriefs?.get(row.input_id) ?? row.brief_preview, 512),
 	}));
 
 	const indent = "  ";

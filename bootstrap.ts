@@ -49,6 +49,7 @@ import {
 	listRemovableInputs,
 	resolveInputTarget,
 	sanitizeBriefPreview,
+	shortRunSuffix,
 	type ClearChoices,
 	type ClearIneligibleHold,
 	type DiscardChoices,
@@ -1955,13 +1956,13 @@ export default function (pi: ExtensionAPI) {
 								factories.push({
 									factory_id: item.factory_id,
 									factory_name: view.factory.name,
-									detail: `active${view.capacity.queue_used > 0 ? `, ${view.capacity.queue_used} queued` : ""}`,
+									detail: `not stopped${view.capacity.queue_used > 0 ? `, ${view.capacity.queue_used} queued` : ""}`,
 								});
 							} catch { /* not managed by this daemon */ }
 						}
 						const payload: FactoryChoices = {
 							factories,
-							empty_message: "No running daemon-managed factories to stop.",
+							empty_message: "No unstopped daemon-managed factories to stop.",
 						};
 						return payload;
 					}
@@ -2449,7 +2450,7 @@ export default function (pi: ExtensionAPI) {
 								factories.push({
 									factory_id: item.factory_id,
 									factory_name: view.factory.name,
-									detail: `running ${held.task_id.length > 9 ? `…${held.task_id.slice(-8)}` : held.task_id}`,
+									detail: `running ${shortRunSuffix(held.task_id)}`,
 								});
 							} catch { /* not managed by this daemon */ }
 						}
@@ -2496,7 +2497,7 @@ export default function (pi: ExtensionAPI) {
 								continue;
 							}
 							if (held.clearance_eligibility?.eligible) {
-								const shortRun = held.task_id.length > 9 ? `…${held.task_id.slice(-8)}` : held.task_id;
+								const shortRun = shortRunSuffix(held.task_id);
 								factories.push({
 									factory_id: item.factory_id,
 									factory_name: view.factory.name,

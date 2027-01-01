@@ -571,10 +571,9 @@ test("/factory queue renders compact table across dispositions, filters --open, 
 	assert.match(rows[pos3]!, /\bcleared \(uncertain\)/);
 	assert.match(rows[pos4]!, /\brunning\b/);
 	assert.match(rows[pos5]!, /\bqueued\b/);
-	// Control chars, bidi/format chars, and U+2028/2029 stripped & truncated brief on single line (~60 code points).
+	// Control chars, bidi/format chars, and U+2028/2029 stripped onto single line.
 	assert.doesNotMatch(rows[pos5]!, /[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069\u200b]/);
 	assert.match(rows[pos5]!, /Line1.*Line2 🚀/);
-	assert.doesNotMatch(rows[pos5]!, /characters total!!/);
 	// Slots line replaces legacy Head: / Capacity: lines.
 	assert.match(tableOut, /Slots:.*held by/);
 	assert.match(tableOut, /1\/32 queued/);

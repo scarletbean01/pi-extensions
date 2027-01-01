@@ -10,6 +10,7 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 import { pinFileHost } from "./test-support/host-pin.ts";
 pinFileHost(test);
 import {
+	buildQueueView,
 	formatQueueSection,
 	formatQueueTable,
 	formatRemovableInputChoice,
@@ -133,6 +134,27 @@ test("sanitizeBriefPreview strips Markdown marks and control chars while keeping
 	assert.equal(cleaned, "15: run accepts a file Use foo_bar and bold or italic with snake_case and dbl. code_block() red");
 	assert.equal(sanitizeBriefPreview("keep_my_var and _wrap_", 60), "keep_my_var and wrap");
 	assert.equal(sanitizeBriefPreview("> quoted line\n## sub heading", 60), "quoted line sub heading");
+	assert.equal(sanitizeBriefPreview("\u001b]0;EvilTitle\u0007Clean\u001b]8;;https://x\u001b\\Text", 60), "CleanText");
+	// Wide queue display keeps text past 60 chars without changing JSON brief_preview.
+	const longBrief = "Start of a very long brief description that definitely goes well past sixty characters for wide terminals";
+	const qv = buildQueueView({
+		factory: { factory_id: "f-w", name: "wide", current_version: "v1", management: "managed" },
+		inspected_version: "v1",
+		versions: [],
+		runtime_assumptions: { not_frozen: [], note: "" },
+		attention: [],
+		queue: [{
+			factory_id: "f-w", input_id: "in-w", reference: "ref-w", bound_version: "v1",
+			disposition: "queued", queue_position: 1, brief: longBrief, brief_bytes: longBrief.length,
+			accepted_at: "2027-01-01T17:00:00.000Z",
+		}],
+		capacity: { queue_used: 1, queue_limit: 32, factory_slot: "free", checkout_slot: "free", canonical_checkout: "/tmp" },
+		attempts: [],
+		head_status: { eligible: true, input_id: "in-w", reference: "ref-w" },
+		uncertainty: [],
+	} as any);
+	assert.equal(Array.from(qv.inputs[0]!.brief_preview).length, 60);
+	assert.match(formatQueueSection(qv, { width: 180 }).tableLines.join("\n"), /well past sixty characters/);
 });
 
 test("resolveInputTarget applies exact-wins, <8 digits queue number, prefix, ambiguity, no-match, and exact mode", () => {
