@@ -37,9 +37,8 @@ import {
 	changeService,
 	describeServiceChange,
 	formatDaemonStartAdvice,
-	SERVICE_ENABLE_COMMAND,
-	SERVICE_INSTALL_COMMAND,
 } from "./service.ts";
+import { commandHelpText, manPage, overviewText, usageText } from "./help.ts";
 import { runRunCommand } from "./run.ts";
 import { getFactoryViewerStatus, startFactoryViewer, stopFactoryViewer } from "./viewer-command.ts";
 import { createViewerReader } from "./viewer/server.ts";
@@ -48,32 +47,6 @@ import { formatDiscardFactoryChoice, formatRemovableInputChoice, isDiscardChoice
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const BOOTSTRAP_EXTENSION_PATH = resolve(REPO_ROOT, "bootstrap.ts");
 const MAX_CONFIRM_REPROMPTS = 5;
-
-function usage(): string {
-	return [
-		"Usage:",
-		"  pi-factory status [<factory>] [--json] [--all] [--verbose]",
-		"  pi-factory monitor [<factory>] [--interval <seconds>] [--all]",
-		"  pi-factory serve [--service]",
-		"  pi-factory viewer [status | stop]",
-		"  pi-factory install [--yes]",
-		"  pi-factory uninstall [--yes]",
-		"  pi-factory apply <file> [--force] [--yes]",
-		"  pi-factory add <factory> [--yes]",
-		"  pi-factory remove <factory> [--yes]",
-		"  pi-factory stop <factory> [--yes]",
-		"  pi-factory resume <factory>",
-		"  pi-factory cancel <factory> [--yes]",
-		"  pi-factory discard [<factory> [<input-id>]] [--yes]",
-		"    Without <input-id>, discard shows a numbered list and needs a terminal.",
-		"  pi-factory retry <factory> <input-id> <previous-attempt-id> [--yes]",
-		"  pi-factory submit <factory> [reference] [--file <path>] [--reference <ref>] [--json]",
-		"  pi-factory run <factory> [--file <path|->] [--reference <ref>] [--takeover] [--timeout <seconds>] [--json]",
-		"  pi-factory respond <factory> <request-id> (<choice-id> | --decline) [--guidance <text>] [--file <path|->] [--yes]",
-		"    For respond, --file - requires --yes.",
-		"  pi-factory clear <factory> --reason <text> --evidence <text> --acknowledge-unknown-effects [--yes]",
-	].join("\n");
-}
 
 function safeCommandText(text: string): string {
 	return text.split("\n").map(stripTerminalControl).join("\n");
@@ -129,16 +102,13 @@ async function runStatus(rest: string[]): Promise<number> {
 			showAll = true;
 		} else if (!positionalOnly && arg === "--verbose") {
 			verbose = true;
-		} else if (!positionalOnly && (arg === "--help" || arg === "-h")) {
-			process.stdout.write(`${usage()}\n`);
-			return DAEMON_EXIT_CODES.ok;
 		} else if (!positionalOnly && arg.startsWith("-")) {
-			process.stderr.write(`Unexpected flag: ${arg}\n${usage()}\n`);
+			process.stderr.write(`Unexpected flag: ${arg}\n${usageText()}\n`);
 			return DAEMON_EXIT_CODES.usage;
 		} else if (target === undefined) {
 			target = arg;
 		} else {
-			process.stderr.write(`Unexpected argument: ${arg}\n${usage()}\n`);
+			process.stderr.write(`Unexpected argument: ${arg}\n${usageText()}\n`);
 			return DAEMON_EXIT_CODES.usage;
 		}
 	}
@@ -156,7 +126,7 @@ async function runStatus(rest: string[]): Promise<number> {
 	};
 	if (target !== undefined) {
 		if (showAll) {
-			process.stderr.write(`--all cannot be combined with a factory target\n${usage()}\n`);
+			process.stderr.write(`--all cannot be combined with a factory target\n${usageText()}\n`);
 			return DAEMON_EXIT_CODES.usage;
 		}
 		const detail = readFactoryStatusDetail(reader, target, daemon);
@@ -183,7 +153,7 @@ async function runConfirmedDaemonCommand(
 	confirmedTimeoutMs?: number,
 	answers?: DaemonRequest["answers"],
 	/** `pi-factory run` sends to its own private manager, and keeps stdout for its one result. */
-	route: { socketPath?: string; out: NodeJS.WriteStream; abandon?: AbortSignal } = { out: process.stdout },
+	route: { socketPath?: string; out: NodeJS.WriteStream; abandon?: AbortSignal; onData?: (data: unknown) => void } = { out: process.stdout },
 ): Promise<number> {
 	if (isBootstrapWorkerSession(process.env)) {
 		process.stderr.write(`Refusing to run changing command "${action}" from inside a Bootstrap worker session.\n`);
@@ -193,7 +163,24 @@ async function runConfirmedDaemonCommand(
 	const request = { action, args, answers };
 	const decision = action === "respond" || action === "clear";
 	const display = decision || action === "apply" ? safeCommandText : (text: string) => text;
-	let res = await sendDaemonRequest(socketPath, { ...request, confirmed: false });
+	const send = async (confirmed: boolean, digest?: string) => {
+		try {
+			return await sendDaemonRequest(socketPath, {
+				...request, confirmed, ...(digest === undefined ? {} : { confirmation_digest: digest }),
+			}, confirmed ? confirmedTimeoutMs : undefined);
+		} catch (error) {
+			// Apply with an explicit route is run's private manager, not the public daemon.
+			if (action !== "apply" || route.socketPath === undefined) throw error;
+			if (error instanceof DaemonConnectionLostError && confirmed) {
+				throw new Error("Lost the private manager after sending the confirmed publication. The outcome is unclear; check `pi-factory status` before retrying.", { cause: error });
+			}
+			if (error instanceof DaemonDownError || error instanceof DaemonConnectionLostError) {
+				throw new Error("Lost the private manager before publication was confirmed. No input was started.", { cause: error });
+			}
+			throw error;
+		}
+	};
+	let res = await send(false);
 	for (let attempt = 0; !res.ok && res.confirmation_required; attempt++) {
 		const rawPrompt = res.confirmation_required;
 		const prompt = {
@@ -201,17 +188,14 @@ async function runConfirmedDaemonCommand(
 			title: display(rawPrompt.title),
 			message: display(rawPrompt.message),
 		};
+		if (route.abandon?.aborted) return DAEMON_EXIT_CODES.error;
 		if (yes) {
 			if (attempt > 0) {
 				process.stderr.write(`${prompt.title}\n${prompt.message}\n`);
 				process.stderr.write("Target changed before confirmation completed; re-run with --yes to confirm the updated facts.\n");
 				return DAEMON_EXIT_CODES.usage;
 			}
-			res = await sendDaemonRequest(socketPath, {
-				...request,
-				confirmed: true,
-				confirmation_digest: prompt.digest,
-			}, confirmedTimeoutMs);
+			res = await send(true, prompt.digest);
 			continue;
 		}
 		if (!process.stdin.isTTY || !process.stderr.isTTY) {
@@ -227,15 +211,11 @@ async function runConfirmedDaemonCommand(
 			process.stderr.write("The target changed since the previous prompt. Please review the updated facts:\n");
 		}
 		const accepted = await promptConfirmation(prompt, route.abandon);
-		if (!accepted) {
+		if (!accepted || route.abandon?.aborted) {
 			process.stderr.write("Cancelled; nothing changed.\n");
 			return DAEMON_EXIT_CODES.error;
 		}
-		res = await sendDaemonRequest(socketPath, {
-			...request,
-			confirmed: true,
-			confirmation_digest: prompt.digest,
-		}, confirmedTimeoutMs);
+		res = await send(true, prompt.digest);
 	}
 	if (!res.ok) {
 		writeMessages(res.messages, process.stderr, display);
@@ -244,7 +224,8 @@ async function runConfirmedDaemonCommand(
 	}
 	writeMessages(res.messages, process.stderr, display);
 	if (res.data !== undefined && !decision) {
-		process.stdout.write(`${JSON.stringify(res.data, null, 2)}\n`);
+		if (route.onData) route.onData(res.data);
+		else route.out.write(`${JSON.stringify(res.data, null, 2)}\n`);
 	} else if (res.messages.length > 0) {
 		for (const msg of res.messages) {
 			if (msg.level === "info") route.out.write(`${display(msg.text)}\n`);
@@ -257,14 +238,10 @@ async function runApply(args: string[]): Promise<number> {
 	const help = "Usage: pi-factory apply <file> [--force] [--yes]";
 	let parsed;
 	try {
-		parsed = parseArgs({ args, options: { help: { type: "boolean", short: "h" }, yes: { type: "boolean", short: "y" }, force: { type: "boolean" } }, allowPositionals: true });
+		parsed = parseArgs({ args, options: { yes: { type: "boolean", short: "y" }, force: { type: "boolean" } }, allowPositionals: true });
 	} catch (error) {
 		process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n${help}\n`);
 		return DAEMON_EXIT_CODES.usage;
-	}
-	if (parsed.values.help) {
-		process.stdout.write(`${help}\n`);
-		return DAEMON_EXIT_CODES.ok;
 	}
 	const [file] = parsed.positionals;
 	if (!file || parsed.positionals.length !== 1) {
@@ -293,17 +270,13 @@ async function runCancel(rest: string[]): Promise<number> {
 async function runDiscard(rest: string[]): Promise<number> {
 	let parsed;
 	try {
-		parsed = parseArgs({ args: rest, options: { help: { type: "boolean", short: "h" }, yes: { type: "boolean", short: "y" } }, allowPositionals: true });
+		parsed = parseArgs({ args: rest, options: { yes: { type: "boolean", short: "y" } }, allowPositionals: true });
 	} catch (error) {
-		process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n${usage()}\n`);
+		process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n${usageText()}\n`);
 		return DAEMON_EXIT_CODES.usage;
 	}
-	if (parsed.values.help) {
-		process.stdout.write(`${usage()}\n`);
-		return DAEMON_EXIT_CODES.ok;
-	}
 	if (parsed.positionals.length > 2) {
-		process.stderr.write(`Unexpected argument: ${parsed.positionals[2]}\n${usage()}\n`);
+		process.stderr.write(`Unexpected argument: ${parsed.positionals[2]}\n${usageText()}\n`);
 		return DAEMON_EXIT_CODES.usage;
 	}
 	const [target, inputId] = parsed.positionals;
@@ -314,7 +287,7 @@ async function runDiscard(rest: string[]): Promise<number> {
 		return DAEMON_EXIT_CODES.error;
 	}
 	if (!process.stdin.isTTY || !process.stderr.isTTY) {
-		process.stderr.write(`Without an <input-id>, pi-factory discard needs a terminal to show its list; nothing changed.\n${usage()}\n`);
+		process.stderr.write(`Without an <input-id>, pi-factory discard needs a terminal to show its list; nothing changed.\n${usageText()}\n`);
 		return DAEMON_EXIT_CODES.usage;
 	}
 	const res = await sendDaemonRequest(resolveDaemonSocketPath(process.env), { action: "discard", args: target === undefined ? [] : [target] });
@@ -357,23 +330,19 @@ async function runResume(rest: string[]): Promise<number> {
 			positionalOnly = true;
 			continue;
 		}
-		if (!positionalOnly && (arg === "--help" || arg === "-h")) {
-			process.stdout.write(`${usage()}\n`);
-			return DAEMON_EXIT_CODES.ok;
-		}
 		if (!positionalOnly && arg.startsWith("-")) {
-			process.stderr.write(`Unexpected flag: ${arg}\n${usage()}\n`);
+			process.stderr.write(`Unexpected flag: ${arg}\n${usageText()}\n`);
 			return DAEMON_EXIT_CODES.usage;
 		}
 		if (target === undefined) {
 			target = arg;
 		} else {
-			process.stderr.write(`Unexpected argument: ${arg}\n${usage()}\n`);
+			process.stderr.write(`Unexpected argument: ${arg}\n${usageText()}\n`);
 			return DAEMON_EXIT_CODES.usage;
 		}
 	}
 	if (!target) {
-		process.stderr.write(`Missing factory target\n${usage()}\n`);
+		process.stderr.write(`Missing factory target\n${usageText()}\n`);
 		return DAEMON_EXIT_CODES.usage;
 	}
 	return runConfirmedDaemonCommand("resume", [target], false);
@@ -390,16 +359,13 @@ async function runRetry(rest: string[]): Promise<number> {
 		}
 		if (!positionalOnly && (arg === "--yes" || arg === "-y")) {
 			yes = true;
-		} else if (!positionalOnly && (arg === "--help" || arg === "-h")) {
-			process.stdout.write(`${usage()}\n`);
-			return DAEMON_EXIT_CODES.ok;
 		} else if (!positionalOnly && arg.startsWith("-")) {
-			process.stderr.write(`Unexpected flag: ${arg}\n${usage()}\n`);
+			process.stderr.write(`Unexpected flag: ${arg}\n${usageText()}\n`);
 			return DAEMON_EXIT_CODES.usage;
 		} else if (positional.length < 3) {
 			positional.push(arg);
 		} else {
-			process.stderr.write(`Unexpected argument: ${arg}\n${usage()}\n`);
+			process.stderr.write(`Unexpected argument: ${arg}\n${usageText()}\n`);
 			return DAEMON_EXIT_CODES.usage;
 		}
 	}
@@ -421,21 +387,18 @@ async function runTargetConfirmedCommand(action: "add" | "remove" | "stop" | "ca
 		}
 		if (!positionalOnly && (arg === "--yes" || arg === "-y")) {
 			yes = true;
-		} else if (!positionalOnly && (arg === "--help" || arg === "-h")) {
-			process.stdout.write(`${usage()}\n`);
-			return DAEMON_EXIT_CODES.ok;
 		} else if (!positionalOnly && arg.startsWith("-")) {
-			process.stderr.write(`Unexpected flag: ${arg}\n${usage()}\n`);
+			process.stderr.write(`Unexpected flag: ${arg}\n${usageText()}\n`);
 			return DAEMON_EXIT_CODES.usage;
 		} else if (target === undefined) {
 			target = arg;
 		} else {
-			process.stderr.write(`Unexpected argument: ${arg}\n${usage()}\n`);
+			process.stderr.write(`Unexpected argument: ${arg}\n${usageText()}\n`);
 			return DAEMON_EXIT_CODES.usage;
 		}
 	}
 	if (!target) {
-		process.stderr.write(`Missing factory target\n${usage()}\n`);
+		process.stderr.write(`Missing factory target\n${usageText()}\n`);
 		return DAEMON_EXIT_CODES.usage;
 	}
 	return runConfirmedDaemonCommand(action, [target], yes);
@@ -445,14 +408,10 @@ async function runServiceChange(action: "install" | "uninstall", args: string[])
 	const help = `Usage: pi-factory ${action} [--yes]`;
 	let parsed;
 	try {
-		parsed = parseArgs({ args, options: { help: { type: "boolean", short: "h" }, yes: { type: "boolean", short: "y" } }, allowPositionals: false });
+		parsed = parseArgs({ args, options: { yes: { type: "boolean", short: "y" } }, allowPositionals: false });
 	} catch (error) {
 		process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n${help}\n`);
 		return DAEMON_EXIT_CODES.usage;
-	}
-	if (parsed.values.help) {
-		process.stdout.write(`${help}\n`);
-		return DAEMON_EXIT_CODES.ok;
 	}
 	if (isBootstrapWorkerSession(process.env)) {
 		process.stderr.write(`Refusing to run changing command "${action}" from inside a Bootstrap worker session.\n`);
@@ -473,28 +432,8 @@ async function runServiceChange(action: "install" | "uninstall", args: string[])
 	return DAEMON_EXIT_CODES.ok;
 }
 
-function serveUsage(): string {
-	return [
-		"Usage: pi-factory serve [--service]",
-		"",
-		"Run the factory daemon in the foreground until stopped (Ctrl-C, SIGTERM, or SIGHUP).",
-		"",
-		"Options:",
-		"  --service    Force the hc Host backend and ignore inherited Herdr and hc caller",
-		"               terminal variables (used by the systemd user unit).",
-		"",
-		"To keep the daemon running in the background, use the systemd user service:",
-		`  ${SERVICE_INSTALL_COMMAND}`,
-		`  ${SERVICE_ENABLE_COMMAND}`,
-	].join("\n");
-}
-
 async function runViewer(rest: string[]): Promise<number> {
 	const viewerUsage = "Usage: pi-factory viewer [status | stop]";
-	if (rest.length === 1 && (rest[0] === "--help" || rest[0] === "-h")) {
-		process.stdout.write(`${viewerUsage}\n`);
-		return DAEMON_EXIT_CODES.ok;
-	}
 	const home = homedir();
 	if (rest.length === 0) {
 		const storePath = resolveFactoryStatePath(process.env, home);
@@ -556,11 +495,7 @@ async function runViewer(rest: string[]): Promise<number> {
 async function runServe(rest: string[]): Promise<number> {
 	const service = rest.length === 1 && rest[0] === "--service";
 	if (rest.length && !service) {
-		if (rest[0] === "--help" || rest[0] === "-h") {
-			process.stdout.write(`${serveUsage()}\n`);
-			return DAEMON_EXIT_CODES.ok;
-		}
-		process.stderr.write(`Unexpected argument: ${rest[0]}\n${serveUsage()}\n`);
+		process.stderr.write(`Unexpected argument: ${rest[0]}\n${commandHelpText("serve")}\n`);
 		return DAEMON_EXIT_CODES.usage;
 	}
 	if (isBootstrapWorkerSession(process.env)) {
@@ -583,7 +518,7 @@ interface MonitorOptions {
 	intervalMs: number;
 }
 
-function parseMonitorOptions(args: string[]): MonitorOptions | { help: true } | { error: string } {
+function parseMonitorOptions(args: string[]): MonitorOptions | { error: string } {
 	let target: string | undefined;
 	let showAll = false;
 	let intervalSeconds = 3;
@@ -594,7 +529,6 @@ function parseMonitorOptions(args: string[]): MonitorOptions | { help: true } | 
 			positionalOnly = true;
 			continue;
 		}
-		if (!positionalOnly && (arg === "--help" || arg === "-h")) return { help: true };
 		if (!positionalOnly && arg === "--all") {
 			showAll = true;
 			continue;
@@ -827,26 +761,22 @@ async function runSubmit(rest: string[]): Promise<number> {
 			positionalOnly = true;
 			continue;
 		}
-		if (!positionalOnly && (arg === "--help" || arg === "-h")) {
-			process.stdout.write(`${usage()}\n`);
-			return DAEMON_EXIT_CODES.ok;
-		}
 		if (!positionalOnly && arg === "--json") {
 			asJson = true;
 			continue;
 		}
 		if (!positionalOnly && (arg === "--file" || arg === "-f" || arg.startsWith("--file="))) {
 			if (filePath !== undefined) {
-				process.stderr.write(`--file specified more than once\n${usage()}\n`);
+				process.stderr.write(`--file specified more than once\n${usageText()}\n`);
 				return DAEMON_EXIT_CODES.usage;
 			}
 			const value = arg.startsWith("--file=") ? arg.slice("--file=".length) : rest[++i];
 			if (value === undefined || (value === "" && !arg.startsWith("--file="))) {
-				process.stderr.write(`Missing path for --file\n${usage()}\n`);
+				process.stderr.write(`Missing path for --file\n${usageText()}\n`);
 				return DAEMON_EXIT_CODES.usage;
 			}
 			if (!value) {
-				process.stderr.write(`--file path cannot be empty\n${usage()}\n`);
+				process.stderr.write(`--file path cannot be empty\n${usageText()}\n`);
 				return DAEMON_EXIT_CODES.usage;
 			}
 			filePath = value;
@@ -854,20 +784,20 @@ async function runSubmit(rest: string[]): Promise<number> {
 		}
 		if (!positionalOnly && (arg === "--reference" || arg === "--ref" || arg.startsWith("--reference=") || arg.startsWith("--ref="))) {
 			if (flagRef !== undefined) {
-				process.stderr.write(`--reference specified more than once\n${usage()}\n`);
+				process.stderr.write(`--reference specified more than once\n${usageText()}\n`);
 				return DAEMON_EXIT_CODES.usage;
 			}
 			const eqIdx = arg.indexOf("=");
 			const value = eqIdx !== -1 ? arg.slice(eqIdx + 1) : rest[++i];
 			if (value === undefined || value === "") {
-				process.stderr.write(`Missing value for --reference\n${usage()}\n`);
+				process.stderr.write(`Missing value for --reference\n${usageText()}\n`);
 				return DAEMON_EXIT_CODES.usage;
 			}
 			flagRef = value;
 			continue;
 		}
 		if (!positionalOnly && arg.startsWith("-")) {
-			process.stderr.write(`Unexpected flag: ${arg}\n${usage()}\n`);
+			process.stderr.write(`Unexpected flag: ${arg}\n${usageText()}\n`);
 			return DAEMON_EXIT_CODES.usage;
 		}
 		if (target === undefined) {
@@ -875,16 +805,16 @@ async function runSubmit(rest: string[]): Promise<number> {
 		} else if (positionalRef === undefined) {
 			positionalRef = arg;
 		} else {
-			process.stderr.write(`Unexpected argument: ${arg}\n${usage()}\n`);
+			process.stderr.write(`Unexpected argument: ${arg}\n${usageText()}\n`);
 			return DAEMON_EXIT_CODES.usage;
 		}
 	}
 	if (!target) {
-		process.stderr.write(`Missing factory target\n${usage()}\n`);
+		process.stderr.write(`Missing factory target\n${usageText()}\n`);
 		return DAEMON_EXIT_CODES.usage;
 	}
 	if (positionalRef !== undefined && flagRef !== undefined) {
-		process.stderr.write(`Pass submission reference either positionally or with --reference, not both\n${usage()}\n`);
+		process.stderr.write(`Pass submission reference either positionally or with --reference, not both\n${usageText()}\n`);
 		return DAEMON_EXIT_CODES.usage;
 	}
 	if (isBootstrapWorkerSession(process.env)) {
@@ -932,11 +862,10 @@ async function runSubmit(rest: string[]): Promise<number> {
 
 async function runDecision(action: "respond" | "clear", args: string[]): Promise<number> {
 	const invalid = (message: string) => {
-		process.stderr.write(`${message}\n${usage()}\n`);
+		process.stderr.write(`${message}\n${usageText()}\n`);
 		return DAEMON_EXIT_CODES.usage;
 	};
 	const options: ParseArgsConfig["options"] = {
-		help: { type: "boolean", short: "h" },
 		yes: { type: "boolean", short: "y" },
 		...(action === "respond" ? {
 			decline: { type: "boolean" }, guidance: { type: "string" }, file: { type: "string", short: "f" },
@@ -951,10 +880,6 @@ async function runDecision(action: "respond" | "clear", args: string[]): Promise
 		return invalid(error instanceof Error ? error.message : String(error));
 	}
 	const { values, positionals } = parsed;
-	if (values.help) {
-		process.stdout.write(`${usage()}\n`);
-		return DAEMON_EXIT_CODES.ok;
-	}
 	const [target, requestId, choiceId] = positionals;
 	if (action === "clear") {
 		if (!target || positionals.length !== 1) return invalid("Clear requires exactly one factory target.");
@@ -979,21 +904,41 @@ async function runDecision(action: "respond" | "clear", args: string[]): Promise
 	});
 }
 
+function runHelp(rest: string[]): number {
+	const [topic] = rest;
+	const text = rest.length > 1 ? undefined
+		: topic === undefined || topic === "--help" || topic === "-h" ? overviewText()
+			: topic === "--man" ? manPage()
+				: commandHelpText(topic);
+	if (text === undefined) {
+		process.stderr.write(`${rest.length > 1 ? "help takes one command" : `Unknown command: ${topic}`}\nUsage: pi-factory help [<command> | --man]\n`);
+		return DAEMON_EXIT_CODES.usage;
+	}
+	process.stdout.write(`${text}\n`);
+	return DAEMON_EXIT_CODES.ok;
+}
+
 async function main(argv: string[]): Promise<number> {
 	const [subcommand, ...rest] = argv;
 	if (!subcommand || subcommand === "--help" || subcommand === "-h") {
-		process.stdout.write(`${usage()}\n`);
+		process.stdout.write(`${overviewText()}\n`);
 		return subcommand ? DAEMON_EXIT_CODES.ok : DAEMON_EXIT_CODES.usage;
+	}
+	if (subcommand === "help") return runHelp(rest);
+	// Every command's --help shows the same page as `pi-factory help <command>`.
+	const optionsEnd = rest.indexOf("--");
+	if ((optionsEnd === -1 ? rest : rest.slice(0, optionsEnd)).some(arg => arg === "--help" || arg === "-h")) {
+		const help = commandHelpText(subcommand);
+		if (help !== undefined) {
+			process.stdout.write(`${help}\n`);
+			return DAEMON_EXIT_CODES.ok;
+		}
 	}
 	if (subcommand === "monitor") {
 		const options = parseMonitorOptions(rest);
 		if ("error" in options) {
-			process.stderr.write(`${options.error}\n${usage()}\n`);
+			process.stderr.write(`${options.error}\n${usageText()}\n`);
 			return DAEMON_EXIT_CODES.usage;
-		}
-		if ("help" in options) {
-			process.stdout.write(`${usage()}\n`);
-			return DAEMON_EXIT_CODES.ok;
 		}
 		return runMonitor(resolveFactoryStatePath(process.env), options);
 	}
@@ -1012,10 +957,17 @@ async function main(argv: string[]): Promise<number> {
 	if (subcommand === "submit") return runSubmit(rest);
 	if (subcommand === "run") return runRunCommand(rest, {
 		env: process.env, cwd: process.cwd(), bootstrapPath: BOOTSTRAP_EXTENSION_PATH, readBrief: readSubmitBrief,
+		apply: async (socketPath, path, { yes, force, abandon }) => {
+			let publication: unknown;
+			const code = await runConfirmedDaemonCommand("apply", [path, ...(force ? ["--force"] : [])], yes, undefined, undefined, {
+				socketPath, out: process.stderr, abandon, onData: data => { publication = data; },
+			});
+			return { code, publication };
+		},
 		respond: (socketPath, factoryId, requestId, answers, abandon) => runConfirmedDaemonCommand("respond", [factoryId, requestId], false, undefined, answers, { socketPath, out: process.stderr, abandon }),
 	});
 	if (subcommand === "respond" || subcommand === "clear") return runDecision(subcommand, rest);
-	process.stderr.write(`Unknown subcommand: ${subcommand}\n${usage()}\n`);
+	process.stderr.write(`Unknown subcommand: ${subcommand}\n${usageText()}\n`);
 	return DAEMON_EXIT_CODES.usage;
 }
 

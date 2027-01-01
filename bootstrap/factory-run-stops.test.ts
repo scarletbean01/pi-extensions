@@ -196,6 +196,27 @@ test("pi-factory run asks a pending Direction request at the terminal, sends the
 	assert.equal(request!.response_recorded, true);
 });
 
+test("pi-factory run answers a Direction request through the managing daemon", { timeout: 150_000 }, async t => {
+	const setup = setupRun(t);
+	const { env, runCwd, ops } = setup;
+	if (!await hasPi(t, env)) return;
+	const factoryId = publishAsking(setup);
+	await serve(t, setup);
+	const added = await runCli(["add", factoryId, "--yes"], env, runCwd);
+	assert.equal(added.status, 0, added.stderr);
+	const owner = ops({ action: "publication_target", factory_id: factoryId });
+
+	const run = runInTerminal(t, setup, "ask");
+	await run.reply(/Choose 1-2 or d/, "1");
+	await run.reply(/Guidance/, "");
+	await run.reply(/Proceed\? \[y\/N\]/, "y");
+
+	assert.equal(await run.done, 0, run.output());
+	assert.match(run.output(), /Outcome: succeeded/);
+	assert.equal(ops({ action: "requests", factory_id: factoryId })[0]?.response_recorded, true);
+	assert.deepEqual(ops({ action: "publication_target", factory_id: factoryId }), owner);
+});
+
 /** No process of the run is left but what its nodes started. */
 const ownProcesses = (stateDir: string) => processesUsing(stateDir).filter(line => /--mode rpc|factory\/cli\.ts/.test(line));
 

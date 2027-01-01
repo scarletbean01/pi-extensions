@@ -1578,7 +1578,7 @@ test("pi-factory viewer manages detached viewer, shares store and runtime record
 	// Usage & help.
 	const topHelp = runCli(["--help"]);
 	assert.equal(topHelp.status, 0, topHelp.stderr);
-	assert.match(topHelp.stdout, /pi-factory viewer \[status \| stop\]/);
+	assert.match(topHelp.stdout, /^  viewer +\S/m);
 
 	const viewerHelp = runCli(["viewer", "--help"]);
 	assert.equal(viewerHelp.status, 0, viewerHelp.stderr);

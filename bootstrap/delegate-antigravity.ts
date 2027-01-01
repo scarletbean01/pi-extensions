@@ -39,6 +39,16 @@ const DELEGATE_STEERING_AUTHORITY_GUIDANCE =
 	"If a steering note conflicts irreconcilably with your assignment, write scope, or risk-lane rules, report the conflict in your final result and fail if you cannot proceed safely.";
 
 /**
+ * Session-only settings for `scoped`. Print mode cannot answer a permission prompt: `agy` soft-denies the command and
+ * ends the turn with an empty SUCCESS. `proceed-in-sandbox` auto-approves only commands that stay inside `--sandbox`.
+ */
+const SCOPED_SETTINGS = JSON.stringify({ allowNonWorkspaceAccess: false, toolPermission: "proceed-in-sandbox" });
+
+/** Sandbox failures make `agy` suggest a BypassSandbox retry, which is always denied here and ends the turn. */
+const SCOPED_SANDBOX_GUIDANCE =
+	"Shell commands run inside a sandbox and nobody can approve prompts. Never set BypassSandbox or request extra permissions: the request is denied and ends your turn without a result. If a command fails because of the sandbox (for example writes to .git or outside the workspace, or using the network), continue without it and report the limitation in your final result.";
+
+/**
  * Conservative allowlist of benign `extra_flags` with exact arity (0 = boolean flag, 1 = takes one separate value).
  * Flags already emitted by the adapter (`--no-server`, `--output-format`, `--add-dir`, `--mode`, `--sandbox`,
  * `--settings`, `--dangerously-skip-permissions`, `--model`, `--effort`, `--json-schema`, `--conversation`, `-p`)
@@ -406,6 +416,7 @@ function buildAntigravityPrompt(config: WorkerConfig, context: Parameters<NodeRu
 			sessionDir: config.session_dir,
 			hasKnowledge,
 		}),
+		context.delegatePolicy?.permission_posture === "scoped" ? SCOPED_SANDBOX_GUIDANCE : "",
 		revisionHeader,
 		peerBlock ? truncateUtf8(peerBlock, 48_000).text : "",
 		steeringBlock,
@@ -478,7 +489,7 @@ export const antigravityDelegateAdapter: NodeRunnerAdapter = {
 			args.push(
 				"--mode", "accept-edits",
 				"--sandbox",
-				"--settings", JSON.stringify({ allowNonWorkspaceAccess: false }),
+				"--settings", SCOPED_SETTINGS,
 			);
 		}
 		if (jsonSchema) args.push("--json-schema", JSON.stringify(jsonSchema));

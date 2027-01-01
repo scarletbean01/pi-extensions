@@ -284,7 +284,7 @@ test("serve help describes --service and shows the service commands", t => {
 	}
 	const topHelp = f.run("--help");
 	assert.equal(topHelp.status, 0, topHelp.stderr);
-	assert.match(topHelp.stdout, /pi-factory serve \[--service\]/);
+	assert.match(topHelp.stdout, /^  serve +\S/m);
 	const bad = f.run("serve", "--unknown");
 	assert.equal(bad.status, 2);
 	assert.match(bad.stderr, /--service/);

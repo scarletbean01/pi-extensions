@@ -408,7 +408,7 @@ test("pi-factory discard refuses a down daemon, unmanaged factories and worker s
 	if (!s.ready) return;
 	s.publish("disc-unmanaged");
 
-	const usage = s.cli(["--help"]);
+	const usage = s.cli(["discard", "--help"]);
 	assert.match(usage.stdout, /pi-factory discard \[<factory> \[<input-id>\]\] \[--yes\]/);
 	const extra = s.cli(["discard", "a", "b", "c"]);
 	assert.equal(extra.status, 2, extra.stderr);

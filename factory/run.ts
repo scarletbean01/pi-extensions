@@ -1,17 +1,17 @@
 /**
- * `pi-factory run`: one **Factory input**, start to final state, without a daemon. The command starts a private
- * manager (a wrapped Pi, as `serve` does) on its own socket, has it claim the factory and accept the input,
- * waits on the stored records, and has it release the factory again.
+ * `pi-factory run`: wait for one **Factory input** to become final. Use the daemon if it already manages the
+ * factory; otherwise start a private manager to claim it, accept the input, and release it afterwards.
  */
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import type { DirectionRequestView } from "../bootstrap/factory-requests.ts";
 import { errorMessage } from "../bootstrap/session-store.ts";
+import { validateBrief, validateSubmissionReference } from "./admission.ts";
 import {
 	DAEMON_EXIT_CODES,
 	DEFAULT_RETRY_REQUEST_TIMEOUT_MS,
@@ -26,20 +26,25 @@ import {
 	type DaemonRequest,
 } from "./daemon.ts";
 import type { Inspection } from "./operations.ts";
+import type { ApplyResult } from "./publication.ts";
 import { RUN_MANAGER_ENV } from "./run-manager.ts";
 import { askDirection } from "./run-prompt.ts";
 import { holdsCapacity, inputOutcome, waitForStop, type ManagerState, type RunState, type RunStop } from "./run-wait.ts";
 import type { WatcherState } from "./scheduler.ts";
-import { resolveFactoryTarget, stripTerminalControl, type ViewerReader } from "./status.ts";
+import { FactoryStatusNotFoundError, resolveFactoryTarget, stripTerminalControl, type ViewerReader } from "./status.ts";
 import { createViewerReader } from "./viewer/server.ts";
 
 /** Exit codes of `run` only. The others keep the daemon CLI's meanings. */
 const RUN_EXIT_CODES = { succeeded: 0, notSucceeded: 5, needsYou: 6, stillHeld: 7 } as const;
 
 const HELP = [
-	"Usage: pi-factory run <factory> [--file <path|->] [--reference <ref>] [--takeover] [--timeout <seconds>] [--json]",
+	"Usage: pi-factory run <factory|factory-file> [--file <brief-path|->] [--reference <ref>] [--yes] [--force] [--takeover] [--timeout <seconds>] [--json]",
+	"  <factory> is a saved name or ID, or a Factory file published as with apply without daemon enrollment.",
+	"  --yes (-y)  approve publication without a prompt; required for changes without a terminal",
+	"  --force     allow the file to replace manual tuning (still requires approval)",
 	"  --takeover  take over a factory left managed by a process that is gone; a live manager is never replaced",
-	"  Ctrl-C cancels the run and waits for it to settle; a second Ctrl-C releases the factory and exits at once.",
+	"  If the daemon manages this factory, join its queue without changing management.",
+	"  Ctrl-C cancels this input and waits for it to settle; a second Ctrl-C exits at once, releasing only private management.",
 ].join("\n");
 const MANAGER_READY_TIMEOUT_MS = 120_000;
 /** How long leaving at once waits for the private manager to release the factory. */
@@ -53,6 +58,8 @@ export interface RunCommandContext {
 	bootstrapPath: string;
 	/** Reads the brief from a file, or from standard input when no path or `-` is given. */
 	readBrief: (filePath: string | undefined) => Promise<string>;
+	/** Confirm and publish a Factory file through the private manager, leaving stdout for the run result. */
+	apply: (socketPath: string, path: string, options: { yes: boolean; force: boolean; abandon: AbortSignal }) => Promise<{ code: number; publication: unknown }>;
 	/** Confirm and send a response to the manager at `socketPath`, as `respond` does; returns its exit code. `abandon` closes a confirmation prompt. */
 	respond: (socketPath: string, factoryId: string, requestId: string, answers: Record<string, unknown>, abandon: AbortSignal) => Promise<number>;
 }
@@ -147,12 +154,40 @@ class Interrupted extends Error {
 
 const nothingStarted = () => new Interrupted("Interrupted before the input was accepted; nothing was started.", DAEMON_EXIT_CODES.error);
 
-interface PrivateManager {
+interface RunManager {
 	socketPath: string;
 	/** Send one control request; a refusal or a lost manager throws with the reason. */
 	request(request: Omit<DaemonRequest, "id">, timeoutMs?: number): Promise<unknown>;
 	assertAlive(): void;
+}
+
+interface PrivateManager extends RunManager {
 	stop(): Promise<void>;
+}
+
+function daemonManager(socketPath: string, managerPid: number, reference: string, signal: AbortSignal): RunManager {
+	return {
+		socketPath,
+		assertAlive() { /* Each request checks the connection. */ },
+		async request(request, timeoutMs = DEFAULT_RETRY_REQUEST_TIMEOUT_MS) {
+			let response;
+			try {
+				response = await sendDaemonRequest(socketPath, request.action === "ping" ? request : {
+					...request, answers: { ...request.answers, manager_pid: managerPid },
+				}, timeoutMs, signal);
+			} catch (error) {
+				throw new Error(`Lost contact with the Factory daemon while sending "${request.action}": ${errorMessage(error)}. Check status, or run the same brief with --reference ${stripTerminalControl(reference)}.`);
+			}
+			if (!response.ok) throw new Error(response.error);
+			if (request.action === "ping") {
+				const status = response.data as { manager_pid?: number; pid?: number } | undefined;
+				if ((status?.manager_pid ?? status?.pid) !== managerPid) {
+					throw new Error(`The selected Factory daemon changed. Check status or run the same brief with --reference ${stripTerminalControl(reference)}.`);
+				}
+			}
+			return response.data;
+		},
+	};
 }
 
 async function startPrivateManager(context: RunCommandContext, statePath: string, interrupts: Interrupts): Promise<PrivateManager> {
@@ -265,26 +300,27 @@ function isCancellation(value: unknown): value is { cancelled: "run" | "input" |
 }
 
 /**
- * Ask the private manager to cancel the input. Called on every poll after Ctrl-C and never waited for, so that a
+ * Ask the selected manager to cancel the input. Called on every poll after Ctrl-C and never waited for, so that a
  * second Ctrl-C is not held up. A refused request, such as while a launch is starting, is made again.
  */
-function createCancellation(manager: PrivateManager, factoryId: string, inputId: string, interrupts: Interrupts) {
+function createCancellation(manager: RunManager, factoryId: string, inputId: string, interrupts: Interrupts) {
 	let announced = false;
 	let pending = false;
-	let requested = false;
+	let cancelledKey: string | undefined;
 	let refusal: string | undefined;
 	return {
-		get requested() { return requested; },
-		request(restartPending: boolean): void {
+		get requested() { return cancelledKey !== undefined; },
+		request(restartPending: boolean, attemptId?: string): void {
+			const key = attemptId ?? "queued";
 			if (!announced) {
 				announced = true;
 				process.stderr.write(`Interrupted: cancelling input ${inputId} and waiting for it to settle. Press Ctrl-C again to exit at once.\n`);
 			}
-			if (pending || (requested && !restartPending)) return;
+			if (pending || (cancelledKey === key && !restartPending)) return;
 			pending = true;
 			manager.request({ action: "cancel_input", args: [factoryId, inputId] }).then(response => {
-				if (!isCancellation(response) || response.cancelled === "nothing" || requested) return;
-				requested = true;
+				if (!isCancellation(response) || response.cancelled === "nothing" || cancelledKey === key) return;
+				cancelledKey = key;
 				process.stderr.write(response.cancelled === "run"
 					? "Cancellation recorded; capacity stays held until the run settles. A run that cannot settle needs Operator clearance, which run never records.\n"
 					: "The input was discarded before a run of it was released.\n");
@@ -348,13 +384,15 @@ function exitCodeOf(result: RunResult, held: boolean): number {
 interface RunRequest {
 	target: string;
 	reference: string;
-	brief: string;
+	briefPath?: string;
 	takeover: boolean;
+	yes: boolean;
+	force: boolean;
 	timeoutSeconds?: number;
 }
 
 /** Ask at the terminal and send the answer; false leaves the request unanswered, also when a signal ends the question. */
-function answerAtTerminal(context: RunCommandContext, manager: PrivateManager, factoryId: string, interrupts: Interrupts, deadlineAt: number | undefined) {
+function answerAtTerminal(context: RunCommandContext, manager: RunManager, factoryId: string, interrupts: Interrupts, deadlineAt: number | undefined) {
 	const answer = async (request: DirectionRequestView): Promise<boolean> => {
 		const abandoned = new AbortController();
 		void interrupts.signalled.then(() => abandoned.abort());
@@ -378,9 +416,9 @@ function answerAtTerminal(context: RunCommandContext, manager: PrivateManager, f
 	return answer;
 }
 
-function managerState(manager: PrivateManager, factoryId: string, interrupts: Interrupts) {
+function managerState(manager: RunManager, factoryId: string, interrupts: Interrupts) {
 	return async (): Promise<ManagerState> => {
-		const ping = manager.request({ action: "ping" }) as Promise<{ watcher?: WatcherState; advance_errors?: DaemonAdvanceError[] }>;
+		const ping = manager.request({ action: "ping", args: [factoryId] }) as Promise<{ watcher?: WatcherState; advance_errors?: DaemonAdvanceError[] }>;
 		const status = await Promise.race([ping, interrupts.left.then(() => undefined)]);
 		return {
 			watcher: status?.watcher ?? { watching: true, busy: true, passes: 0 },
@@ -389,27 +427,77 @@ function managerState(manager: PrivateManager, factoryId: string, interrupts: In
 	};
 }
 
-async function runOneInput(context: RunCommandContext, { target, reference, brief, takeover, timeoutSeconds }: RunRequest): Promise<{ result: RunResult; held: boolean }> {
-	const deadline = timeoutSeconds === undefined ? undefined : { at: Date.now() + timeoutSeconds * 1000, seconds: timeoutSeconds };
+function resolveRunTarget(reader: ViewerReader, cwd: string, target: string): { factoryId: string } | { factoryFile: string } {
+	const path = resolve(cwd, target);
+	if (target.includes("/") || target === "." || target === "..") return { factoryFile: path };
+	try {
+		return resolveFactoryTarget(reader, target);
+	} catch (error) {
+		if (error instanceof FactoryStatusNotFoundError && existsSync(path)) return { factoryFile: path };
+		throw error;
+	}
+}
+
+function isApplyResult(value: unknown): value is ApplyResult {
+	return Boolean(value && typeof value === "object" && "version" in value && typeof value.version === "string"
+		&& "factory" in value && value.factory && typeof value.factory === "object"
+		&& "factory_id" in value.factory && typeof value.factory.factory_id === "string"
+		&& "action" in value && (value.action === "create" || value.action === "update" || value.action === "no-op"));
+}
+
+async function runOneInput(context: RunCommandContext, { target, reference, briefPath, takeover, yes, force, timeoutSeconds }: RunRequest): Promise<{ result: RunResult; held: boolean } | number> {
 	const statePath = resolveFactoryStatePath(context.env);
 	const reader = createViewerReader({ statePath, env: context.env });
-	const { factoryId } = resolveFactoryTarget(reader, target);
-	const inspect = () => reader.op({ action: "inspect", factory_id: factoryId });
-	const current = inspect();
-	if (current.factory.management === "managed") {
-		const daemon = await probeDaemon(resolveDaemonSocketPath(context.env));
-		if (daemon.running && current.manager_pid !== undefined && current.manager_pid === (daemon.manager_pid ?? daemon.pid)) {
-			throw new Error(`Cannot run factory "${current.factory.name}" (${factoryId}): the Factory daemon manages it. Submit with \`pi-factory submit ${factoryId}\`.`);
-		}
+	const resolved = resolveRunTarget(reader, context.cwd, target);
+	if ("factoryId" in resolved && (yes || force)) {
+		process.stderr.write(`--yes and --force are only for Factory file targets.\n${HELP}\n`);
+		return DAEMON_EXIT_CODES.usage;
 	}
-
+	const brief = await context.readBrief(briefPath);
+	const deadline = timeoutSeconds === undefined ? undefined : { at: Date.now() + timeoutSeconds * 1000, seconds: timeoutSeconds };
+	if ("factoryFile" in resolved) {
+		validateBrief(brief);
+		validateSubmissionReference(reference);
+	}
 	const interrupts = watchInterrupts();
 	try {
-		const manager = await startPrivateManager(context, statePath, interrupts);
+		const detached = new AbortController();
+		let sharedManager: RunManager | undefined;
+		if ("factoryId" in resolved && reader.op({ action: "inspect", factory_id: resolved.factoryId }).factory.management === "managed") {
+			const socketPath = resolveDaemonSocketPath(context.env);
+			const daemon = await probeDaemon(socketPath);
+			const { manager_pid: pid } = reader.op({ action: "inspect", factory_id: resolved.factoryId });
+			if (daemon.running && pid !== undefined && pid === (daemon.manager_pid ?? daemon.pid)) {
+				sharedManager = daemonManager(socketPath, pid, reference, detached.signal);
+				void interrupts.left.then(() => detached.abort());
+			}
+		}
+		if (interrupts.cancel || interrupts.leave) throw nothingStarted();
+		const viaDaemon = sharedManager !== undefined;
+		const privateManager = sharedManager ? undefined : await startPrivateManager(context, statePath, interrupts);
+		const manager = sharedManager ?? privateManager!;
 		try {
 			if (interrupts.cancel || interrupts.leave) throw nothingStarted();
-			const started = await manager.request({ action: "start_run", args: [factoryId, reference], answers: { brief, takeover } });
-			if (!isStartedRun(started)) throw new Error("The private manager did not return the accepted input.");
+			let factoryId: string;
+			let expectedVersion: string | undefined;
+			if ("factoryFile" in resolved) {
+				const abandoned = new AbortController();
+				void interrupts.signalled.then(() => abandoned.abort());
+				const { code, publication } = await context.apply(manager.socketPath, resolved.factoryFile, { yes, force, abandon: abandoned.signal });
+				if (code !== DAEMON_EXIT_CODES.ok) return code;
+				if (!isApplyResult(publication)) throw new Error("The private manager did not return a Factory publication receipt.");
+				factoryId = publication.factory.factory_id;
+				expectedVersion = publication.version;
+				if (publication.action !== "no-op") process.stderr.write(`Published factory ${factoryId} at ${expectedVersion}.\n`);
+				if (interrupts.cancel || interrupts.leave) throw nothingStarted();
+			} else {
+				factoryId = resolved.factoryId;
+			}
+			const admission = manager.request({ action: viaDaemon ? "submit_run" : "start_run", args: [factoryId, reference], answers: { brief, takeover, ...(expectedVersion === undefined ? {} : { expected_version: expectedVersion }) } });
+			const started = viaDaemon ? await Promise.race([admission, interrupts.left.then(() => undefined)]) : await admission;
+			if (!isStartedRun(started)) throw new Error(viaDaemon
+				? `No admission receipt from the Factory daemon. Check status or run the same brief with --reference ${stripTerminalControl(reference)}.`
+				: "The private manager did not return the accepted input.");
 			const cancellation = createCancellation(manager, factoryId, started.input_id, interrupts);
 			let stop: RunStop | undefined;
 			let released = false;
@@ -425,17 +513,27 @@ async function runOneInput(context: RunCommandContext, { target, reference, brie
 					manager: managerState(manager, factoryId, interrupts),
 					signals: interrupts,
 					requestCancel: cancellation.request,
+					viaDaemon,
+					...(viaDaemon ? { onReleased: (taskId: string, attemptId: string) => {
+						let notice = `Released run ${taskId}.`;
+						try {
+							const receipt = reader.op({ action: "receipt", factory_id: factoryId, input_id: started.input_id });
+							const restart = receipt.runs?.find(run => run.attempt_id === attemptId)?.restart;
+							if (restart) notice = `Released restart ${restart.restart_seq}/${restart.max_restarts} as run ${taskId} (trigger: ${restart.trigger}; ${restart.reason}).`;
+						} catch { /* The release is already known; the extra receipt detail is advisory. */ }
+						process.stderr.write(`${stripTerminalControl(notice)}\n`);
+					} } : {}),
 					...(terminal ? { answer: answerAtTerminal(context, manager, factoryId, interrupts, deadline?.at) } : {}),
 				});
-				if (stop) {
+				if (stop && privateManager) {
 					const over = stop.state === "finished" ? "The input is final" : "The wait is over";
 					void interrupts.signalled.then(() => {
 						if (!interrupts.leave) process.stderr.write(`${over}; releasing the factory. Press Ctrl-C again to exit at once.\n`);
 					});
 				}
 			} finally {
-				try {
-					if (!await releaseFactory(manager, factoryId, interrupts) && stop?.state === "finished") {
+				if (privateManager) try {
+					if (!await releaseFactory(privateManager, factoryId, interrupts) && stop?.state === "finished") {
 						process.stderr.write("Released the factory without waiting for the ended run's terminals to close.\n");
 					}
 					released = true;
@@ -445,7 +543,7 @@ async function runOneInput(context: RunCommandContext, { target, reference, brie
 			}
 			const cancelled = cancellation.requested ? "recorded" : interrupts.cancel ? "unconfirmed" : "none";
 			if (!stop) {
-				const behind = describeLeftBehind(reader, factoryId, started, { released, cancellation: cancelled });
+				const behind = describeLeftBehind(reader, factoryId, started, { released, viaDaemon, cancellation: cancelled });
 				let result: RunResult | undefined;
 				try {
 					result = buildResult(inspectFactory(reader, factoryId), started.input_id, { state: "interrupted", reason: behind.reason, nextSteps: behind.nextSteps });
@@ -456,7 +554,8 @@ async function runOneInput(context: RunCommandContext, { target, reference, brie
 			const view = inspectFactory(reader, factoryId);
 			return { result: buildResult(view, started.input_id, stop), held: holdsCapacity(view, started.input_id) };
 		} finally {
-			await manager.stop();
+			detached.abort();
+			await privateManager?.stop();
 		}
 	} finally {
 		interrupts.dispose();
@@ -466,8 +565,8 @@ async function runOneInput(context: RunCommandContext, { target, reference, brie
 const CANCELLATION = { recorded: "Its cancellation is recorded.", unconfirmed: "Its cancellation was not confirmed.", none: "It was not cancelled." } as const;
 
 /** What leaving at once leaves running, and how to pick it up again. */
-function describeLeftBehind(reader: ViewerReader, factoryId: string, started: StartedRun, facts: { released: boolean; cancellation: keyof typeof CANCELLATION }): { message: string; reason: string; nextSteps: string[] } {
-	const rerun = `run the same brief with --reference ${stripTerminalControl(started.reference)}${facts.released ? "" : " --takeover"}`;
+function describeLeftBehind(reader: ViewerReader, factoryId: string, started: StartedRun, facts: { released: boolean; viaDaemon: boolean; cancellation: keyof typeof CANCELLATION }): { message: string; reason: string; nextSteps: string[] } {
+	const rerun = `run the same brief with --reference ${stripTerminalControl(started.reference)}${facts.released || facts.viaDaemon ? "" : " --takeover"}`;
 	let state = `Input ${started.input_id} is not final; check \`pi-factory status ${factoryId}\`.`;
 	let next = `To wait for it again, ${rerun}.`;
 	try {
@@ -480,11 +579,11 @@ function describeLeftBehind(reader: ViewerReader, factoryId: string, started: St
 			// A launch that failed or was still starting: no node of it may work, so waiting alone can last for ever.
 			state = `The launch of run ${hold.task_id} was not released, so no node of input ${started.input_id} is working; capacity stays held.`;
 			// A rerun would only report the failed launch again, so both ways on need another manager.
-			next = `Unless an automatic Restart relaunches it, it has to be retried or discarded. With a Factory daemon running (\`pi-factory serve\`), run \`pi-factory add ${factoryId}\`, then \`pi-factory retry ${factoryId} ${hold.input_id} ${hold.attempt_id}\` or \`pi-factory discard ${factoryId} ${hold.input_id}\`.`;
+			next = `Unless an automatic Restart relaunches it, it has to be retried or discarded. ${facts.viaDaemon ? "Run" : `With a Factory daemon running (\`pi-factory serve\`), run \`pi-factory add ${factoryId}\`, then`} \`pi-factory retry ${factoryId} ${hold.input_id} ${hold.attempt_id}\` or \`pi-factory discard ${factoryId} ${hold.input_id}\`.`;
 		}
 	} catch { /* the general lines stand */ }
 	const said = [
-		facts.released ? "Interrupted: released the factory and left without a result." : "Interrupted: left without releasing the factory.",
+		facts.viaDaemon ? "Interrupted: stopped waiting without changing daemon management." : facts.released ? "Interrupted: released the factory and left without a result." : "Interrupted: left without releasing the factory.",
 		state,
 		CANCELLATION[facts.cancellation],
 	];
@@ -501,6 +600,8 @@ export async function runRunCommand(args: string[], context: RunCommandContext):
 				file: { type: "string", short: "f" },
 				reference: { type: "string" },
 				takeover: { type: "boolean" },
+				yes: { type: "boolean", short: "y" },
+				force: { type: "boolean" },
 				timeout: { type: "string" },
 				json: { type: "boolean" },
 			},
@@ -530,11 +631,12 @@ export async function runRunCommand(args: string[], context: RunCommandContext):
 		return DAEMON_EXIT_CODES.error;
 	}
 	const reference = values.reference ?? `run-${randomUUID()}`;
-	const brief = await context.readBrief(values.file);
 	let result: RunResult;
 	let held: boolean;
 	try {
-		({ result, held } = await runOneInput(context, { target, reference, brief, takeover: values.takeover === true, timeoutSeconds }));
+		const outcome = await runOneInput(context, { target, reference, briefPath: values.file, takeover: values.takeover === true, yes: values.yes === true, force: values.force === true, timeoutSeconds });
+		if (typeof outcome === "number") return outcome;
+		({ result, held } = outcome);
 	} catch (error) {
 		if (!(error instanceof Interrupted)) throw error;
 		process.stderr.write(`${error.message}\n`);
