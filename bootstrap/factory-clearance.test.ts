@@ -11,6 +11,8 @@ import { buildInputRow } from "./factory-records.ts";
 import { BootstrapService, type ExecResult, type GenerateRequest } from "./lifecycle.ts";
 import { executionState, stopExecution } from "./node-runner-scope.ts";
 import { observeLocalExecution } from "./observation.ts";
+import { ownershipPath, ownershipRecord, parseOwnershipRecord } from "./ownership.ts";
+import { handoffClaimPath } from "./handoff.ts";
 import { prepareDirectLaunch } from "./planning.ts";
 import { atomicJson, commandProcessGroupPath, delay, dispositionPath, dispositionRecord, expectationFor, parseCommandProcessGroupRecord, parseDisposition, parseWorkerReady, processAlive, readJson, readyPath, resultPath, type BootstrapManifest } from "./session-store.ts";
 import { commandFromConfig, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
@@ -937,4 +939,145 @@ test("observeLocalExecution re-checks delegate handle absence before returning e
 		},
 	});
 	assert.deepEqual(afterSymlinkRace, [{ label: entry.instance_id, state: "unknown" }]);
+});
+
+test("unstarted dependent needs_attention releases ownership on timeout and allows clearance even when stale admitted ownership exists", async t => {
+	// Part A: worker.ts releases eagerly admitted ownership when an unstarted dependent times out to needs_attention.
+	{
+		t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000_000 });
+		const f = serviceFixture(t, ["reviewer", "merger"]);
+		const open = () => factoryOperations(join(f.root, "factories.sqlite"), f.service, { coordinationPath: join(f.root, "coord.sqlite") });
+		const factory = open()({
+			action: "publish",
+			name: "unstarted-timeout-release",
+			draft: {
+				topology: "graph",
+				task: "Timeout releases ownership",
+				project_cwd: f.cwd,
+				agents: [
+					{ node_id: "review", persona: "reviewer", sub_task: "Review" },
+					{ node_id: "merge", persona: "merger", depends_on: ["review"], write_paths: ["src/**"], sub_task: "Merge" },
+				] as any,
+			},
+			sessionModel: { provider: "test-provider", id: "test-model", thinkingLevel: "medium" },
+		});
+		const authority = createManagerAuthority({ pi_session_id: "manager", pi_session_file: join(f.root, "manager.jsonl") });
+		open()({ action: "resume", factory_id: factory.factory_id, authority });
+		open()({ action: "submit", factory_id: factory.factory_id, reference: "first", brief: "Brief", authority });
+		const run = await open()({ action: "launch", factory_id: factory.factory_id, authority });
+		const dir = join(f.cwd, ".pi", "agent-sessions", run.task_id);
+		const mergeCfg = readdirSync(dir).find(name => name.endsWith(".config.json") && name.includes("merge"))!;
+		const mergeWorker = workerFromConfig(t, join(dir, mergeCfg), { model: { provider: "test-provider", id: "test-model" } });
+		await mergeWorker.start();
+		const mergeEntry = f.service.status(run.task_id, f.cwd).manifest.pane_manifest.find(e => e.node_id === "merge")!;
+		assert.equal(parseOwnershipRecord(readJson(ownershipPath(dir, mergeEntry.instance_id)), {
+			run_id: run.task_id,
+			node_id: mergeEntry.node_id,
+			persona_name: mergeEntry.persona_name,
+			attempt_id: mergeEntry.attempt_id,
+			instance_id: mergeEntry.instance_id,
+		}).state, "admitted");
+		t.mock.timers.tick(305_000);
+		assert.equal(parseOwnershipRecord(readJson(ownershipPath(dir, mergeEntry.instance_id)), {
+			run_id: run.task_id,
+			node_id: mergeEntry.node_id,
+			persona_name: mergeEntry.persona_name,
+			attempt_id: mergeEntry.attempt_id,
+			instance_id: mergeEntry.instance_id,
+		}).state, "released");
+	}
+
+	// Part B: already-wedged run on disk (exited unstarted dependent with needs_attention + admitted ownership) is clearable;
+	// a dependent that DID accept a handoff claim stays refused.
+	{
+		const f = serviceFixture(t, ["reviewer", "merger"]);
+		const open = () => factoryOperations(join(f.root, "factories.sqlite"), f.service, { coordinationPath: join(f.root, "coord.sqlite") });
+		const factory = open()({
+			action: "publish",
+			name: "wedged-unstarted-clear",
+			draft: {
+				topology: "graph",
+				task: "Wedged unstarted clear",
+				project_cwd: f.cwd,
+				agents: [
+					{ node_id: "review", persona: "reviewer", sub_task: "Review" },
+					{ node_id: "merge", persona: "merger", depends_on: ["review"], write_paths: ["src/**"], sub_task: "Merge" },
+				] as any,
+			},
+			sessionModel: { provider: "test-provider", id: "test-model", thinkingLevel: "medium" },
+		});
+		const authority = createManagerAuthority({ pi_session_id: "manager", pi_session_file: join(f.root, "manager.jsonl") });
+		open()({ action: "resume", factory_id: factory.factory_id, authority });
+		open()({ action: "submit", factory_id: factory.factory_id, reference: "first", brief: "Brief", authority });
+		const run = await open()({ action: "launch", factory_id: factory.factory_id, authority });
+		const dir = join(f.cwd, ".pi", "agent-sessions", run.task_id);
+		const manifest = f.service.status(run.task_id, f.cwd).manifest;
+		const reviewEntry = manifest.pane_manifest.find(e => e.node_id === "review")!;
+		const mergeEntry = manifest.pane_manifest.find(e => e.node_id === "merge")!;
+		const reviewWorker = workerFromConfig(t, join(dir, `${reviewEntry.instance_id}.config.json`), { model: { provider: "test-provider", id: "test-model" } });
+		await reviewWorker.start();
+		await reviewWorker.beforeStart();
+		await reviewWorker.complete({ status: "failure", summary: "You've hit your 5-hour limit", detail: "rate limit" });
+
+		// Simulate an exited merge worker that left needs_attention + admitted ownership without claiming a handoff.
+		const nowIso = new Date().toISOString();
+		atomicJson(readyPath(dir, mergeEntry.instance_id), {
+			version: 1,
+			task_id: run.task_id,
+			token: manifest.token,
+			node_id: mergeEntry.node_id,
+			persona_name: mergeEntry.persona_name,
+			instance_id: mergeEntry.instance_id,
+			attempt_id: mergeEntry.attempt_id,
+			session_id: "merge-session",
+			pid: 2147483646,
+			ready_at: nowIso,
+		});
+		atomicJson(
+			dispositionPath(dir, mergeEntry.instance_id),
+			dispositionRecord(
+				{ task_id: run.task_id, node_id: mergeEntry.node_id, persona_name: mergeEntry.persona_name, attempt_id: mergeEntry.attempt_id, instance_id: mergeEntry.instance_id },
+				"needs_attention",
+				`No predecessor progress or handoff from ${reviewEntry.instance_id} for 300000ms`,
+				[],
+				nowIso,
+			),
+		);
+		atomicJson(
+			ownershipPath(dir, mergeEntry.instance_id),
+			ownershipRecord({
+				identity: { run_id: run.task_id, node_id: mergeEntry.node_id, persona_name: mergeEntry.persona_name, attempt_id: mergeEntry.attempt_id, instance_id: mergeEntry.instance_id },
+				state: "admitted",
+				write_paths: ["src/**"],
+				read_paths: [],
+				waiting_for: [],
+				startup_seen: false,
+				admitted_at: nowIso,
+				updated_at: nowIso,
+			}),
+		);
+
+		// Safety negative check: if a handoff claim IS present, admitted ownership MUST still refuse clearance.
+		const claimFile = handoffClaimPath(dir, mergeEntry.instance_id, reviewEntry.instance_id);
+		atomicJson(claimFile, { version: 1, state: "accepted", run_id: run.task_id });
+		const claimedView = open()({ action: "inspect", factory_id: factory.factory_id });
+		assert.equal(claimedView.attempts[0].clearance_eligibility?.eligible, false);
+		assert.match(claimedView.attempts[0].clearance_eligibility!.resume_risk.join(";"), /still holds write ownership \(admitted\)/);
+		rmSync(claimFile);
+
+		// Without a handoff claim and with exited process, clear succeeds.
+		const unstartedView = open()({ action: "inspect", factory_id: factory.factory_id });
+		assert.equal(unstartedView.attempts[0].clearance_eligibility?.eligible, true, unstartedView.attempts[0].clearance_eligibility?.reason);
+		const clearReq = {
+			action: "clear_hold" as const,
+			factory_id: factory.factory_id,
+			input_id: run.input_id,
+			attempt_id: run.attempt_id,
+			task_id: run.task_id,
+			authority,
+			confirm: async () => good,
+		};
+		assert.equal((await open()(clearReq)).cleared, true);
+		assert.equal(open()({ action: "inspect", factory_id: factory.factory_id }).capacity.factory_slot, "free");
+	}
 });

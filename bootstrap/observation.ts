@@ -35,7 +35,7 @@ import { localExecutionRisks, observeSettlement, type LocalExecutionObservation,
 import { executionState } from "./node-runner-scope.ts";
 import {
 	currentAttempt, describeHandoff, uncertainEscalationReason, uncertainNodeSuccessionReason, handoffClaimPath, handoffId, handoffOfferPath,
-	inputDigest, isLegacyClaim, parseHandoffClaim, reviewDeliveryClaimed, type HandoffView,
+	hasAnyHandoffClaim, inputDigest, isLegacyClaim, parseHandoffClaim, reviewDeliveryClaimed, type HandoffView,
 } from "./handoff.ts";
 import { isLaunchOwnerAlive, readNodeSuccessions, successionOutcomeKey, successionRootInstances, successorExitedWithoutOutcome, type SuccessionRecord } from "./succession-store.ts";
 import { assessRiskLane, laneAfterPath, laneRecordError, type RiskLaneAssessment } from "./lanes.ts";
@@ -4529,7 +4529,12 @@ export function observeLocalExecution(
 						safeEmpty = false;
 					}
 				}
-				observations.push({ label: current ?? entry.node_id, state: safeEmpty ? "empty" : "unknown" });
+				const pendingStart = !safeEmpty && Boolean(current && !terminalRecorded && runnerState === "alive");
+				observations.push({
+					label: current ?? entry.node_id,
+					state: safeEmpty ? "empty" : "unknown",
+					...(pendingStart ? { pending_start: true as const } : {}),
+				});
 			}
 		} else if (!agent && (!current || !keys.includes(current))) {
 			observations.push({ label: current ?? entry.node_id, state: "unknown" });
@@ -4775,6 +4780,34 @@ function observeLadderSettlementAgents(
 	return { extras, clearableOwnershipRoots };
 }
 
+/**
+ * True when a dependent node recorded `needs_attention` before ever accepting a handoff or executing,
+ * has no live worker or surviving detach, and has a readable (non-corrupt) ownership record if present.
+ */
+export function isUnstartedNeedsAttentionDependent(
+	manifest: BootstrapManifest,
+	entry: AgentLaunch,
+	key: string,
+	disposition: Disposition | undefined,
+): boolean {
+	if (manifest.session_dir_removed || manifest.version === 1) return false;
+	if (!disposition || disposition.state !== "needs_attention") return false;
+	if (inboundEdgesOf(entry).length === 0) return false;
+	if (entry.model_ladder?.length || reviewLoopFor(manifest.review_plan, entry.instance_id)) return false;
+	if (pathEntryExists(resultPath(manifest.session_dir, key))) return false;
+	if (hasAnyHandoffClaim(manifest.session_dir, entry, key)) return false;
+	if (detachedWithoutOutcome(manifest.session_dir, entry)) return false;
+	const ownFile = ownershipPath(manifest.session_dir, entry.instance_id);
+	if (pathEntryExists(ownFile)) {
+		try {
+			parseOwnershipRecord(readJson<unknown>(ownFile), expectationFor(manifest, entry));
+		} catch {
+			return false;
+		}
+	}
+	return true;
+}
+
 /** Read-only settlement observations for a run; never resumes, repairs or cleans up. */
 export function settlementObservations(deps: ObservationDeps, taskId: string, cwd?: string): SettlementObservations {
 	let st: RunStatus;
@@ -4792,6 +4825,26 @@ export function settlementObservations(deps: ObservationDeps, taskId: string, cw
 	}
 	const cancel = st.manifest.session_dir_removed ? { error: "run session evidence is no longer present" } : readRunCancelRecordSafe(st.manifest.session_dir, taskId);
 	const { extras: ladderExtras, clearableOwnershipRoots } = observeLadderSettlementAgents(st.manifest);
+	const isClearableUnstartedAttention = (agent: AgentState): boolean => {
+		if (agent.ownership_status !== "admitted") return false;
+		if (agent.execution !== "needs_attention" && !(agent.execution === "blocked" && agent.process_state === "exited")) return false;
+		if (agent.result_status || agent.process_state === "alive" || agent.recent_working_heartbeat) return false;
+		const entry = st.manifest.pane_manifest.find(e => e.instance_id === agent.instance_id);
+		if (!entry) return false;
+		const key = st.manifest.review_plan ? (agent.attempt_id || entry.instance_id) : entry.instance_id;
+		const dispFile = dispositionPath(st.manifest.session_dir, key);
+		if (!pathEntryExists(dispFile)) return false;
+		let disp: Disposition;
+		try {
+			disp = parseDisposition(readJson<unknown>(dispFile), {
+				...expectationFor(st.manifest, entry),
+				...(st.manifest.review_plan ? { attempt_id: key } : {}),
+			});
+		} catch {
+			return false;
+		}
+		return isUnstartedNeedsAttentionDependent(st.manifest, entry, key, disp);
+	};
 	return observeSettlement({
 		localExecution: observeLocalExecution(st.manifest, st),
 		manifestStatus: st.manifest.status,
@@ -4802,7 +4855,9 @@ export function settlementObservations(deps: ObservationDeps, taskId: string, cw
 				...agent,
 				...(clearableOwnershipRoots.has(agent.instance_id) && agent.ownership_status === "admitted"
 					? { ownership_status: undefined, process_state: "unknown" as const }
-					: {}),
+					: isClearableUnstartedAttention(agent)
+						? { ownership_status: undefined }
+						: {}),
 				detached_without_outcome: !st.manifest.session_dir_removed && !agent.result_status && detachedWithoutOutcome(st.manifest.session_dir, agent),
 			})),
 			...ladderExtras,

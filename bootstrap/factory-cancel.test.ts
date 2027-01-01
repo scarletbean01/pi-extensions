@@ -3,6 +3,9 @@ import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { createManagerAuthority, factoryOperations, revokeManagerAuthority } from "../factory/operations.ts";
+import { handoffClaimPath } from "./handoff.ts";
+import { ownershipPath, ownershipRecord, parseOwnershipRecord } from "./ownership.ts";
+import { atomicJson, dispositionPath, dispositionRecord, parseDisposition, readJson, readyPath } from "./session-store.ts";
 import { notification, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
 
 async function fixture(t: test.TestContext, agents: unknown[] = [{ node_id: "build", persona: "builder", sub_task: "Fixture only" }], personas = ["builder"]) {
@@ -437,5 +440,159 @@ test("a settled-looking run whose input record contradicts it reads unknown, nev
 	db.close();
 	const view = inspect(f);
 	assert.equal(view.attempts[0].settlement?.execution_settlement.state, "unknown");
+	assert.equal((await settle(f)).settled, false);
+});
+
+test("wedged unstarted needs_attention dependent after failed review loop settles cleanly and unblocks queued work", async t => {
+	const f = await fixture(
+		t,
+		[
+			{ node_id: "build", persona: "builder", sub_task: "Build" },
+			{ node_id: "review", persona: "reviewer", depends_on: ["build"], sub_task: "Review", decision: { on_reject: "build", max_revisions: 2 } },
+			{ node_id: "merge", persona: "merger", depends_on: ["review"], write_paths: ["src/**"], sub_task: "Merge" },
+		],
+		["builder", "reviewer", "merger"],
+	);
+	f.open()({ action: "submit", factory_id: f.factory.factory_id, reference: "queued-next", brief: "Next brief", authority: f.authority });
+	const dir = join(f.cwd, ".pi", "agent-sessions", f.run.task_id);
+	const manifest = f.service.status(f.run.task_id, f.cwd).manifest;
+	const buildEntry = manifest.pane_manifest.find(e => e.node_id === "build")!;
+	const reviewEntry = manifest.pane_manifest.find(e => e.node_id === "review")!;
+	const mergeEntry = manifest.pane_manifest.find(e => e.node_id === "merge")!;
+
+	// Complete build and fail review (simulating rate limit on review).
+	const buildWorker = workerFromConfig(t, join(dir, `${buildEntry.instance_id}.config.json`), { model: { provider: "test-provider", id: "test-model" } });
+	await buildWorker.start();
+	await buildWorker.beforeStart();
+	await buildWorker.complete({ status: "success", summary: "Built", detail: "ok" });
+
+	const reviewWorker = workerFromConfig(t, join(dir, `${reviewEntry.instance_id}.config.json`), { model: { provider: "test-provider", id: "test-model" } });
+	await reviewWorker.start();
+	await reviewWorker.beforeStart(notification(buildWorker, reviewWorker));
+	await reviewWorker.complete({ status: "failure", summary: "You've hit your 5-hour limit", detail: "rate limit" });
+
+	// Simulate exited unstarted merge node wedged in needs_attention + admitted ownership.
+	const nowIso = new Date().toISOString();
+	const mergeKey = `${mergeEntry.instance_id}.1`;
+	atomicJson(readyPath(dir, mergeEntry.instance_id), {
+		version: 1,
+		task_id: f.run.task_id,
+		token: manifest.token,
+		node_id: mergeEntry.node_id,
+		persona_name: mergeEntry.persona_name,
+		instance_id: mergeEntry.instance_id,
+		attempt_id: mergeEntry.attempt_id,
+		session_id: "merge-session",
+		pid: 2147483646,
+		ready_at: nowIso,
+	});
+	atomicJson(
+		dispositionPath(dir, mergeKey),
+		dispositionRecord(
+			{ task_id: f.run.task_id, node_id: mergeEntry.node_id, persona_name: mergeEntry.persona_name, attempt_id: mergeKey, instance_id: mergeEntry.instance_id },
+			"needs_attention",
+			`No predecessor progress or handoff from ${reviewEntry.instance_id} for 300000ms`,
+			[],
+			nowIso,
+		),
+	);
+	atomicJson(
+		ownershipPath(dir, mergeEntry.instance_id),
+		ownershipRecord({
+			identity: { run_id: f.run.task_id, node_id: mergeEntry.node_id, persona_name: mergeEntry.persona_name, attempt_id: mergeEntry.attempt_id, instance_id: mergeEntry.instance_id },
+			state: "admitted",
+			write_paths: ["src/**"],
+			read_paths: [],
+			waiting_for: [],
+			startup_seen: false,
+			admitted_at: nowIso,
+			updated_at: nowIso,
+		}),
+	);
+
+	// Since review failed and exited unstarted merge timed out without claiming a handoff, settlement succeeds and frees capacity.
+	const view = inspect(f);
+	assert.deepEqual(view.attempts[0].settlement?.resume_risk, []);
+	assert.equal(view.attempts[0].settlement?.execution_settlement.state, "settled");
+	assert.equal((await settle(f)).settled, true);
+	const after = inspect(f);
+	assert.equal(after.capacity.factory_slot, "free");
+	assert.equal(after.capacity.checkout_slot, "free");
+	assert.equal(after.head_status.eligible, true);
+	assert.equal(after.head_status.reference, "queued-next");
+});
+
+test("cancelling a dependent whose handoff was already claimed before needs_attention preserves needs_attention and ownership", async t => {
+	const f = await fixture(
+		t,
+		[
+			{ node_id: "build", persona: "builder", sub_task: "Build" },
+			{ node_id: "merge", persona: "merger", depends_on: ["build"], write_paths: ["src/**"], sub_task: "Merge" },
+		],
+		["builder", "merger"],
+	);
+	const dir = join(f.cwd, ".pi", "agent-sessions", f.run.task_id);
+	const manifest = f.service.status(f.run.task_id, f.cwd).manifest;
+	const buildEntry = manifest.pane_manifest.find(e => e.node_id === "build")!;
+	const mergeEntry = manifest.pane_manifest.find(e => e.node_id === "merge")!;
+
+	const buildWorker = workerFromConfig(t, join(dir, `${buildEntry.instance_id}.config.json`), { model: { provider: "test-provider", id: "test-model" } });
+	await buildWorker.start();
+	await buildWorker.beforeStart();
+	await buildWorker.complete({ status: "success", summary: "Built", detail: "ok" });
+
+	const nowIso = new Date().toISOString();
+	atomicJson(readyPath(dir, mergeEntry.instance_id), {
+		version: 1,
+		task_id: f.run.task_id,
+		token: manifest.token,
+		node_id: mergeEntry.node_id,
+		persona_name: mergeEntry.persona_name,
+		instance_id: mergeEntry.instance_id,
+		attempt_id: mergeEntry.attempt_id,
+		session_id: "merge-session",
+		pid: 2147483646,
+		ready_at: nowIso,
+	});
+	atomicJson(handoffClaimPath(dir, mergeEntry.instance_id, buildEntry.instance_id), { version: 1, state: "accepted", run_id: f.run.task_id });
+	atomicJson(
+		dispositionPath(dir, mergeEntry.instance_id),
+		dispositionRecord(
+			{ task_id: f.run.task_id, node_id: mergeEntry.node_id, persona_name: mergeEntry.persona_name, attempt_id: mergeEntry.attempt_id, instance_id: mergeEntry.instance_id },
+			"needs_attention",
+			"Worker restarted after accepting handoff",
+			[],
+			nowIso,
+		),
+	);
+	atomicJson(
+		ownershipPath(dir, mergeEntry.instance_id),
+		ownershipRecord({
+			identity: { run_id: f.run.task_id, node_id: mergeEntry.node_id, persona_name: mergeEntry.persona_name, attempt_id: mergeEntry.attempt_id, instance_id: mergeEntry.instance_id },
+			state: "admitted",
+			write_paths: ["src/**"],
+			read_paths: [],
+			waiting_for: [],
+			startup_seen: false,
+			admitted_at: nowIso,
+			updated_at: nowIso,
+		}),
+	);
+
+	await confirmedCancel(f);
+	assert.equal(parseDisposition(readJson(dispositionPath(dir, mergeEntry.instance_id)), {
+		run_id: f.run.task_id,
+		node_id: mergeEntry.node_id,
+		persona_name: mergeEntry.persona_name,
+		instance_id: mergeEntry.instance_id,
+		attempt_id: mergeEntry.attempt_id,
+	}).state, "needs_attention");
+	assert.equal(parseOwnershipRecord(readJson(ownershipPath(dir, mergeEntry.instance_id)), {
+		run_id: f.run.task_id,
+		node_id: mergeEntry.node_id,
+		persona_name: mergeEntry.persona_name,
+		attempt_id: mergeEntry.attempt_id,
+		instance_id: mergeEntry.instance_id,
+	}).state, "admitted");
 	assert.equal((await settle(f)).settled, false);
 });
