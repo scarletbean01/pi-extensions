@@ -46,7 +46,7 @@ const GROUPS: readonly { title: string; commands: readonly CommandHelp[] }[] = [
 				details: [
 					"Runs one brief, waits for the input to become final (through automatic restarts) and exits with the outcome. If the daemon already manages the factory, `run` submits through the daemon and leaves management unchanged. Otherwise it starts a private manager for this one factory and releases it afterwards; it needs pi, a reachable Host backend and a trusted working directory, but not `pi-factory serve`.",
 					"Pass a Factory file (use `./` or an absolute path to disambiguate) to publish it into the persistent store as `apply` does before running the brief. A new or changed definition asks for confirmation (or needs --yes without a terminal) and is not enrolled in the daemon. An unchanged file publishes nothing and asks nothing.",
-					"Refuses, without changing the factory, when the factory is stopped, managed by a live Pi session or another process, has other queued inputs (on the private path), or its capacity or checkout is held.",
+					"Refuses to admit the brief when the factory is stopped, managed by a live Pi session or another process, has other queued inputs (on the private path), or its capacity or checkout is held. A Factory file definition already approved and published stays published.",
 					"Progress goes to stderr and one result to stdout. In a terminal, `run` asks you to answer a pending Direction request; pass the brief with --file so that stdin stays free for that.",
 					"Ctrl-C cancels the input and waits for it to settle. A second Ctrl-C leaves at once: nodes already started keep running. Run the same brief with the same --reference to wait for that input again.",
 				],
