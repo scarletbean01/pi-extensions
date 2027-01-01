@@ -753,7 +753,7 @@ function formatDaemonReadyMessage(pid: number, socketPath: string): string {
 }
 
 /** The wrapped Pi that manages factories, for `serve` and for the private manager of `run`. */
-export function spawnManagerPi(options: { bootstrapPath: string; cwd: string; env: NodeJS.ProcessEnv }): ChildProcessWithoutNullStreams {
+export function spawnManagerPi(options: { bootstrapPath: string; cwd: string; env: NodeJS.ProcessEnv; detached?: boolean }): ChildProcessWithoutNullStreams {
 	return spawn("pi", [
 		"--no-extensions",
 		"--no-skills",
@@ -768,6 +768,7 @@ export function spawnManagerPi(options: { bootstrapPath: string; cwd: string; en
 		cwd: options.cwd,
 		env: options.env,
 		stdio: ["pipe", "pipe", "pipe"],
+		detached: options.detached,
 	});
 }
 

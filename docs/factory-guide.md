@@ -65,12 +65,19 @@ Progress goes to stderr and one result to stdout: the outcome in **Run outcome**
 | --- | --- |
 | `0` | The input is final and its run succeeded. |
 | `5` | The input is final but its run did not succeed. |
-| `1` | Refused or failed; the reason is on stderr. |
+| `7` | Interrupted before the input was final; stderr says what is still running. No result is printed. |
+| `1` | Refused, failed, or interrupted before the input was accepted; the reason is on stderr. |
 | `2` | Usage error. |
 
-`run` refuses, without changing the factory, when the factory is stopped (it does not clear the stop fence), its capacity or its checkout is held, other inputs are queued, or it already has a manager: the daemon (use `submit`), a Pi session, another `run`, or a record left by a process that is gone. It does not take over such a record; with the daemon running, release it with `pi-factory add <factory>` then `pi-factory remove <factory>`. A factory last managed from Pi is in that state after the session closes.
+`run` refuses, without changing the factory, when the factory is stopped (it does not clear the stop fence), its capacity or its checkout is held, other inputs are queued, or it already has a manager: the daemon (use `submit`), a Pi session, another `run`, or a record left by a process that is gone. Capacity held by a run of the input that `--reference` names does not count, so that `run` can pick up its own work.
 
-Two limits apply for now. `run` does not yet return for a run that needs a person or a launch that cannot start: it keeps waiting, and the cause is in its progress or in `pi-factory status <factory>`. Interrupting or killing it stops the private manager without releasing the factory; nodes already started keep running, and the factory is then recorded as managed by a process that is gone.
+A factory left managed by a process that is gone is taken over only with `--takeover`; without it `run` refuses and names the flag. A factory last managed from Pi is in that state after the session closes. A live manager is never replaced, with or without the flag, and the stop fence is kept.
+
+**Stopping a run.** The first Ctrl-C cancels the input: a released run is cancelled as `cancel` does (no Restart follows), and an input with no released run is discarded. `run` then waits for settlement, releases the factory and prints the result, with exit `5` unless the run had already succeeded. A second Ctrl-C releases the factory and exits `7` at once, saying what is still running. SIGTERM and SIGHUP do the same as the second Ctrl-C without cancelling. Nodes already started keep running and capacity stays held; run the same brief with the same `--reference` to wait for that input again. A run that cannot settle needs Operator clearance, which `run` never records.
+
+**After a hard kill** (SIGKILL, power loss) nothing is released. Run the same brief with the same `--reference` and `--takeover`: it reaches the same input and does not create a second one. Without `--reference`, use the one `run` printed when it accepted the input.
+
+One limit applies for now: `run` does not yet return for a run that needs a person or a launch that cannot start. It keeps waiting, and the cause is in its progress or in `pi-factory status <factory>`; Ctrl-C ends it as above.
 
 ### Run in the foreground instead
 
@@ -96,7 +103,7 @@ Run `./pi-factory serve` (or `pi-factory serve` if installed). It needs no syste
 | `add <factory> [--yes]` | Give an existing factory to the daemon and persist membership, leaving stopped factories stopped. Refuses a live competing manager. If replacing a proven-dead manager, the prompt identifies it. | Yes |
 | `remove <factory> [--yes]` | Release the daemon's management and remove membership without deleting anything or changing the queue, running work, holds or stop fence. The daemon won't reclaim it on restart. | Yes |
 | `submit <factory> [reference] [--file <path>] [--reference <ref>] [--json]` | Accept a brief and return a [receipt](factory-submission.md). Choose the positional reference or `--reference`, not both. | None; submitting the brief is the action. |
-| `run <factory> [--file <path\|->] [--reference <ref>] [--json]` | [Run one input without the daemon](#run-one-input-without-the-daemon), wait for its outcome and release the factory. | None |
+| `run <factory> [--file <path\|->] [--reference <ref>] [--takeover] [--json]` | [Run one input without the daemon](#run-one-input-without-the-daemon), wait for its outcome and release the factory. | None |
 | `status [<factory>] [--json] [--all]` | Print a read-only snapshot once. Without a target, list all active factories; `--all` also shows deleted ones. | None |
 | `monitor [<factory>] [--interval <seconds>] [--all]` | Refresh the read-only view in a terminal; `--all` is for the list view only, as with `status`. | None |
 | `viewer [status \| stop]` | Start the standalone [Factory Web Viewer](factory-web-viewer.md#starting-and-stopping-from-the-cli-pi-factory-viewer) detached on loopback (or reuse the running viewer and print its URL), report whether it is running, or stop it. Requires no daemon. | None |

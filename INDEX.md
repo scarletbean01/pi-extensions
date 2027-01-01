@@ -354,7 +354,7 @@ Folder: `bootstrap/`
 | [factory-web-viewer-factories.test.ts](bootstrap/factory-web-viewer-factories.test.ts) | Factory list summaries from the API |
 | [factory-daemon-status.test.ts](bootstrap/factory-daemon-status.test.ts) | Plain-Node `pi-factory status` CLI tests (wrapper, list, detail, graph, queue, requests, attention, damaged/uncertain) |
 | [factory-daemon-control.test.ts](bootstrap/factory-daemon-control.test.ts) | Real `pi-factory serve` / `add` daemon control socket tests (permissions, confirmations, stopped preservation, live-manager refusal, down vs lost connection, worker and trust refusals) |
-| [factory-run.test.ts](bootstrap/factory-run.test.ts) | Real `pi-factory run` tests with a private manager and fake `hc`: outcomes and exit codes, Restarts, refusals, trust, release, daemon coexistence, `status` advice |
+| [factory-run.test.ts](bootstrap/factory-run.test.ts) | Real `pi-factory run` tests with a private manager and fake `hc`: outcomes and exit codes, Restarts, refusals, trust, release, Ctrl-C and signals, `--takeover` after a hard kill, daemon coexistence, `status` advice |
 | [factory-daemon-discard.test.ts](bootstrap/factory-daemon-discard.test.ts) | Real `pi-factory discard` process tests (numbered lists on a pseudo-terminal, confirmations, cancellation of the running input, refusals) |
 | [factory-daemon-submit.test.ts](bootstrap/factory-daemon-submit.test.ts) | Real `pi-factory submit` / daemon unattended execution tests with executable fake `hc` on `PATH` (file/stdin preservation, idempotent receipts, Command node launch/settlement, watcher context isolation, daemon logs, multi-checkout, terminal cleanup behavior) |
 | [factory-daemon-monitor.test.ts](bootstrap/factory-daemon-monitor.test.ts) | Plain-Node `pi-factory monitor` process tests (cadence, SIGQUIT/SIGTSTP restoration, cell-width content, bounded queue, retries, arguments) |
@@ -489,7 +489,7 @@ Folder: `factory/`
 | [viewer/server.ts](factory/viewer/server.ts) | Loopback-only, GET-only HTTP server |
 | [cli.ts](factory/cli.ts) | Entry point of the plain-Node [`pi-factory` CLI](docs/factory-guide.md#pi-factory-command-reference), invoked by the root `pi-factory` wrapper |
 | [daemon.ts](factory/daemon.ts) | Daemon control socket server/client, protocol framing, lockfile, `pi --mode rpc` wrapper, confirmation prompt, and worker-session guard |
-| [run.ts](factory/run.ts) | `pi-factory run`: private manager, wait until the input is final, release, result and exit code |
+| [run.ts](factory/run.ts) | `pi-factory run`: private manager, wait until the input is final, Ctrl-C and signals, release, result and exit code |
 | [run-manager.ts](factory/run-manager.ts) | What the private manager refuses, and the marker that tells `status` a run manages a factory |
 | [status.ts](factory/status.ts) | Read-only terminal status projection and formatter reusing viewer snapshot, queue table, and Run graph renderers |
 

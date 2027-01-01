@@ -87,7 +87,7 @@ function usage(): string {
 		"    Without <input-id>, discard shows a numbered list and needs a terminal.",
 		"  pi-factory retry <factory> <input-id> <previous-attempt-id> [--yes]",
 		"  pi-factory submit <factory> [reference] [--file <path>] [--reference <ref>] [--json]",
-		"  pi-factory run <factory> [--file <path|->] [--reference <ref>] [--json]",
+		"  pi-factory run <factory> [--file <path|->] [--reference <ref>] [--takeover] [--json]",
 		"  pi-factory respond <factory> <request-id> (<choice-id> | --decline) [--guidance <text>] [--file <path|->] [--yes]",
 		"    For respond, --file - requires --yes.",
 		"  pi-factory clear <factory> --reason <text> --evidence <text> --acknowledge-unknown-effects [--yes]",
