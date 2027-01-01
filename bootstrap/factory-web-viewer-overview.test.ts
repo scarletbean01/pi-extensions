@@ -360,6 +360,52 @@ test("A Deleted factory says it was permanently retired and shows no progress, h
 	});
 });
 
+test("A Deleted factory whose ended run is retained is still presented as deleted, and its graph stays inspectable", async (t) => {
+	await withViewer(t, async (boot) => {
+		const deleted = runningLive(sevenSteps, {
+			state: "ended", deleted: true, deletion: { deleted_at: "2026-12-01T00:00:00Z" }, outcome: "failed", settlement: "settled", capacity_release: "released",
+			reason: "Factory is permanently deleted. The most recent released run has a durable settlement.",
+		});
+		const app = await boot("?factory=fac_1", { [LIVE]: deleted, [QUEUE]: queueOf([entry(1, "PR-1", "queued", { is_head: true })]) });
+		assert.equal(headings(app.content)[0], "Permanently retired");
+		assert.match(text(app.content), /⊗ Deleted/);
+		assert.match(text(app.content), /permanently deleted/i, "the retired banner is shown");
+		assert.match(text(app.content), /retained records stay readable/);
+		assert.equal(app.content.querySelector("progress"), null, "no progress");
+		assert.ok(!headings(app.content).includes("Up next"), "no timeline and no queue head for a retired factory");
+		assert.ok(!app.requested.includes(QUEUE), "the queue is not even read");
+		assert.match(text(app.content), /no live Attention items/);
+		app.dispose();
+
+		const graph = await boot("?factory=fac_1&view=graph", { [LIVE]: deleted });
+		assert.match(text(graph.content), /Deleted factory \(permanently retired\)/);
+		assert.match(text(graph.content), /reviewer/, "the retained run's graph is still drawn");
+		graph.dispose();
+	});
+});
+
+test("A Receipt labels each failing node's evidence and prints each text once", async (t) => {
+	await withViewer(t, async (boot) => {
+		const receipt = {
+			type: "receipt", is_run_report: false, factory_id: "fac_1", reference: "PR-1", input_id: "in-1", queue_position: 1, bound_version: "v3",
+			current_version: "v3", disposition: "settled", disposition_explanation: "x", accepted_at: CHECKED_AT,
+			runs: [{ run_number: 1, task_id: "task-1", attempt_id: "att-1", state: "settled", outcome: "failed", nodes: [
+				{ node_id: "build", state: "needs_attention", failure: { status: "needs_attention", summary: "Worker stopped early", last_response: "All done!" } },
+				{ node_id: "check", state: "failed", failure: { status: "failed", summary: "401 Unauthorized", provider_error: "401 Unauthorized", last_response: "Trying again" } },
+			] }],
+		};
+		const app = await boot("?factory=fac_1&view=work&filter=all&reference=PR-1", {
+			[QUEUE]: queueOf([entry(1, "PR-1", "settled", { run_outcome: "failed" })]),
+			"/api/factories/fac_1/receipts?reference=PR-1": receipt,
+		});
+		const shown = text(app.content);
+		assert.match(shown, /build: Worker stopped early\s*Last response: All done!/);
+		assert.match(shown, /check: 401 Unauthorized\s*Last response: Trying again/);
+		assert.equal(shown.split("401 Unauthorized").length, 2, "the provider error repeats the headline, so it is printed once");
+		app.dispose();
+	});
+});
+
 test("An Uncertain snapshot keeps its banner and opens Details, and a failed refresh adds a distinct Stale banner", async (t) => {
 	await withViewer(t, async (boot) => {
 		const uncertain = { factory_id: "fac_1", current_version: "v3", checked_at: CHECKED_AT, state: "uncertain", reason: "The current release could not be verified against its run and capacity records.", run: null, graph: { evidence: "unavailable", absence: "evidence unavailable", explanation: "x" } };

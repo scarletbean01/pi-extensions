@@ -869,7 +869,8 @@ export const codexDelegateAdapter: NodeRunnerAdapter = {
 					session_id: sessionId,
 					...transcript,
 					error_class: errorClass,
-					...(errorClass ? projectFailureTrace({ last_response: finalMessageText, provider_error: errorMessageText }, [config.project_cwd, config.session_dir]) : {}),
+					// A diagnostic before a completed turn was recovered from (e.g. "Reconnecting..."), so it is not why the delegate failed.
+					...(errorClass ? projectFailureTrace({ last_response: finalMessageText, provider_error: terminalSuccess ? undefined : errorMessageText }, [config.project_cwd, config.session_dir]) : {}),
 					usage: {
 						input_tokens: normalizedInput,
 						cached_input_tokens: hasCached ? totalCachedSum : null,

@@ -231,6 +231,23 @@ for (const harness of HARNESSES) {
 		});
 	});
 
+	e2eTest(`[${harness}] 1c. a successful answer that fails validation is the last response, not a provider error`, () => {
+		withDirs(`dw12-${harness}-invalid-`, ({ root, binDir, sessionDir, cwd }) => {
+			// Codex and Antigravity answer an output contract with structured output. Codex also recovers from a transient diagnostic first.
+			const answer = harness === "claude" ? "All done" : JSON.stringify({ summary: "All done" });
+			const body = emitSuccessBody(harness, { summary: answer });
+			installFakeHarness(binDir, harness, harness === "codex"
+				? `console.log(JSON.stringify({ type: "error", message: "Reconnecting... 1/5" }));\n${body}`
+				: harness === "antigravity" ? body.replace("num_turns: 1,", `num_turns: 1, structured_output: ${answer},`) : body);
+			const run = runRunner({ harness, binDir, sessionDir, cwd, root, configOverrides: { output_contract: { required_artifact_paths: ["missing.md"] } } });
+			assert.equal(run.status, 0, run.stderr);
+			const complete = readCompletion(sessionDir, run.identity);
+			assert.equal(complete.result.summary, "Delegate result failed validation");
+			assert.equal(complete.delegate_evidence?.last_response, answer);
+			assert.equal(complete.delegate_evidence?.provider_error, undefined);
+		});
+	});
+
 	e2eTest(`[${harness}] 2. auth failure on exit 0 settles failure with error_class authentication`, () => {
 		withDirs(`dw12-${harness}-auth-`, ({ root, binDir, sessionDir, cwd }) => {
 			const body = harness === "claude"

@@ -873,7 +873,11 @@ export const claudeDelegateAdapter: NodeRunnerAdapter = {
 					session_id: sessionId,
 					...transcript,
 					error_class: errorClass,
-					...(errorClass ? projectFailureTrace({ last_response: lastAssistantText, provider_error: resultText ?? assistantError }, [config.project_cwd, config.session_dir]) : {}),
+					// On a successful terminal the result text is the model's answer, even if this delegate then fails validation.
+					...(errorClass ? projectFailureTrace({
+						last_response: (terminalSuccess ? resultText : undefined) ?? lastAssistantText,
+						provider_error: terminalSuccess ? undefined : resultText ?? terminalApiError ?? assistantError ?? assistantApiError,
+					}, [config.project_cwd, config.session_dir]) : {}),
 					usage: {
 						// Claude Code reports input_tokens as uncached input only.
 						input_tokens: tokenCount(usage.input_tokens),

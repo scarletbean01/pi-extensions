@@ -51,6 +51,8 @@ const reportStatus = (entry: ReportEntry) => {
 	const state = entryState(entry);
 	return state === "succeeded" ? "success" : state === "failed" ? "failure" : state;
 };
+const commandLabel = (runner: { commandError?: string; stderr?: string } | undefined) =>
+	`${runner?.commandError ? ` — Command error: ${clip(runner.commandError)}` : ""}${runner?.stderr ? ` — Stderr: ${clip(runner.stderr)}` : ""}`;
 const traceLabel = (entry: { last_response?: string; provider_error?: string }) =>
 	`${entry.provider_error ? ` — Provider error: ${clip(entry.provider_error)}` : ""}${entry.last_response ? ` — Last response: ${clip(entry.last_response)}` : ""}`;
 const reportReason = (entry: ReportEntry) => "execution_reason" in entry ? entry.execution_reason : undefined;
@@ -299,8 +301,7 @@ export function formatAgentStates(agents: AgentState[], topology?: BootstrapMani
 		})();
 		const runnerFailure = ["failed", "partial", "blocked", "needs_attention"].includes(agent.execution)
 			? projectRunnerFailure(agent.command_evidence, agent.delegate_evidence) : undefined;
-		const runnerDetail = runnerFailure?.commandDetail ? ` — ${clip(runnerFailure.commandDetail)}` : "";
-		return `- ${agent.instance_id} (${nodeIdentity(agent)}): ${agent.state}${heartbeat}${liveness}${wait}${duration}${cancelling}${outcome}${delivery}${handoffs}${edgeStates}${joinSummary}${checks}${agent.error ? ` — ${clip(agent.error)}` : ""}${traceLabel({ ...runnerFailure, ...agent })}${runnerDetail}${reason} [execution ${agent.execution}${why}]${cmdBadge}${delegateBadge}${ladderBadge}${evidence}${ownership}${attempt}${unreviewed}${agent.last_verdict ? ` [last verdict: ${clip(agent.last_verdict)}]` : ""}${laneBadge}${writeScopeBadge}${checkoutWaitText}${steeringBadge}`;
+		return `- ${agent.instance_id} (${nodeIdentity(agent)}): ${agent.state}${heartbeat}${liveness}${wait}${duration}${cancelling}${outcome}${delivery}${handoffs}${edgeStates}${joinSummary}${checks}${agent.error ? ` — ${clip(agent.error)}` : ""}${traceLabel({ ...runnerFailure, ...agent })}${commandLabel(runnerFailure)}${reason} [execution ${agent.execution}${why}]${cmdBadge}${delegateBadge}${ladderBadge}${evidence}${ownership}${attempt}${unreviewed}${agent.last_verdict ? ` [last verdict: ${clip(agent.last_verdict)}]` : ""}${laneBadge}${writeScopeBadge}${checkoutWaitText}${steeringBadge}`;
 	});
 	const sharedWriteScopeNotes = [...unknownWriteScopeGroups.values()]
 		.filter(entry => entry.nodeIds.length > 1)
@@ -516,7 +517,7 @@ export function formatReportDigest(results: ReportEntry[], options: { runOutcome
 			const skippedLadderBadge = skippedLadderNote ? ` [skipped as unavailable: ${skippedLadderNote}]` : "";
 			const runner = result.status !== "success" ? projectRunnerFailure(result.command_evidence, result.delegate_evidence,
 				[], collectArtifactPathTokens("artifacts" in result ? result.artifacts : undefined)) : undefined;
-			return [`- ${resultLabel(result)}: ${reportStatus(result)} — ${clip(result.summary)}${traceLabel({ ...runner, ...result })}${runner?.commandDetail ? ` — ${clip(runner.commandDetail)}` : ""}${reason ? ` — ${clip(reason)}` : ""}${causes}${cmdBadge}${delegateBadge}${skippedLadderBadge}${undelivered}${next}${laneBadge}${writeScopeBadge}${auditBadge}`];
+			return [`- ${resultLabel(result)}: ${reportStatus(result)} — ${clip(result.summary)}${traceLabel({ ...runner, ...result })}${commandLabel(runner)}${reason ? ` — ${clip(reason)}` : ""}${causes}${cmdBadge}${delegateBadge}${skippedLadderBadge}${undelivered}${next}${laneBadge}${writeScopeBadge}${auditBadge}`];
 		}),
 		...results.filter(result => result.review_history).flatMap(result => [
 			`Attempts for ${resultLabel(result)}:`, ...formatReviewHistory(result),
@@ -590,7 +591,9 @@ export function buildMarkdownReport(results: ReportEntry[], nodeCounts?: NodeAtt
 		const runner = result.status !== "success" ? projectRunnerFailure(result.command_evidence, result.delegate_evidence,
 			[], collectArtifactPathTokens("artifacts" in result ? result.artifacts : undefined)) : undefined;
 		const trace = { ...runner, ...result };
-		if (runner?.commandDetail) lines.push(`Command failure: ${runner.commandDetail}`);
+		if (runner?.commandError) lines.push(`Command error: ${runner.commandError}`);
+		// The Detail line above usually carries stderr already.
+		if (runner?.stderr && !result.detail?.includes(result.command_evidence!.stderr_excerpt!)) lines.push(`Stderr: ${runner.stderr}`);
 		if (trace.provider_error) lines.push(`Provider error: ${trace.provider_error}`);
 		if (trace.last_response) lines.push(`Last response: ${trace.last_response}`);
 		if (result.outputs && Object.keys(result.outputs).length) lines.push(`Outputs: ${JSON.stringify(result.outputs)}`);

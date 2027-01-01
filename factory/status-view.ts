@@ -355,10 +355,16 @@ function nodeRow(node: LiveGraphNode, needsYou: ReadonlySet<string>, verbose: bo
 	}
 	const excerpt = (value: string) => clean(verbose || Array.from(value).length <= 160 ? value : `${Array.from(value).slice(0, 160).join("")}…`);
 	const failure = diag?.failure;
-	if (failure?.summary && ![diag?.recorded_error?.message, diag?.disposition_reason, diag?.provider_error, diag?.last_response].some(value => value && (diagnosticContains(value, failure.summary) || diagnosticContains(failure.summary, value)))) {
+	const providerError = diag?.provider_error ?? failure?.provider_error;
+	const lastResponse = diag?.last_response ?? failure?.last_response;
+	// Say the headline once. A last response only stands for it when it is the headline, not when it merely quotes it.
+	const said = (headline: string) => [diag?.recorded_error?.message, diag?.disposition_reason, providerError]
+		.some(value => value && (diagnosticContains(value, headline) || diagnosticContains(headline, value)))
+		|| Boolean(lastResponse && (lastResponse === headline || (headline.endsWith("…") && lastResponse.startsWith(headline.slice(0, -1)))));
+	if (failure?.summary && !said(failure.summary)) {
 		diagParts.push(excerpt(failure.summary));
 	}
-	for (const [label, value] of [["Detail", failure?.detail], ["Delegate error", failure?.error_class], ["Provider error", diag?.provider_error ?? failure?.provider_error], ["Last response", diag?.last_response ?? failure?.last_response]] as const) {
+	for (const [label, value] of [["Detail", failure?.detail], ["Delegate error", failure?.error_class], ["Provider error", providerError], ["Last response", lastResponse]] as const) {
 		if (value) diagParts.push(`${label}: ${excerpt(value)}`);
 	}
 	const diagText = diagParts.join("; ");

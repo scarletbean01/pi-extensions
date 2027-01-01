@@ -242,14 +242,22 @@ test("deleted factory snapshots keep Inspect, Queue, Receipts, Requests, and Pro
 				[retiredEmpty.factory_id, delEmpty.deletion!.deleted_at],
 			] as const) {
 				const live = await getChecked(viewer.url, `/api/factories/${fid}/live`, sentinels);
-				assert.equal(live.state, "deleted");
+				// A retained run stays inspectable as `ended`; with no run to show the state is `deleted`. Neither implies activity.
+				const retained = fid === retiredRich.factory_id;
+				assert.equal(live.state, retained ? "ended" : "deleted");
 				assert.equal(["idle", "waiting", "running"].includes(live.state), false);
 				assert.equal(live.deleted, true);
 				assert.equal(live.deletion.deleted_at, expectedAt);
 				assert.equal("pi_session_file" in live.deletion.deleted_by, false);
-				assert.equal(live.run, null);
-				assert.equal(live.graph.absence, "not applicable");
+				if (retained) {
+					assert.equal(live.run.run_id, run.task_id);
+					assert.match(live.reason, /permanently deleted/i);
+				} else {
+					assert.equal(live.run, null);
+					assert.equal(live.graph.absence, "not applicable");
+				}
 				assert.equal(live.head_status, undefined);
+				assert.equal(live.launch_blocker, undefined);
 
 				const insp = await getChecked(viewer.url, `/api/factories/${fid}/inspect`, sentinels);
 				assert.equal(insp.deleted, true);

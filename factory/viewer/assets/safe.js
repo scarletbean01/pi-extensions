@@ -2107,10 +2107,17 @@
     return typeof value === "string" && value ? value : null;
   }
 
+  /* The state the page presents. A Deleted factory whose last run is retained is served as `ended` with `deleted: true`, so that run stays
+     inspectable; the page still treats the factory as deleted. Uncertain evidence stays Uncertain. */
+  function liveDisplayState(live) {
+    const state = typeof live?.state === "string" && live.state.trim() ? live.state : "uncertain";
+    return live?.deleted === true && state !== "uncertain" ? "deleted" : state;
+  }
+
   /* The ordered Attention items for one factory, from the live snapshot and the queue read (which carries Inspect's attention items).
      Order: needs a person, then failures, then notices; each group keeps a fixed source order so a poll never reshuffles it. */
   function summarizeAttentionItems(live, queue) {
-    if (live && live.state === "deleted") return { deleted: true, readable: true, items: [] };
+    if (live && liveDisplayState(live) === "deleted") return { deleted: true, readable: true, items: [] };
     const q = queue && typeof queue === "object" && Array.isArray(queue.entries) ? queue : null;
     const blocked = [];
     const requests = [];
@@ -2301,7 +2308,7 @@
      the Overview uses: the same state, the same queue depth and the same Attention count. Returns null when either read cannot be counted. */
   function summarizeFactoryCard(live, queue) {
     if (!live || typeof live !== "object") return null;
-    const state = typeof live.state === "string" && live.state.trim() ? live.state : "uncertain";
+    const state = liveDisplayState(live);
     const readable = state !== "deleted" && queue && typeof queue === "object" && Array.isArray(queue.entries) && queue.evidence !== "unavailable";
     if (!readable) return null;
     const attention = summarizeAttentionItems(live, queue);
@@ -2428,6 +2435,7 @@
     formatNodeDuration,
     oneLineSummary,
     splitQueueEntries,
+    liveDisplayState,
     summarizeAttentionItems,
     countWaitingInputs,
     summarizeFactoryCard,

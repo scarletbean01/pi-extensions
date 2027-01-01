@@ -297,8 +297,8 @@ function renderNodeBlock(
 	const failure = nodeFailureSummary(obs, blockedPaths, matcher);
 	if (failure) {
 		const command = obs.result_record?.result.command_evidence ?? obs.disposition_record?.command_evidence;
-		const { commandDetail } = projectRunnerFailure(command, undefined, blockedPaths, matcher);
-		for (const [label, value] of [["Command failure", commandDetail], ["Provider error", failure.provider_error], ["Last response", failure.last_response], ["Delegate error", failure.error_class]] as const) {
+		const { commandError, stderr } = projectRunnerFailure(command, undefined, blockedPaths, matcher);
+		for (const [label, value] of [["Command error", commandError], ["Stderr", stderr], ["Provider error", failure.provider_error], ["Last response", failure.last_response], ["Delegate error", failure.error_class]] as const) {
 			if (!value) continue;
 			const excerpt = sanitizeSingleLine(value, budgets.causeMaxChars, blockedPaths, matcher);
 			lines.push(`  ${label}: ${excerpt.text}`);

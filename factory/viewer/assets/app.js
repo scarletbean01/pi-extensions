@@ -53,6 +53,7 @@ const {
   oneLineSummary,
   formatAge,
   splitQueueEntries,
+  liveDisplayState,
   summarizeAttentionItems,
   countWaitingInputs,
   attentionCommand,
@@ -2746,7 +2747,7 @@ function buildLiveFactsList(data) {
   const boundVersion = (hasRun && typeof run.bound_version === "string" && run.bound_version)
     ? run.bound_version
     : (typeof data?.graph?.bound_version === "string" && data.graph.bound_version ? data.graph.bound_version : null);
-  const stateVal = typeof data?.state === "string" && data.state.trim() ? data.state : "uncertain";
+  const stateVal = liveDisplayState(data);
   const list = [
     {
       key: "live-state",
@@ -2973,7 +2974,7 @@ function graphContextOf(data) {
 function mountOrPatchLiveView(data, transition, stale) {
   dom.content.setAttribute("aria-live", "off");
   const hasRun = hasVerifiedRunIdentity(data);
-  const stateVal = typeof data?.state === "string" && data.state.trim() ? data.state : "uncertain";
+  const stateVal = liveDisplayState(data);
   const boundVersion = (hasRun && typeof data.run.bound_version === "string" && data.run.bound_version)
     ? data.run.bound_version
     : (typeof data?.graph?.bound_version === "string" && data.graph.bound_version ? data.graph.bound_version : null);
@@ -3126,7 +3127,7 @@ function renderLiveView(container, data) {
   const boundVersion = (hasRun && typeof data.run.bound_version === "string" && data.run.bound_version)
     ? data.run.bound_version
     : (typeof data?.graph?.bound_version === "string" && data.graph.bound_version ? data.graph.bound_version : null);
-  const stateVal = typeof data?.state === "string" && data.state.trim() ? data.state : "uncertain";
+  const stateVal = liveDisplayState(data);
   container.append(banner(stateVal, undefined, liveBannerTitle(stateVal, hasRun), data?.reason));
   if (data?.launch_blocker && typeof data.launch_blocker === "object") {
     container.append(banner("blocked", T.launch_blocker, T.queue_head_blocked(data.launch_blocker.kind || T.unknown_3), data.launch_blocker.explanation));
@@ -3594,7 +3595,7 @@ function createOverviewDom() {
 
 function mountOrPatchOverview(data, transition, stale) {
   dom.content.setAttribute("aria-live", "off");
-  const stateVal = typeof data?.state === "string" && data.state.trim() ? data.state : "uncertain";
+  const stateVal = liveDisplayState(data);
   const runKey = getLiveRunKey(data);
   let ov = state.overviewDom;
   const fresh = !ov || ov.factoryId !== state.selectedFactoryId;
@@ -4380,9 +4381,14 @@ function renderReceiptBody(container, data, errorInfo) {
           const list = el("ul");
           for (const node of entries) {
             const failure = node.failure;
-            const row = el("li", `${node.node_id}: ${failure.summary}`);
-            for (const value of new Set([failure.detail, failure.provider_error, failure.last_response, failure.error_class])) {
-              if (value && value !== failure.summary) row.append(el("div", value, { class: "output-text" }));
+            /* A last response that had to stand in as the headline keeps its label. */
+            const headline = failure.summary === failure.last_response ? `${T.last_response}: ${failure.summary}` : failure.summary;
+            const row = el("li", `${node.node_id}: ${headline}`);
+            const printed = new Set([failure.summary]);
+            for (const [label, value] of [[T.detail, failure.detail], [T.provider_error, failure.provider_error], [T.last_response, failure.last_response], [T.error_class, failure.error_class]]) {
+              if (!value || printed.has(value)) continue;
+              printed.add(value);
+              row.append(el("div", `${label}: ${value}`, { class: "output-text" }));
             }
             list.append(row);
           }
@@ -5513,7 +5519,7 @@ function applyLivePollAction(action) {
 
 /* The Overview's timeline reads the queue after each live snapshot; a failed queue read never makes the snapshot stale. */
 async function fetchOverviewQueue(factoryId, data, signal) {
-  if (data?.state === "deleted") {
+  if (liveDisplayState(data) === "deleted") {
     return { factoryId, data: null };
   }
   try {

@@ -230,18 +230,17 @@ export function liveSnapshot(
     contradictoryHistoricalReleased ||
     contradictoryFactoryHold,
   );
+  const deletedAt = "deletion" in deletionFields ? deletionFields.deletion?.deleted_at : undefined;
+  const deletedReason = deletedAt ? `Factory was permanently deleted at ${deletedAt}.` : "Factory is permanently deleted.";
   if (inspection.deleted) {
     if (anyActiveAuthorized.length || releases.length || hasUncertainty || capacity.factory_slot === "held") {
       return uncertain("Deleted factory has contradictory release or launch evidence.");
     }
     if (!retained || retained.kind === "none") {
-      const deletedAt = "deletion" in deletionFields ? deletionFields.deletion?.deleted_at : undefined;
       return {
         ...base,
         state: "deleted",
-        reason: deletedAt
-          ? `Factory was permanently deleted at ${deletedAt}.`
-          : "Factory is permanently deleted.",
+        reason: deletedReason,
         run: null,
         graph: {
           evidence: "not applicable" as const,
@@ -337,7 +336,8 @@ export function liveSnapshot(
     return {
       ...base,
       state: "ended",
-      ...endedHeadExtras(head_status, head, baseReason),
+      // A Deleted factory keeps its retained run inspectable, but has no queue head or launch blocker.
+      ...(inspection.deleted ? { reason: `${deletedReason} ${baseReason}` } : endedHeadExtras(head_status, head, baseReason)),
       run: { run_id: ended.task_id, attempt_id: ended.attempt_id, bound_version: ended.bound_version, ...(ended.release_authorized_at ? { started_at: ended.release_authorized_at } : {}) },
       graph: graph ?? {
         evidence: "unavailable" as const,

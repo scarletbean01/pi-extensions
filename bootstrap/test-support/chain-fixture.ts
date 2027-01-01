@@ -19,7 +19,7 @@ const { default: registerWorker } = await import("../worker.ts");
 
 interface FakeTab { tab_id: string; pane_id: string; terminal_id: string; label: string; cwd: string }
 
-export function serviceFixture(t: test.TestContext, personas: Iterable<string> = ["first", "second"], options: { signalWorker?: ConstructorParameters<typeof BootstrapService>[0]["signalWorker"]; independentStateRoots?: boolean; neverAcknowledgeFallback?: boolean; delegateHarness?: boolean; slowSuccessorLaunchMs?: number } = {}) {
+export function serviceFixture(t: test.TestContext, personas: Iterable<string> = ["first", "second"], options: { signalWorker?: ConstructorParameters<typeof BootstrapService>[0]["signalWorker"]; independentStateRoots?: boolean; neverAcknowledgeFallback?: boolean; delegateHarness?: boolean; slowSuccessorLaunchMs?: number; env?: (bin: string) => Record<string, string> } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "bootstrap-handoff-service-test-"));
 	const previousObservationDir = process.env.PI_BOOTSTRAP_TEST_CHECKOUT_OBSERVATION_DIR;
 	const observationDir = join(root, "checkout-observation");
@@ -113,6 +113,7 @@ export function serviceFixture(t: test.TestContext, personas: Iterable<string> =
 			...(options.delegateHarness ? { PI_BOOTSTRAP_TEST_DELEGATE: "1" } : {}),
 			HERDR_ENV: "1", HERDR_PANE_ID: "caller",
 			...(options.independentStateRoots ? { PI_BOOTSTRAP_STATE_DIR: stateDir, PI_FACTORY_STATE_DIR: join(root, "factory-state") } : {}),
+			...options.env?.(bin),
 		},
 	});
 	return { root, cwd, home, stateDir, service, configs, onTabClose, closeTab };

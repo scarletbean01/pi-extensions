@@ -30,8 +30,14 @@ export function formatReceipt(factoryName: string, receipt: InputReceipt): strin
 				node.evidence_error && `Damaged evidence: ${node.evidence_error}`].filter(Boolean);
 			lines.push(`    ${clean(node.node_id)}: ${clean(node.state)}${notes.length ? ` — ${clean(notes.join("; "))}` : ""}`);
 			const failure = node.failure;
-			for (const text of new Set([failure?.summary ?? node.summary, failure?.detail, failure?.last_response, failure?.provider_error, failure?.error_class])) {
-				if (text && text !== node.recorded_error?.message) lines.push(`      ${clean(text)}`);
+			const printed = new Set([node.recorded_error?.message, node.reason]);
+			const headline = failure?.summary ?? node.summary;
+			// A last response that had to stand in as the headline keeps its label.
+			const headlineLabel = headline && headline === failure?.last_response ? "Last response: " : "";
+			for (const [label, text] of [[headlineLabel, headline], ["Detail: ", failure?.detail], ["Provider error: ", failure?.provider_error], ["Last response: ", failure?.last_response], ["Delegate error: ", failure?.error_class]] as const) {
+				if (!text || printed.has(text)) continue;
+				printed.add(text);
+				lines.push(`      ${label}${clean(text)}`);
 			}
 		}
 	}
