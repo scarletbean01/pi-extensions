@@ -185,3 +185,33 @@ export function processesUsing(stateDir: string): string[] {
 export async function hasPi(t: TestContext, env: NodeJS.ProcessEnv): Promise<boolean> {
 	return gate(t, await probeCommand("pi", ["--version"], env));
 }
+
+export type Setup = ReturnType<typeof setupRun>;
+
+export const CHOICES = [{ choice_id: "keep", label: "Keep the API" }, { choice_id: "break", label: "Break the API" }];
+
+export function publishAsking({ f, ops, stubAgentNodes }: Setup): string {
+	stubAgentNodes();
+	const draft: GenerateRequest = {
+		project_cwd: f.cwd, topology: "graph", task: "Need a decision",
+		agents: [{ node_id: "build", persona: "builder", sub_task: "Decide", intervention: { choices: CHOICES } }],
+	};
+	return ops({ action: "publish", name: "ask", draft, sessionModel }).factory_id;
+}
+
+/** A Command node that runs until the returned gate file appears or the fixture is gone. */
+export function publishGated({ f, publish }: Setup): { factoryId: string; gatePath: string } {
+	const gatePath = join(f.root, "gate");
+	const script = `const fs = require("node:fs"); const wait = () => fs.existsSync(${JSON.stringify(gatePath)}) || !fs.existsSync(${JSON.stringify(f.root)}) ? process.exit(0) : setTimeout(wait, 50); wait();`;
+	return { factoryId: publish("demo", script).factory_id, gatePath };
+}
+
+export const inspect = ({ ops }: Setup, factoryId: string) => ops({ action: "inspect", factory_id: factoryId });
+
+/** The factory is handed back and the run's holds are still there, not cleared. */
+export function assertReleasedAndHeld(setup: Setup, factoryId: string, attemptState: string) {
+	const view = inspect(setup, factoryId);
+	assert.equal(view.factory.management, "unmanaged");
+	assert.equal(view.capacity.blocking_hold?.input_id, view.queue[0]!.input_id);
+	assert.equal(view.attempts.at(-1)!.state, attemptState);
+}
