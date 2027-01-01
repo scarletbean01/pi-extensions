@@ -117,7 +117,9 @@ describe("pi-factory run that waits", { concurrency: 5 }, () => {
 
 		assert.equal(result.status, 7, result.stdout + result.stderr);
 		assert.equal(JSON.parse(result.stdout).state, "uncertain");
+		// Nothing manages the Command node now: let it end before the fixture is removed.
 		openGate();
+		await waitFor(() => nodeStatuses(setup, factoryId), nodes => nodes.a === "succeeded");
 	});
 
 	test("pi-factory run ends when its run stays with nothing running and nothing changing", { timeout: 180_000 }, async t => {
