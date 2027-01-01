@@ -679,7 +679,7 @@ test("/factory queue renders compact table across dispositions, filters --open, 
 	const ccIn2 = JSON.parse(ccSub2.notifications.at(-1)![0]) as { input_id: string };
 	await cmd.handler(`discard clean-closed-fac ${ccIn2.input_id}`, f.ctx);
 	await cmd.handler("queue clean-closed-fac --open", f.ctx);
-	assert.match(f.notifications.at(-1)![0], /Queue \(0 active · 0\/32 queued · 2 closed omitted\) — empty/);
+	assert.match(f.notifications.at(-1)![0], /Queue \(0 active · 0\/32 queued · 2 closed omitted; see pi-factory receipt\) — empty/);
 	const cleanFinishedJson = (await f.call("factory_inspect", { action: "queue", factory_id: "clean-closed-fac", open: true })).details.result;
 	assert.equal(cleanFinishedJson.capacity.blocking_hold, null);
 	assert.equal(cleanFinishedJson.head_status.input_id, null);

@@ -234,9 +234,11 @@ function attentionText(item: StatusAttentionItem, verbose: boolean): AttentionTe
 function failureHint(detail: StatusDetailResult, items: StatusAttentionItem[]): string | undefined {
 	// Newest last: the run a person is most likely to be asking about.
 	const item = items.findLast(entry => (entry.source === "failed_run" || entry.source === "result") && !entry.retryCommand);
-	const ref = item?.reference ?? item?.linkReference;
-	if (!ref || !/^[A-Za-z0-9._:-]{1,128}$/u.test(ref)) return undefined;
-	return `More: /factory receipt ${detail.factory.factory_id} ${ref} in Pi, or pi-factory viewer`;
+	if (!item) return undefined;
+	const ref = item.reference ?? item.linkReference;
+	if (!ref || !/^[A-Za-z0-9._:-]{1,128}$/u.test(ref)) return "More: pi-factory receipt";
+	const endOptions = ref.startsWith("-") ? "-- " : "";
+	return `More: pi-factory receipt ${endOptions}${detail.factory.factory_id} ${ref}`;
 }
 
 function queueRows(detail: StatusDetailResult, verbose: boolean, width: number): Array<{ row: Row; priority: number }> {

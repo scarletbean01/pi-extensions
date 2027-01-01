@@ -416,7 +416,7 @@ test("pi-factory monitor keeps status detail content and uses a narrow Run graph
 	const before = snapshotStateDir(f.root);
 	const status = runCli(["status", "monitor-detail"], env);
 	assert.equal(status.status, 0, `stderr: ${status.stderr}`);
-	assert.match(status.stdout, /Queue \(1 active · 20\/32 queued · 10 closed omitted\)/);
+	assert.match(status.stdout, /Queue \(1 active · 20\/32 queued · 10 closed omitted; see pi-factory receipt\)/);
 	assert.match(status.stdout, /\bhistory-open-1\b/);
 	assert.match(status.stdout, /\+17 more waiting/);
 	assert.match(status.stdout, /Slots: factory \+ checkout held by/);

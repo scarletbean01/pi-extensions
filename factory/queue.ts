@@ -457,7 +457,7 @@ export function formatQueueSection(q: QueueView, options: QueueSectionFormatOpti
 	const formatRef = (ref: string) => stripControlToSingleLine(options.shortRef ? options.shortRef(ref) : ref);
 
 	const openRows = q.inputs.filter(isOpenQueueRow);
-	const closedCount = Math.max(0, (includeClosed ? q.inputs.length : q.total_inputs) - openRows.length);
+	const closedCount = q.total_inputs - openRows.length;
 	const activeRows = openRows.filter(row => row.disposition === "running" || row.disposition === "launching");
 	const waitingRows = openRows.filter(row => row.disposition !== "running" && row.disposition !== "launching");
 	const activeCount = activeRows.length;
@@ -471,7 +471,7 @@ export function formatQueueSection(q: QueueView, options: QueueSectionFormatOpti
 	const countParts = [
 		`${activeCount} active`,
 		`${q.capacity.queue_used}/${q.capacity.queue_limit} queued`,
-		...(closedCount > 0 ? [`${closedCount} closed omitted`] : []),
+		...(!includeClosed && closedCount > 0 ? [`${closedCount} closed omitted; see pi-factory receipt`] : []),
 	];
 	const headingBase = `Queue (${countParts.join(" · ")})`;
 

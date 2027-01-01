@@ -45,6 +45,7 @@ import { formatReceipt } from "./receipt.ts";
 import { getFactoryViewerStatus, startFactoryViewer, stopFactoryViewer } from "./viewer-command.ts";
 import { createViewerReader } from "./viewer/server.ts";
 import {
+	deriveRunOutcome,
 	formatDiscardFactoryChoice,
 	formatFactoryChoiceItem,
 	formatRemovableInputChoice,
@@ -56,6 +57,7 @@ import {
 	isFactoryChoices,
 	isRespondChoices,
 	isRetryChoices,
+	sanitizeBriefPreview,
 } from "./queue.ts";
 import { runChooser } from "./chooser.ts";
 
@@ -100,8 +102,8 @@ async function probeDaemonForStatus(env: NodeJS.ProcessEnv, signal?: AbortSignal
 	return probeDaemon(socketPath, undefined, signal);
 }
 
-function runReceipt(rest: string[]): number {
-	const usage = "Usage: pi-factory receipt <factory> <input> [--json]";
+async function runReceipt(rest: string[]): Promise<number> {
+	const usage = "Usage: pi-factory receipt [<factory> [<input>]] [--json]\n       --json and non-interactive use require both <factory> and <input>.";
 	let parsed;
 	try {
 		parsed = parseArgs({ args: rest, options: { json: { type: "boolean" } }, allowPositionals: true });
@@ -110,20 +112,54 @@ function runReceipt(rest: string[]): number {
 		return DAEMON_EXIT_CODES.usage;
 	}
 	const [target, input] = parsed.positionals;
-	if (parsed.positionals.length !== 2 || !target?.trim() || !input?.trim()) {
+	if (parsed.positionals.length > 2 || parsed.positionals.some(arg => !arg.trim()) ||
+		(input === undefined && (parsed.values.json || !process.stdin.isTTY || !process.stderr.isTTY))) {
 		process.stderr.write(`${usage}\n`);
 		return DAEMON_EXIT_CODES.usage;
 	}
 	try {
 		const reader = createViewerReader({ statePath: resolveFactoryStatePath(process.env), env: process.env });
-		const { factoryId, factoryName } = resolveFactoryTarget(reader, target);
-		const receipt = reader.op({ action: "receipt", factory_id: factoryId, input });
+		const selection = input !== undefined && target !== undefined
+			? { ...resolveFactoryTarget(reader, target), input }
+			: await chooseReceipt(reader, target);
+		if (!selection) return DAEMON_EXIT_CODES.ok;
+		const { factoryId, factoryName } = selection;
+		const receipt = reader.op({ action: "receipt", factory_id: factoryId, input: selection.input });
 		process.stdout.write(`${parsed.values.json ? JSON.stringify(receipt, null, 2) : formatReceipt(factoryName, receipt)}\n`);
 		return DAEMON_EXIT_CODES.ok;
 	} catch (error) {
 		process.stderr.write(`${safeCommandText(formatCommandError(error).message)}\n`);
 		return DAEMON_EXIT_CODES.error;
 	}
+}
+
+async function chooseReceipt(reader: ReturnType<typeof createViewerReader>, target: string | undefined) {
+	const factories = target === undefined
+		? reader.op({ action: "identities" }).map(row => ({ factoryId: row.factory_id, factoryName: row.name }))
+		: [resolveFactoryTarget(reader, target)];
+	const choices = factories.map(factory => {
+		const { queue, outcomes } = reader.op({ action: "inspect", factory_id: factory.factoryId });
+		return { ...factory, queue, outcomes };
+	}).filter(factory => factory.queue.length > 0);
+	if (choices.length === 0) {
+		process.stderr.write(target === undefined ? "No factories have receipts.\n" : "This factory has no receipts.\n");
+		return undefined;
+	}
+	const factoryIndex = choices.length === 1 ? 0 : await runChooser("Select a factory with receipts",
+		choices.map(factory => `${factory.factoryName} (${factory.queue.length} inputs) [${factory.factoryId}]`));
+	if (factoryIndex === undefined) return undefined;
+	const { factoryId, factoryName, queue, outcomes } = choices[factoryIndex]!;
+	const recordedOutcomes = new Map(outcomes?.map(row => [row.input_id, row.current.outcome]));
+	const newestFirst = [...queue].sort((a, b) => b.queue_position - a.queue_position);
+	const labels = newestFirst.map(item => {
+		const state = item.disposition === "discarded" ? item.disposition : deriveRunOutcome(item.attempt) ?? item.disposition;
+		const recorded = recordedOutcomes.get(item.input_id);
+		const brief = sanitizeBriefPreview(item.brief, Infinity) || "(empty brief)";
+		return `#${item.queue_position} [${state}${recorded ? `; ${recorded}` : ""}] ${brief}`;
+	});
+	const index = await runChooser(`Select an input from ${factoryName}`, labels);
+	if (index === undefined) return undefined;
+	return { factoryId, factoryName, input: newestFirst[index]!.input_id };
 }
 
 async function runStatus(rest: string[]): Promise<number> {

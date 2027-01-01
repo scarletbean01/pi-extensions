@@ -51,6 +51,9 @@ test("receipt help explains historical selectors and daemon-independent reads", 
 	assert.match(result.stdout, /finished and discarded inputs/);
 	assert.match(result.stdout, /works with the daemon down/);
 	assert.match(result.stdout, /queue number[\s\S]*unique prefix/);
+	assert.match(result.stdout, /newest first/);
+	assert.match(result.stdout, /filter by brief or outcome/);
+	assert.match(result.stdout, /--json and non-interactive use require both/);
 });
 
 test("help without a topic, --man and bad topics", () => {

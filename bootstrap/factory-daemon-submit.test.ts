@@ -785,7 +785,7 @@ test("service-mode daemon launches and settles through fake hc despite inherited
 	const settledText = runCli(["status", "unattended-cmd", "--verbose"], setup.env);
 	assert.equal(settledText.status, 0, settledText.stderr);
 	assert.match(settledText.stdout, /unattended-cmd v1 +ENDED/);
-	assert.match(settledText.stdout, /Queue \(0 active · 0\/32 queued · 2 closed omitted\) — empty/);
+	assert.match(settledText.stdout, /Queue \(0 active · 0\/32 queued · 2 closed omitted; see pi-factory receipt\) — empty/);
 	assert.match(settledText.stdout, /run-2/);
 	assert.match(settledText.stdout, /Slots: open/);
 

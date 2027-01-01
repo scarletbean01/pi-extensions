@@ -115,11 +115,13 @@ const GROUPS: readonly { title: string; commands: readonly CommandHelp[] }[] = [
 			},
 			{
 				name: "receipt",
-				usage: "receipt <factory> <input> [--json]",
+				usage: "receipt [<factory> [<input>]] [--json]",
 				summary: "Show the brief, state, outcome and runs of one input",
 				details: [
 					"Read-only; works with the daemon down. Includes finished and discarded inputs, with node results and recorded errors when available.",
+					"In a terminal, omit <input> to choose from all inputs, newest first. Type to filter by brief or outcome. Omit <factory> too to choose among factories with receipts.",
 					"<input> is a queue number (1–7 digits), full submission reference, full input ID, or unique prefix of either. Exact IDs and references win; ambiguous prefixes list their matches.",
+					"--json and non-interactive use require both <factory> and <input>.",
 				],
 				options: [["--json", "Print the stored receipt and run evidence as JSON."]],
 				examples: [["pi-factory receipt check-project 2", "Read the receipt for queue number 2."]],

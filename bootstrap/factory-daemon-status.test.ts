@@ -24,6 +24,7 @@ import { createRequest, directionProcess, inTransaction, openRequestDatabase } f
 import type { GenerateRequest } from "./lifecycle.ts";
 import { finalizeReview, reserveRevision, reviewLoopFor, revisionExhaustionReason } from "./review-loop.ts";
 import { atomicJson, completionRecord, dispositionPath, dispositionRecord, readJson, readyPath, resultPath, type WorkerConfig } from "./session-store.ts";
+import { runCliPty } from "./test-support/factory-cli-pty.ts";
 import { serviceFixture } from "./test-support/chain-fixture.ts";
 import { assertStateDirUnchanged, snapshotStateDir } from "./test-support/factory-viewer-fixture.ts";
 
@@ -1001,10 +1002,86 @@ test("pi-factory status detail prints attention summaries matching the shared vi
 	const detailText = runCli(["status", "attn-factory"], env).stdout;
 	assert.match(detailText, /^Attention \(5\)$/m);
 	assert.match(detailText, /Failed run/i);
+	assert.match(detailText, /6 closed omitted.*pi-factory receipt/);
+	assert.match(detailText, /^  More: pi-factory receipt \S+ attn-ref-6/m);
 	assert.equal(detailText.includes(inputIds[0]!), false, "evicted oldest failure must not appear in attention text");
 
 	const healthyText = runCli(["status", "attn-healthy"], env).stdout;
 	assert.equal(healthyText.includes("Attention ("), false, `healthy factory must have no Attention section:\n${healthyText}`);
+});
+
+test("receipt browses all retained inputs offline, newest first, with brief and outcome filtering", async t => {
+	const f = serviceFixture(t, ["builder"]);
+	const ops = factoryOperations(join(f.root, "factories.sqlite"), f.service, { coordinationPath: join(f.root, "factory-coordination.sqlite") });
+	const draft: GenerateRequest = {
+		project_cwd: f.cwd, topology: "graph", task: "Receipt history",
+		agents: [{ node_id: "build", persona: "builder", sub_task: "Work" }],
+	};
+	const auth = createManagerAuthority({ pi_session_id: "receipt-history" });
+	t.after(() => revokeManagerAuthority(auth));
+	const publish = (name: string) => ops({ action: "publish", name, draft, sessionModel }).factory_id;
+	const submit = (factory_id: string, reference: string, brief: string) => ops({ action: "submit", factory_id, authority: auth, reference, brief });
+	const env = makeEnv(f.root, { HOME: f.home, PI_FACTORY_STATE_DIR: f.root,
+		PI_BOOTSTRAP_STATE_DIR: join(f.home, ".pi", "agent", "bootstrap-sessions"),
+		PI_FACTORY_COORDINATION_DIR: f.root, PI_FACTORY_DAEMON_SOCKET: join(f.root, "absent.sock"), NO_COLOR: "1" });
+	const pty = (args: string[], steps: Parameters<typeof runCliPty>[3]) => runCliPty(PI_FACTORY_BIN, ["receipt", ...args], env, steps);
+	const factory_id = publish("primary-history");
+	publish("empty-factory");
+	ops({ action: "resume", factory_id, authority: auth });
+	const completed = submit(factory_id, "completed-ref", "Copper tiles");
+	const run = await ops({ action: "launch", factory_id, authority: auth });
+	const node = run.manifest.pane_manifest[0]!;
+	const config = readJson<WorkerConfig>(join(run.manifest.session_dir, `${node.instance_id}.config.json`));
+	atomicJson(resultPath(run.manifest.session_dir, node.instance_id), completionRecord(config,
+		{ agent_name: node.persona_name, node_id: "build", status: "failure", summary: "No result", detail: "Failed" }, "not_required", "2026-01-01T00:00:00.000Z"));
+	assert.equal((await ops({ action: "settle_run", factory_id, authority: auth })).settled, true);
+	ops({ action: "record_outcome", factory_id, input_id: completed.input_id, outcome: "abandoned",
+		note: "No longer needed", caller: "human", recorded_by: "human:receipt-history" });
+	const dropped = submit(factory_id, "dropped-ref", "Indigo tiles");
+	await ops({ action: "discard", factory_id, authority: auth, input_id: dropped.input_id, confirm: async () => true });
+	submit(factory_id, "queued-ref", "Silver tiles");
+	const sole = await pty([], [{ expect: "Filter:", send: "ABANDONED\r" }]);
+	assert.equal(sole.status, 0, sole.output);
+	assert.match(sole.output, /#3.*queued.*Silver tiles[\s\S]*#2.*discarded.*Indigo tiles[\s\S]*#1.*failed.*abandoned.*Copper tiles/);
+	assert.match(sole.output, /Reference: completed-ref/);
+	assert.doesNotMatch(sole.output, /Select a factory/);
+
+	const other = publish("other-history");
+	ops({ action: "resume", factory_id: other, authority: auth });
+	submit(other, "other-ref", "Another brief");
+	const before = snapshotStateDir(f.root);
+	const multiple = await pty([], [
+		{ expect: "Select a factory", send: "primary\r" },
+		{ expect: "Select an input", send: "indigo\r" },
+	]);
+	assert.equal(multiple.status, 0, multiple.output);
+	assert.match(multiple.output, /other-history/);
+	assert.doesNotMatch(multiple.output, /empty-factory/);
+	assert.match(multiple.output, /Reference: dropped-ref/);
+	const scoped = await pty(["other-history"], [{ expect: "Select an input", send: "\r" }]);
+	assert.equal(scoped.status, 0, scoped.output);
+	assert.match(scoped.output, /Reference: other-ref/);
+	const cancelled = await pty(["primary-history"], [{ expect: "Select an input", send: "\x1b" }]);
+	assert.equal(cancelled.status, 0, cancelled.output);
+	assert.doesNotMatch(cancelled.output, /Reference:/);
+	const empty = await pty(["empty-factory"], []);
+	assert.equal(empty.status, 0, empty.output);
+	assert.match(empty.output, /has no receipts/);
+	const explicit = await pty(["primary-history", "2"], []);
+	assert.equal(explicit.status, 0, explicit.output);
+	assert.match(explicit.output, /Reference: dropped-ref/);
+	assert.doesNotMatch(explicit.output, /Filter:/);
+	const json = await pty(["primary-history", "--json"], []);
+	assert.equal(json.status, 2, json.output);
+	assert.match(json.output, /Usage: pi-factory receipt/);
+	assert.doesNotMatch(json.output, /Filter:/);
+	for (const args of [[], ["primary-history"]]) {
+		const nonTty = runCli(["receipt", ...args], env);
+		assert.equal(nonTty.status, 2, nonTty.stderr);
+		assert.match(nonTty.stderr, /Usage: pi-factory receipt/);
+		assert.equal(nonTty.stdout, "");
+	}
+	assertStateDirUnchanged(f.root, before);
 });
 
 /** A list row is a state symbol, then the factory name. */
@@ -1274,7 +1351,7 @@ test("pi-factory status shows last run outcomes, running overlap, pending restar
 		assert.ok(res.text.includes(lastRunLine), `expected "${lastRunLine}" in:\n${res.text}`);
 		const lines = res.text.split("\n");
 		assert.ok(lines.findIndex(l => l.startsWith("Last run:")) <= 5, `Last run line should appear near the top:\n${res.text}`);
-		assert.match(res.verbose, /Queue \(0 active · 0\/32 queued · 1 closed omitted\) — empty/);
+		assert.match(res.verbose, /Queue \(0 active · 0\/32 queued · 1 closed omitted; see pi-factory receipt\) — empty/);
 		const row = listLine(listRes.stdout, `${name} `);
 		assert.ok(row.includes(`ended (${outcome})`), `expected ended (${outcome}) in list line: ${row}`);
 	}

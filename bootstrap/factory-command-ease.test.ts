@@ -7,6 +7,7 @@ import { join, dirname, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+import { runCliPty as runFactoryCliPty } from "./test-support/factory-cli-pty.ts";
 import { pinFileHost } from "./test-support/host-pin.ts";
 pinFileHost(test);
 import {
@@ -578,7 +579,7 @@ test("Ticket 07: readable queue table drops TIME then RUN on narrow width, omits
 	};
 
 	const wide = formatQueueSection(baseQueue, { width: 120, maxWaiting: 3 });
-	assert.match(wide.heading, /^Queue \(1 active · 4\/32 queued · 1 closed omitted\)$/);
+	assert.match(wide.heading, /^Queue \(1 active · 4\/32 queued · 1 closed omitted; see pi-factory receipt\)$/);
 	assert.match(wide.tableLines[0]!, /#\s+REFERENCE\s+STATE\s+RUN\s+TIME\s+BRIEF/);
 	assert.match(wide.tableLines.join("\n"), /…a9935372/);
 	assert.doesNotMatch(wide.tableLines.join("\n"), /sub-done/);
@@ -633,7 +634,7 @@ test("Ticket 07: readable queue table drops TIME then RUN on narrow width, omits
 	assert.doesNotMatch(rendered, /^Factory pi-dev \(fac-1\)/m);
 	assert.doesNotMatch(rendered, /^Head:/m);
 	assert.doesNotMatch(rendered, /^Capacity:/m);
-	assert.match(rendered, /Queue \(1 active · 4\/32 queued · 1 closed omitted\)/);
+	assert.match(rendered, /Queue \(1 active · 4\/32 queued · 1 closed omitted; see pi-factory receipt\)/);
 	assert.match(rendered, /Slots: factory \+ checkout held by …a9935372/);
 
 	// monitor keeps queue heading and Slots: line even when height is short.
@@ -669,77 +670,8 @@ async function startFakeDaemonServer(t: test.TestContext, handler: (req: any) =>
 	return { socketPath, seen, dir };
 }
 
-async function runCliPty(args: string[], env: NodeJS.ProcessEnv, steps: Array<{ expect: string; send: string }>): Promise<{ status: number | null; output: string }> {
-	const bin = join(REPO_ROOT, "pi-factory");
-	const py = `
-import json, os, pty, select, subprocess, sys, time
-cmd = json.loads(sys.argv[1])
-steps = json.loads(sys.argv[2])
-master, slave = pty.openpty()
-proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
-os.close(slave)
-out = bytearray()
-pos = 0
-deadline = time.time() + 15
-for step in steps:
-    target = step["expect"].encode()
-    while out.find(target, pos) == -1:
-        if time.time() > deadline:
-            proc.kill()
-            sys.stdout.buffer.write(out)
-            sys.stderr.write(f"\\nTIMED OUT waiting for {step['expect']!r}\\n")
-            sys.exit(98)
-        r, _, _ = select.select([master], [], [], 0.1)
-        if r:
-            try:
-                chunk = os.read(master, 4096)
-                if not chunk: break
-                out.extend(chunk)
-            except OSError:
-                break
-        elif proc.poll() is not None:
-            break
-    idx = out.find(target, pos)
-    if idx == -1:
-        break
-    pos = idx + len(target)
-    os.write(master, step["send"].encode("latin1"))
-while time.time() < deadline:
-    r, _, _ = select.select([master], [], [], 0.1)
-    if r:
-        try:
-            chunk = os.read(master, 4096)
-            if not chunk: break
-            out.extend(chunk)
-        except OSError:
-            break
-    if proc.poll() is not None:
-        while select.select([master], [], [], 0.05)[0]:
-            try:
-                chunk = os.read(master, 4096)
-                if not chunk: break
-                out.extend(chunk)
-            except OSError:
-                break
-        break
-os.close(master)
-sys.stdout.buffer.write(out)
-proc.wait(timeout=5)
-sys.exit(proc.returncode if proc.returncode is not None else 99)
-`;
-	return await new Promise((resolve, reject) => {
-		const child = spawn("python3", ["-c", py, JSON.stringify([bin, ...args]), JSON.stringify(steps)], {
-			env,
-			stdio: ["ignore", "pipe", "pipe"],
-		});
-		let stdout = "";
-		let stderr = "";
-		child.stdout.on("data", chunk => { stdout += chunk.toString("utf8"); });
-		child.stderr.on("data", chunk => { stderr += chunk.toString("utf8"); });
-		child.on("error", reject);
-		child.on("close", status => resolve({ status, output: `${stdout}${stderr}`.replaceAll("\r", "") }));
-	});
-}
+const runCliPty = (args: string[], env: NodeJS.ProcessEnv, steps: Parameters<typeof runFactoryCliPty>[3]) =>
+	runFactoryCliPty(join(REPO_ROOT, "pi-factory"), args, env, steps);
 
 async function runCliNoTty(args: string[], env: NodeJS.ProcessEnv): Promise<{ status: number | null; stdout: string; stderr: string }> {
 	const bin = join(REPO_ROOT, "pi-factory");
