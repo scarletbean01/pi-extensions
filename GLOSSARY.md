@@ -420,6 +420,14 @@ _Avoid_: Droid, preset, workflow template, user template (a user-supplied bluepr
 A human-authored file that declares what one **Software factory** should be. Applying it publishes a new **Factory definition version** only when the factory differs from the file. It is the desired definition, not a record of what was published, and it holds no **Factory inputs**.
 _Avoid_: Manifest (a **Run**'s record), **Factory blueprint** (only a starting point for a draft)
 
+**Definition validity**:
+Whether a **Factory file** describes a graph that Bootstrap can publish. It does not depend on whether this machine could run that graph now.
+_Avoid_: Check (that means running a project's tests, as in **Check evidence**), readiness
+
+**Machine readiness**:
+Whether a given machine and environment can run a valid factory definition now: its commands and their versions, trust in the checkout, and a **Host**. The same definition can be ready under one environment and not under another, such as a shell and the **Factory daemon**.
+_Avoid_: Validity, preflight (for the result)
+
 **Factory daemon**:
 A long-running process that manages **Software factories** with no interactive Pi session open, and carries out the factory commands a person or script sends it.
 _Avoid_: Server, service, background manager

@@ -1,46 +1,78 @@
 # Bootstrap investment priorities
 
-**Keep Bootstrap as the control plane. Invest first in making runs easier to operate, then in isolating execution where the use case warrants it.** `pi-dev` is one factory definition, not the platform baseline. This is a proposal based on the local docs, ADRs, and earlier GitHub survey, not a security audit or a fresh benchmark.
+**Bootstrap is for configuring a factory graph and managing it. Invest first in making both possible from the terminal, for any factory.** The runtime is well ahead of the tools for defining a graph and operating it.
+
+Status as of 2027-01-02, starting from commit `93862db`. Based on the code, local docs, `BUGS.md`, and local run records. This is not a security audit or a fresh benchmark. The local `pi-dev` factory is temporary: its runs are used here only as evidence about the platform.
 
 ## What to preserve
 
-- **A configurable execution engine.** Static DAGs with fan-out and joins, bounded review loops, Pi agents, deterministic commands, and headless delegates already cover most of the workflows in the survey. The managed factory layer adds version-bound input queues, restarts, and human Direction requests without making every direct run a managed factory.
+- **A configurable execution engine.** Static DAGs with fan-out and joins, bounded review loops, Pi agents, deterministic commands, and headless delegates. The managed factory layer adds version-bound input queues, restarts, and human Direction requests without making every direct run a managed factory.
 - **Evidence over inference.** Keep delivery separate from acceptance, resource closure separate from execution settlement, and agent-reported success separate from current verification. A missing heartbeat or closed pane is not proof a writer stopped. A request ID deduplicates launch requests; it does not make side effects exactly-once.
-- **Explicit trade-offs.** Shared checkouts preserve the local editing workflow. Versioned definitions freeze the resolved workflow and declared policy, not the checkout, installed binaries, or extension contents. Bounded loops, stable prompt prefixes, and deterministic command nodes keep cost and behavior easier to reason about.
+- **Explicit trade-offs.** Shared checkouts preserve the local editing workflow. Versioned definitions freeze the resolved workflow and declared policy, not the checkout, installed binaries, or extension contents.
 
-## P0 — Make failure recovery routine
+## Where the app stands
 
-Build on the [current status and stuck-run work](.scratch/stuck-run-reporting/spec.md), rather than introducing a second recovery interface. The earlier `pi-dev` inspection showed why this matters: settlement withheld capacity while local execution could still resume. Holding capacity was the correct safe default; identifying the remaining process and the next safe action was the operator's burden.
+| Area | State now |
+| --- | --- |
+| Execution engine | **Strong:** static graphs, joins, bounded loops, three node kinds, versioned definitions, queues, restarts |
+| Seeing why a run is stuck | **Shipped:** recorded node errors, one next command, `pi-factory receipt`, retained failure traces ([ADR 0023](docs/adr/0023-retain-bounded-failure-evidence.md)) |
+| Configuring a graph | **Weak in the terminal:** `pi-factory apply` is the main path. Templates and previews need Pi |
+| Managing a factory | **Split:** everyday commands are in `pi-factory`; several others exist only as `/factory` in Pi |
+| Workspace and security isolation | **Not started** |
+| Workload baseline | **Partial:** telemetry shipped; the [benchmark](docs/token-benchmark/README.md) covers read-only work only |
 
-- For each stuck run, show the first actionable blocker, the exact node and attempt, what is known versus unconfirmed, and one safe next command or what the operator is waiting for. Keep detailed evidence available without burying the action. Reuse the same reasoning across `status`, `monitor`, and machine-readable output.
-- Test a small set of complete recovery journeys: interrupted launch before release, result saved but handoff not accepted, daemon restart during a hold, and cancellation with a surviving process. Assert that status is read-only, uncertain work is not replayed, and capacity is not released while a writer may resume. Distinguish a healthy human wait from a stuck run.
-- Add one documented smoke path for each supported Host and delegate adapter, with tested runtime versions and explicit gaps. Extend the existing test runner rather than creating a second compatibility suite.
+## P0: Configure a graph without guesswork
 
-**Measure:** operator steps and elapsed time to find the blocker and reach a safe resolution. Unsafe advice or premature capacity release is a regression even if recovery gets faster.
+Specified in [Create, validate and review a Factory file](.scratch/factory-file-authoring/spec.md).
 
-## P1 — Separate workspace isolation from security isolation
+Today the [guide](docs/factory-guide.md) tells a terminal user to start from a template by opening `/factory publish --template` in Pi, copying the expanded JSON, and cancelling. `apply` needs a running daemon and does not expand templates. Graph dry runs exist only through the `bootstrap_generate` tool in Pi.
 
-Today, `shared_cwd` is useful for trusted local work. Blocking Write scope detects observable net changes **after** execution; it does not prevent or roll back writes. Checkout-exclusive observation also serializes participating work on the same checkout when blocking Write scope or active Risk lanes require attribution. These are two different reasons to add an opt-in execution mode:
+1. **Validate and preview a Factory file without publishing it or needing the daemon.** Show the graph, each node's resolved model, tools, write scope and limits, worst-case attempts, and the first problem in each node, with its place in the file. Reuse the existing planner; do not write a second validator.
+2. **Start from a template in the terminal.** Write an expanded, editable Factory file from the built-in and user templates. Add a minimal graph with one agent and one command gate.
+3. **Show what an update changes** before `apply` publishes it, by node, including changes that come from a Persona or model alias.
 
-| Need | First experiment | Trade-off |
+**Measure:** time and attempts from an empty directory to a first accepted run, and errors found by validation rather than by a run.
+
+## P0: Manage every factory from one place
+
+These are Pi-only today: `metrics`, `outcome`, `settle`, `recover-node`, `restore`, `delete`, and constraint proposals. Bring them to `pi-factory` in order of need: first `settle` and `recover-node`, which an operator needs when something is stuck, then `restore` and `metrics`. Keep one implementation behind both interfaces, and keep the same confirmations.
+
+**Measure:** operator tasks that still require opening Pi.
+
+## P1: Let the graph express what real workflows need
+
+Local runs exposed two platform gaps. Each would affect any factory:
+
+- **Environment requirements.** One run passed review and then failed because agents got Node 22 and the tests needed 26. A definition should be able to declare required tools and versions, checked before the first node starts. The local Node install is fixed; the missing check is not.
+- **Delegate fallback.** Another run ended on a provider limit. The adapters already classify `rate-limit`, but delegate nodes have no ladder or fallback, and Restart reruns the whole plan. Start with one optional fallback delegate per node.
+
+Also consider a command gate and an agent review that both send work back to the same builder. Overlapping loops are rejected today, so a cheap failing test cannot be caught before paying for a review in the same loop. This needs an ADR, limited to nested loops with one shared target.
+
+## P1: Close the recovery gaps that remain
+
+These open entries in [`BUGS.md`](BUGS.md) can still mislead an operator or hold capacity:
+
+| Bug | Problem | Checked for this review |
 | --- | --- | --- |
-| Protect the operator's checkout and let independent briefs run in parallel | One disposable worktree per run, pinned to a base commit. Start with one builder and one trusted integration step that rejects a moved base or conflicting change. Prove cancellation and cleanup affect only run-owned resources. | More checkout and integration work; a Git worktree does **not** isolate credentials, processes, or the network. Defer per-node worktrees until per-run isolation proves useful. |
-| Verify a candidate without trusting the building agent | One fresh, network-disabled verifier with dependencies preloaded, gate policy loaded from a trusted base, and verification bound to the exact candidate and base. Recheck that identity before integration; keep push/merge authority out of the builder when adding remote delivery. | Images and dependency preparation cost time. An offline verifier does **not** sandbox the builder. If untrusted execution is required, separately pilot an OS-enforced runner with scoped mounts, credentials, network policy, and verified process teardown. |
+| BUG-198 | Status shows the first attempt's Write scope after a ladder climbs (the one open P1) | No; `BUGS.md` marks it confirmed at `f7cf6b8` |
+| BUG-221 | A crash during node recovery can leave it unable to resume | Yes: the hold is released before the recovery marker is written |
+| BUG-202 | A held process group is not explained to the operator | Partly: the kept-hold note names no release steps |
+| BUG-49 | Cancel after an interrupted launch releases write paths | No; needs a decision |
+| BUG-248, 252, 256 | `--takeover`, `finish_run`, and failed Restart report the wrong thing | No; recorded as unconfirmed |
 
-Use the existing [runner](docs/adr/0010-shared-node-runner-seam-and-two-axis-settlement.md) and [checkout observation](docs/adr/0022-separate-ladder-ownership-from-checkout-observation.md) boundaries. Keep shared checkout as the default. Make workspace and runner policies independently selectable, and never silently fall back from isolation if setup fails. [AgentRail](https://github.com/agentrail-co/software-factory) is a useful reference for the verifier and credential split; its documented guarantees are not a substitute for testing our own boundary.
+Confirm each before fixing it. Resolve BUG-49 first as a decision, since releasing a hold while a writer may resume breaks the rule above.
 
-**Measure:** verified throughput on two independent briefs, integration conflicts, cancellation/cleanup failures, and the time overhead of isolation. A candidate must not be able to weaken the policy that grades it; a different candidate must not inherit approval.
+Also put the deterministic and typecheck suites behind an automatic gate, such as a pre-push hook: nine type errors reached `main` without one. The typecheck is ready for that. The deterministic suite still has tests that fail when the machine is busy (BUG-274 and BUG-275), so fix those first or the gate will be ignored. Record the tested Pi, `hc`, Herdr, and delegate CLI versions. The installed Pi is 1.12.0, outside the versions the typecheck accepts (1.5.x–1.8.0 and 1.10.0), although the runtime suite passes on it (100 of 100).
 
-## P1 — Build a repeatable workload baseline
+## P2: Isolation and baseline
 
-Reuse the [token benchmark](docs/token-benchmark/README.md) and existing factory telemetry. Pin starting commits and use independently checked acceptance criteria. Start with a read-only review, a regression fix, and a multi-file change. Compare a single capable agent, a minimal Bootstrap graph with a command gate, and a cross-harness review loop. Add a separate interrupted-run scenario for recovery.
+- **Per-run worktree, as a graph option.** A failed run leaves its changes in the shared checkout for the next run to work around. Pilot one disposable worktree per run, pinned to a base commit, with a trusted integration step that rejects a moved base. Keep the shared checkout as the default. A worktree does **not** isolate credentials, processes, or the network.
+- **Trusted verifier or sandbox.** Start only for a real trust-boundary requirement: a fresh network-disabled verifier, gate policy from a trusted base, verification bound to the exact candidate. Never fall back silently if setup fails.
+- **Baseline.** Add a regression fix, a multi-file change, and an interrupted run to the benchmark.
 
-Record accepted changes out of all submitted briefs, interventions, attempts, elapsed time split into queue/launch/active work, tokens with coverage, and snapshot wall time on representative disk-backed checkouts. Record missing evidence as unavailable, not zero. Use the results to decide whether to optimize startup, snapshotting, or model ladders; do not weaken verification freshness merely to reduce scan time.
+## Deferred
 
-## P2 — Reduce adoption friction; defer graph expansion
+- [Issue intake and export](.scratch/factory-intake-export) and [CI/CD nodes](.scratch/cicd-nodes): ticketed and marked ready, but configuring and managing a graph comes first.
+- General cyclic routing and graph mutation. Revisit only for a real workflow the current model cannot express.
 
-- Make one starter factory work from a fresh install with a documented `apply → run → status` path, explicit prerequisites, and a no-push default. Let actual onboarding failures determine what belongs in CLI preflight. Keep `pi-dev` as an example alongside a minimal command-gated graph, not the reference architecture.
-- Add issue intake or PR delivery only when repeated manual work justifies it. Start with opt-in draft PRs; preserve trusted checks and explicit authority for external writes. [Machinist](https://github.com/owainlewis/machinist) and [Archon](https://github.com/coleam00/Archon) are references for this operator experience, not reasons to replace the runtime.
-- Don't add general cyclic routing, arbitrary graph mutation, or overlapping loops to match other products. Revisit [bounded child expansion](docs/adr/0011-bounded-hierarchical-child-expansion.md) only with a real workflow the current model cannot express economically. Treat [Open Factory Spec](https://github.com/warpdotdev/open-factory-spec) as design input until a concrete interoperability need justifies mapping its semantics.
-
-**First move:** finish the stuck-run operator path and use its recovery fixtures as a release gate. Run the workload baseline in parallel with that work. Choose the first isolation pilot by the actual pain: worktrees for checkout interference and throughput; trusted verification or sandboxing for a hard trust-boundary requirement.
+**First move:** validate and preview a Factory file from the terminal. Templates, update diffs, and environment requirements all build on it.
