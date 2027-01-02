@@ -3025,8 +3025,8 @@ function mountOrPatchLiveView(data, transition, stale) {
       graphSlot.append(graphCtrl.wrapper, detailPanel);
     } else {
       const graphFallback = resolveLiveGraphBanner(data, stateVal);
-      fallbackGraphSig = JSON.stringify(graphFallback);
-      graphSlot.append(banner(graphFallback.pillKey, undefined, T.run_graph, graphFallback.reason));
+      fallbackGraphSig = JSON.stringify([graphFallback, data?.restart_report ?? null]);
+      graphSlot.append(banner(graphFallback.pillKey, undefined, T.run_graph, graphFallback.reason), ...savedRestartReportNodes(data?.restart_report));
     }
 
     const liveChildren = [staleSlot, announcer, stateBanner, blockerSlot, leadEl, detailsEl, headSlot, steeringSlot, graphSlot];
@@ -3099,10 +3099,10 @@ function mountOrPatchLiveView(data, transition, stale) {
       ld.graphCtrl = null;
     }
     const graphFallback = resolveLiveGraphBanner(data, stateVal);
-    const nextFallbackSig = JSON.stringify(graphFallback);
+    const nextFallbackSig = JSON.stringify([graphFallback, data?.restart_report ?? null]);
     if (nextFallbackSig !== ld.fallbackGraphSig) {
       ld.fallbackGraphSig = nextFallbackSig;
-      ld.graphSlot.replaceChildren(banner(graphFallback.pillKey, undefined, T.run_graph, graphFallback.reason));
+      ld.graphSlot.replaceChildren(banner(graphFallback.pillKey, undefined, T.run_graph, graphFallback.reason), ...savedRestartReportNodes(data?.restart_report));
     }
   }
 
@@ -3225,14 +3225,21 @@ function createOverviewSteps(progress) {
   return { ids: progress.steps.map((st) => st.id).join("\u0000"), scroller, bar, meta, cells };
 }
 
-function patchOverviewSteps(ov, progress, stateVal) {
+/* The Restart report saved when a run settled, shown while that run's graph cannot be read. */
+function savedRestartReportNodes(report) {
+  if (!report || typeof report.summary !== "string" || !report.summary) return [];
+  return [el("h4", T.saved_restart_report(report.restart_seq, report.max_restarts)), el("div", report.summary, { class: "output-text" })];
+}
+
+function patchOverviewSteps(ov, progress, stateVal, report) {
   const slot = ov.stepsSlot;
   if (!progress) {
     ov.steps = null;
     const note = stateVal === "ended" ? T.overview_steps_not_kept : "";
-    if (ov.stepsNote !== note) {
-      ov.stepsNote = note;
-      slot.replaceChildren(...(note ? [el("p", note, { class: "grey-text text-darken-3" })] : []));
+    const sig = note && JSON.stringify([note, report ?? null]);
+    if (ov.stepsNote !== sig) {
+      ov.stepsNote = sig;
+      slot.replaceChildren(...(note ? [el("p", note, { class: "grey-text text-darken-3" }), ...savedRestartReportNodes(report)] : []));
     }
     return;
   }
@@ -3650,7 +3657,7 @@ function mountOrPatchOverview(data, transition, stale) {
   setTextIfChanged(ov.subline, sublineText);
   ov.subline.hidden = !sublineText;
 
-  patchOverviewSteps(ov, progress, stateVal);
+  patchOverviewSteps(ov, progress, stateVal, data?.restart_report);
 
   syncFactsGrid(ov.factsEl, ov.factNodesMap, ov.factOrderRef, data);
   ov.headSig = syncHeadSlot(ov.headSlot, stateVal === "deleted" ? null : data?.head_status, ov.headSig);

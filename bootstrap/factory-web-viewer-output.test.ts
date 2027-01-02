@@ -4618,3 +4618,28 @@ test("dependent node output scrubs upstream artifact paths in causes and disposi
 	assert.equal(text.includes(secretArt), false, `upstream artifact path leaked in dependent node output: ${text}`);
 	assert.ok(text.includes("[redacted-path]"), `expected [redacted-path] in dependent node output: ${text}`);
 });
+
+test("credential scrubbing keeps ordinary words and still removes short, Basic and JWT credentials", () => {
+	const scrub = (text: string) => sanitizeOutputText(text, 2000);
+	for (const prose of [
+		"Bearer authentication failed", "invalid api key: check settings", "Rejected credential: please verify.",
+		"Basic authentication required", "the Bearer token expired.",
+	]) assert.equal(scrub(prose), prose);
+	const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r";
+	for (const [text, secret] of [
+		["Authorization: Bearer token", "Bearer"],
+		["Authorization: Basic abc", "abc"],
+		[`"authorization":"Bearer abcd"`, "abcd"],
+		["Authorization=Bearer qwerty", "qwerty"],
+		["sent Bearer abcdefgh upstream", "abcdefgh"],
+		["invalid api key: hunter", "hunter"],
+		["sent Basic dXNlcjpwYXNz upstream", "dXNlcjpwYXNz"],
+		["sent Basic YTpi", "YTpi"],
+		[`token was ${jwt}.`, jwt],
+		[`id ${jwt}`, "dBjftJeZ4CVPmB92K27uhbUJU1p1r"],
+	] as const) {
+		const safe = scrub(text);
+		assert.equal(safe.includes(secret), false, safe);
+		assert.match(safe, /\[redacted-secret\]/, text);
+	}
+});

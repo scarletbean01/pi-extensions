@@ -2259,6 +2259,11 @@ test("fake hc launch failure raises bounded scrubbed attention with retry comman
 	assert.match(statusText.stdout, /\[redacted-secret\]/);
 	assert.equal(statusText.stdout.includes(secret), false);
 	assert.equal(statusText.stdout.includes(leakedPath), false);
+	const receiptText = runCli(["receipt", "launch-fail-cli", submitted.input_id], env);
+	assert.equal(receiptText.status, 0, `receipt stderr: ${receiptText.stderr}`);
+	assert.match(receiptText.stdout, /fake-hc-launch-boom/);
+	assert.equal(receiptText.stdout.includes(secret), false);
+	assert.equal(receiptText.stdout.includes(leakedPath), false);
 	assert.ok(statusText.stdout.includes(expectedRetry), `status text missing retry command:\n${statusText.stdout}`);
 	assert.ok(
 		statusText.stdout.indexOf(expectedRetry) < statusText.stdout.indexOf("fake-hc-launch-boom"),

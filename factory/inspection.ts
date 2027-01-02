@@ -125,6 +125,8 @@ import {
 	selectManagedRunsForCheckoutKey,
 	selectManagedRunsForFactory,
 	lookupRestartReportForAttemptLaunch,
+	restartReportFromStored,
+	selectRestartReportRow,
 	isReplacedDiscardedRestart,
 	remainingRestartsFor,
 	restartTriggerLabel,
@@ -2483,6 +2485,22 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 					steering,
 				} : undefined;
 			}).filter((item): item is NonNullable<typeof item> => item !== undefined);
+			let endedRestartReport: Inspection["ended_restart_report"];
+			const endedRun = annotatedAttempts.findLast(
+				a => a.release_authorized && (a.state === "settled" || a.state === "cleared") && a.settlement && !a.uncertainty?.length,
+			);
+			const endedRestart = endedRun && restartRows.find(r => r.from_attempt_id === endedRun.attempt_id);
+			if (endedRestart) {
+				try {
+					const row = selectRestartReportRow(db, endedRestart.restart_id);
+					if (row) endedRestartReport = {
+						attempt_id: endedRestart.from_attempt_id,
+						restart_seq: endedRestart.restart_seq,
+						max_restarts: endedRestart.max_restarts,
+						report_text: restartReportFromStored(endedRestart, row).report_text,
+					};
+				} catch { /* A damaged saved report is reported where a Restart would use it. */ }
+			}
 			const bound_policies: Record<string, Record<string, FactoryNodePolicySummary>> = {};
 			for (const boundVersion of new Set([...verifiedQueue.map(item => item.bound_version), ...attempts.map(item => item.bound_version)])) {
 				const retained = catalog.definitionsByVersion.get(boundVersion);
@@ -2500,6 +2518,7 @@ export function runPassiveReadOperation(ctx: PassiveInspectionContext, request: 
 				...(!checkoutBasis.head_bound ? { checkout_evidence_stand_in: checkoutBasis.version } : {}),
 				runtime_assumptions: FACTORY_RUNTIME_ASSUMPTIONS,
 				queue: queueWithAttempts,
+				...(endedRestartReport ? { ended_restart_report: endedRestartReport } : {}),
 				...ev,
 				attempts: annotatedAttempts,
 				head_status: effectiveHeadStatus,

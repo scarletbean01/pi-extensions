@@ -1549,6 +1549,8 @@ test("every mutating factory operation is refused with a single-sentence 'this f
 		if (!entry.endsWith(".ts")) continue;
 		const src = readFileSync(join(factoryDir, entry), "utf8");
 		for (const match of src.matchAll(/request\.action\s*===\s*"([a-z_]+)"/g)) {
+			// run.ts compares Factory daemon control requests too; "ping" is one and touches no factory.
+			if (entry === "run.ts" && match[1] === "ping") continue;
 			discoveredActions.add(match[1]!);
 		}
 	}

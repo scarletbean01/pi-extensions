@@ -207,6 +207,20 @@ test("A failed run is a failure item and a failed or partial result among the la
 	});
 });
 
+test("A failed run's card names the failing node's cause instead of the run-level reason", async (t) => {
+	await withViewer(t, async (boot) => {
+		const queue = queueWith({
+			entries: [row(1, "ref-bad", { disposition: "settled", run_outcome: "failed", attempt_id: "att-9", finished_at: "2026-12-21T11:00:00Z", failure_cause: "build: Compile error in module" })],
+			attention: attentionOf(attentionItem("failed_run", { attempt_id: "att-9", input_id: "in-1", reason: "run outcome is failed" })),
+		});
+		const app = await boot("?factory=fac_1", { [LIVE]: idleLive, [QUEUE]: queue });
+		const shown = text(cards(app)[0]);
+		assert.match(shown, /build: Compile error in module/);
+		assert.doesNotMatch(shown, /run outcome is failed|could not finish cleanly/);
+		app.dispose();
+	});
+});
+
 test("A finished result links to its receipt row; a failed run maps its input to a reference, else keeps the plain link", async (t) => {
 	await withViewer(t, async (boot) => {
 		const queue = queueWith({

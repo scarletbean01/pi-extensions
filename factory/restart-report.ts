@@ -39,6 +39,7 @@ import {
 	compileArtifactRedactionMatcher,
 	sanitizeOperatorText,
 	sanitizeOutputText,
+	trimClippedExcerptPartialPath,
 	type ArtifactRedactionMatcher,
 } from "./viewer/sanitize.ts";
 
@@ -232,6 +233,28 @@ function renderNodeStateLine(
 	};
 }
 
+/** A result envelope on stdout: its fields already are the result, so printing it again would only repeat them. */
+function isResultEnvelope(stdout: string): boolean {
+	try {
+		const value = JSON.parse(stdout) as { summary?: unknown; status?: unknown };
+		return typeof value?.summary === "string" || typeof value?.status === "string";
+	} catch {
+		return false;
+	}
+}
+
+/** The end of a failed command's stdout, where test runners put their failures. */
+function stdoutTail(
+	stdout: string,
+	maxChars: number,
+	blockedPaths: readonly string[],
+	matcher: ArtifactRedactionMatcher,
+): { text: string; truncated: boolean } {
+	const points = Array.from(sanitizeSingleLine(trimClippedExcerptPartialPath(stdout), 8192, blockedPaths, matcher).text);
+	if (points.length <= maxChars) return { text: points.join(""), truncated: false };
+	return { text: `…${points.slice(1 - maxChars).join("")}`, truncated: true };
+}
+
 function renderNodeBlock(
 	nodeId: string,
 	obs: ResolvedNodeObservation,
@@ -302,6 +325,12 @@ function renderNodeBlock(
 			if (!value) continue;
 			const excerpt = sanitizeSingleLine(value, budgets.causeMaxChars, blockedPaths, matcher);
 			lines.push(`  ${label}: ${excerpt.text}`);
+			truncated ||= excerpt.truncated;
+		}
+		const stdout = command?.stdout_excerpt;
+		if (stdout && stdout !== command.stderr_excerpt && !isResultEnvelope(stdout)) {
+			const excerpt = stdoutTail(stdout, budgets.causeMaxChars, blockedPaths, matcher);
+			if (excerpt.text) lines.push(`  Stdout: ${excerpt.text}`);
 			truncated ||= excerpt.truncated;
 		}
 	}

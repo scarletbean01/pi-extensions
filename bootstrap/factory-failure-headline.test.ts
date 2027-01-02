@@ -4,13 +4,13 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createManagerAuthority, factoryOperations, revokeManagerAuthority } from "../factory/operations.ts";
 import { buildPreviousRunReport } from "../factory/restart-report.ts";
-import { buildMarkdownReport, formatReportDigest } from "./reporting.ts";
+import { buildMarkdownReport, formatAgentStates, formatReportDigest } from "./reporting.ts";
 import { atomicJson, dispositionPath, dispositionRecord, expectationFor, parseCompletion, parseWorkerReady, processAlive, readJson, readyPath, resultPath, type BootstrapManifest, type WorkerConfig } from "./session-store.ts";
 import { commandFromConfig, serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
 import { verifyReadOnlyViewer } from "./test-support/factory-viewer-fixture.ts";
@@ -22,7 +22,7 @@ const NOISE = "npm warn deprecated glob@7";
 
 const skip = !existsSync("/proc/self/fd") && "delegate transcripts require /proc/self/fd";
 
-function setup(t: test.TestContext) {
+function setup(t: test.TestContext, terminal: object = { subtype: "success", is_error: false, result: ANSWER }) {
 	// The Delegate node's runner needs the system tools and user bus that confirm its process group has stopped.
 	const bus = Object.fromEntries(["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"].flatMap(key => process.env[key] ? [[key, process.env[key]!]] : []));
 	const f = serviceFixture(t, ["builder"], { env: bin => ({ ...bus, PATH: `${bin}:${process.env.PATH ?? ""}`, ANTHROPIC_API_KEY: "fake-claude-key" }) });
@@ -30,7 +30,7 @@ function setup(t: test.TestContext) {
 	writeFileSync(join(f.root, "bin", "claude"), `#!${process.execPath}
 if (process.argv.includes("--version")) { console.log("2.1.346 (Claude Code)"); process.exit(0); }
 console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "s-headline", claude_code_version: "2.1.346" }));
-console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false, session_id: "s-headline", result: ${JSON.stringify(ANSWER)} }));
+console.log(JSON.stringify({ type: "result", session_id: "s-headline", ...${JSON.stringify(terminal)} }));
 `, { mode: 0o755 });
 	const statePath = join(f.root, "factories.sqlite");
 	const coordinationPath = join(f.root, "factory-coordination.sqlite");
@@ -84,6 +84,7 @@ test("a failed settled Command node and Delegate node headline their own cause e
 		{ node_id: "review", kind: "delegate", sub_task: "Review", delegate: { harness: "claude", auth: "api_key" }, output_contract: { required_artifact_paths: ["missing.md"] } },
 	]);
 	await runNodes(t, run.manifest);
+	assert.match(f.cli("status", factoryId).replace(/\s+/g, " "), /Command exited with code 1.*FAIL: 2 assertions failed/, "an unsettled run shows the same cause");
 	const settled = await f.ops({ action: "settle_run", factory_id: factoryId, authority: f.authority });
 	assert.equal(settled.settled, true, settled.reason);
 	const completions = new Map(run.manifest.pane_manifest.map(entry => [entry.node_id,
@@ -137,6 +138,10 @@ test("a failed settled Command node and Delegate node headline their own cause e
 		assert.match(receipts.runs[0].nodes.find((node: any) => node.node_id === "check").failure.summary, causes.check!);
 	});
 
+	const states = formatAgentStates((await f.service.status(run.task_id, f.cwd)).agents);
+	assert.match(states, /\(check \(command\)\):.*Command exited with code 1.*Stderr: npm warn/);
+	assert.match(states, new RegExp(`\\(review\\):.*Last response: ${ANSWER.replace("!", "\\!")}`));
+
 	// Direct reports and the next Restart's report take the same cause, with stderr labelled as stderr.
 	const results = [...completions.values()].map(completion => ({ ...completion.result, ...(completion.delegate_evidence ? { delegate_evidence: completion.delegate_evidence } : {}) }));
 	for (const report of [formatReportDigest(results), buildMarkdownReport(results)]) {
@@ -154,7 +159,82 @@ test("a failed settled Command node and Delegate node headline their own cause e
 	if (!restart.ok) return;
 	assert.match(restart.report.report_text, /reported failure\): Command exited with code 1/);
 	assert.match(restart.report.report_text, /Stderr: npm warn/);
+	assert.match(restart.report.report_text, /Stdout: FAIL: 2 assertions failed/);
+	assert.equal(restart.report.report_text.split("FAIL: 2 assertions failed").length, 2, "stdout is carried once");
 	assert.doesNotMatch(restart.report.report_text, /Command failure/);
+
+	// A Deleted factory's retained run stays readable from the command, still presented as deleted.
+	await f.ops({ action: "delete", factory_id: factoryId, authority: f.authority, confirm: async () => true });
+	const deleted = f.cli("status", factoryId).replace(/\s+/g, " ");
+	assert.match(deleted, /deleted at /);
+	assert.match(deleted, /Factory was permanently deleted/);
+	assert.match(deleted, /Command exited with code 1/);
+	assert.doesNotMatch(deleted, /NEEDS YOU/);
+	const deletedJson = JSON.parse(f.cli("status", factoryId, "--json"));
+	assert.equal(deletedJson.factory.deleted, true);
+	assert.equal(deletedJson.needs_you, false);
+	assert.equal(deletedJson.graph.evidence, "available");
+	assert.deepEqual(deletedJson.nodes.map((node: any) => node.id).sort(), ["check", "contract", "review"]);
+});
+
+test("status keeps a succeeded settled run compact unless --verbose", { skip }, async t => {
+	const f = setup(t);
+	const { factoryId, run } = await f.launch("clean", [
+		{ node_id: "compile-step", kind: "command", command: process.execPath, args: ["-e", "console.log('built')"], sub_task: "Compile" },
+	]);
+	await runNodes(t, run.manifest);
+	const settled = await f.ops({ action: "settle_run", factory_id: factoryId, authority: f.authority });
+	assert.equal(settled.settled, true, settled.reason);
+	assert.doesNotMatch(f.cli("status", factoryId), /compile-step|Run graph/);
+	assert.match(f.cli("status", factoryId, "--verbose"), /compile-step/);
+});
+
+test("status prints a Delegate node's API error once", { skip }, async t => {
+	const apiError = "API Error: 401 invalid x-api-key";
+	const f = setup(t, { subtype: "success", is_error: true, api_error_status: 401, result: apiError });
+	const { factoryId, input, run } = await f.launch("rejected", [
+		{ node_id: "review", kind: "delegate", sub_task: "Review", delegate: { harness: "claude", auth: "api_key" } },
+	]);
+	await runNodes(t, run.manifest);
+	for (const args of [["status", factoryId], ["status", factoryId, "--verbose"]]) {
+		const text = f.cli(...args).replace(/\s+/g, " ");
+		assert.equal(text.split(apiError).length, 2, text);
+		assert.match(text, new RegExp(`Provider error: ${apiError}`));
+		assert.match(text, /Delegate error: /);
+	}
+	const settled = await f.ops({ action: "settle_run", factory_id: factoryId, authority: f.authority });
+	assert.equal(settled.settled, true, settled.reason);
+	const receipt = f.cli("receipt", factoryId, input.reference);
+	assert.equal(receipt.split(apiError).length, 2, receipt);
+	assert.match(receipt, /Delegate error: /);
+});
+
+test("node output gives a failed Command node the cause status gives, when none was recorded as text", { skip }, async t => {
+	const f = setup(t);
+	const failing = { kind: "command", command: process.execPath, args: ["-e", "process.exitCode = 1"] };
+	const { factoryId, run } = await f.launch("unworded", [
+		{ node_id: "disposed", ...failing, sub_task: "Disposed" },
+		{ node_id: "unsummarized", ...failing, sub_task: "Unsummarized" },
+	]);
+	const { session_dir: dir, pane_manifest: [disposed, unsummarized] } = run.manifest;
+	// Only the second node runs. The first has a disposition with no reason, the second a result with an empty summary.
+	const command = commandFromConfig(t, join(dir, `${unsummarized!.instance_id}.config.json`));
+	await command.start();
+	await command.beforeStart();
+	const spawnError = "spawn missing-tool ENOENT";
+	const record = readJson<any>(resultPath(dir, unsummarized!.instance_id));
+	record.result.command_evidence.spawn_error = spawnError;
+	record.result.summary = "";
+	atomicJson(resultPath(dir, unsummarized!.instance_id), record);
+	atomicJson(dispositionPath(dir, disposed!.instance_id), dispositionRecord(readJson<WorkerConfig>(join(dir, `${disposed!.instance_id}.config.json`)), "needs_attention", "", [], new Date().toISOString(), record.result.command_evidence));
+	const json = JSON.parse(f.cli("status", factoryId, "--json"));
+	assert.equal(json.node_diagnostics.unsummarized.failure.summary, spawnError);
+	await f.viewer(async get => {
+		for (const [node, field] of [["disposed", "disposition_reason"], ["unsummarized", "summary"]] as const) {
+			const output = await get(`/api/factories/${factoryId}/output?node=${node}`);
+			assert.equal(output.attempts[0][field], spawnError, JSON.stringify(output.attempts[0]));
+		}
+	});
 });
 
 test("an Agent that stopped without an Attempt output, and a cancelled Node, headline the recorded reason", async t => {
@@ -192,5 +272,33 @@ test("an Agent that stopped without an Attempt output, and a cancelled Node, hea
 		const output = await get(`/api/factories/${factoryId}/output?node=build`);
 		assert.equal(output.attempts[0].last_response, ANSWER);
 		assert.equal(output.attempts[0].error_message, crash);
+		const cancelled = await get(`/api/factories/${factoryId}/output?node=ship`);
+		assert.equal(cancelled.attempts[0].disposition_reason, cancelReason);
+		assert.equal(cancelled.attempts[0].error_message, "Worker was aborted");
+		assert.equal(cancelled.attempts[0].last_response, ANSWER);
 	});
+	const long = `${"long trace ".repeat(30)}END-OF-TRACE`;
+	writeFileSync(join(dir, `${build!.instance_id}.error.json`), JSON.stringify({ ...readJson<object>(join(dir, `${build!.instance_id}.error.json`)), provider_error: long }));
+	assert.doesNotMatch(f.cli("status", factoryId), /END-OF-TRACE/, "the default view excerpts");
+	assert.match(f.cli("status", factoryId, "--verbose").replace(/\s+/g, " "), /END-OF-TRACE/);
+});
+
+test("bootstrap_status redacts a result's artifact paths from its runner errors", { skip }, async t => {
+	const f = setup(t);
+	const { run } = await f.launch("private", [
+		{ node_id: "check", kind: "command", command: process.execPath, args: ["-e", "process.exitCode = 1"], sub_task: "Check" },
+	]);
+	await runNodes(t, run.manifest);
+	const { session_dir: dir, pane_manifest: [check] } = run.manifest;
+	const artifact = "reports/private-findings.txt";
+	const record = readJson<any>(resultPath(dir, check!.instance_id));
+	record.result.artifacts = [{ type: "file", path: artifact }];
+	record.result.command_evidence.spawn_error = `cannot open ${artifact}`;
+	atomicJson(resultPath(dir, check!.instance_id), record);
+	const states = formatAgentStates((await f.service.status(run.task_id, f.cwd)).agents);
+	assert.match(states, /Command error: cannot open \[redacted-path\]/);
+	for (const text of [states, formatReportDigest([record.result]), buildMarkdownReport([record.result])]) {
+		assert.match(text, /spawn_error=cannot open \[redacted-path\]/, "the command evidence line is redacted too");
+		assert.doesNotMatch(text, /cannot open reports/);
+	}
 });

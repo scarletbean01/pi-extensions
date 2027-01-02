@@ -556,9 +556,19 @@ test("A settled run whose steps are no longer mounted still reads as ended, with
 		const app = await boot("?factory=fac_1", { [LIVE]: ended, [QUEUE]: emptyQueue });
 		assert.equal(headings(app.content)[0], "Ended: Finished cleanly");
 		assert.match(text(app.content), /■ Ended/);
-		assert.match(text(app.content), /steps of a finished run are not kept/);
+		assert.match(text(app.content), /steps of this finished run are not available/);
 		assert.equal(app.content.querySelectorAll("table").length, 0);
 		assert.equal(app.content.querySelector("progress"), null);
+		app.dispose();
+	});
+});
+
+test("A settled run without readable evidence still shows its saved Restart report", async (t) => {
+	await withViewer(t, async (boot) => {
+		const ended = { factory_id: "fac_1", current_version: "v3", checked_at: CHECKED_AT, state: "ended", reason: "The most recent released run has a durable settlement.", run: { run_id: "run-1", attempt_id: "att-1", bound_version: "v3" }, outcome: "failed", settlement: "settled", capacity_release: "released", graph: { evidence: "unavailable", absence: "evidence unavailable", explanation: "Retained run session evidence is unavailable." }, restart_report: { restart_seq: 1, max_restarts: 2, summary: "SAVED_REPORT build failed" } };
+		const app = await boot("?factory=fac_1", { [LIVE]: ended, [QUEUE]: emptyQueue });
+		assert.match(text(app.content), /Saved report for restart 1 of 2/);
+		assert.match(text(app.content), /SAVED_REPORT build failed/);
 		app.dispose();
 	});
 });

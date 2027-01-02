@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { lstatSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 import { isInputFinal } from "../../bootstrap/factory-records.ts";
 import { deriveRunOutcome } from "../queue.ts";
 import type { AttemptSummary, InputReceipt, Inspection, PendingRestartView, ReceiptRunView, RestartRecordView } from "../operations.ts";
@@ -111,6 +114,49 @@ function sanitizeReceiptRuns(
 	}));
 }
 
+const MAX_CAUSE_CACHE_ENTRIES = 200;
+const MAX_FINGERPRINT_FILES = 5000;
+
+/** Names, sizes and times of every file of a run's session directory; undefined when that cannot be told cheaply. */
+function sessionFingerprint(sessionDir: string): string | undefined {
+	const hash = createHash("sha256");
+	let count = 0;
+	const walk = (dir: string): boolean => readdirSync(dir).sort().every(name => {
+		if (++count > MAX_FINGERPRINT_FILES) return false;
+		const path = join(dir, name);
+		const stat = lstatSync(path);
+		hash.update(`${path}\0${stat.size}\0${stat.mtimeMs}\0${stat.ctimeMs}\0${stat.ino}\n`);
+		return !stat.isDirectory() || walk(path);
+	});
+	try {
+		return walk(sessionDir) ? hash.digest("hex") : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Recent failure causes, so a poll re-reads a settled run's evidence only after its attempt record or any file in its
+ * session directory changed. A retry is a new attempt and so a new key; only causes read from available evidence are kept.
+ */
+export function createFailureCauseCache(maxEntries = MAX_CAUSE_CACHE_ENTRIES) {
+	const entries = new Map<string, string>();
+	return (attempt: AttemptSummary | undefined, identity: string, load: () => { cause?: string; keep: boolean }): string | undefined => {
+		const fingerprint = attempt && sessionFingerprint(join(attempt.canonical_checkout, ".pi", "agent-sessions", attempt.task_id));
+		const key = fingerprint && JSON.stringify([identity, attempt.attempt_id, attempt.updated_at, attempt.settlement?.settled_at, fingerprint]);
+		const cached = key ? entries.get(key) : undefined;
+		const loaded = cached === undefined ? load() : { cause: cached, keep: true };
+		if (key && loaded.keep && loaded.cause) {
+			entries.delete(key);
+			entries.set(key, loaded.cause);
+			if (entries.size > maxEntries) entries.delete(entries.keys().next().value!);
+		}
+		return loaded.cause;
+	};
+}
+
+export type FailureCauseCache = ReturnType<typeof createFailureCauseCache>;
+
 /** Operator-facing queue snapshot projected from a verified read-only Inspection. */
 export function queueSnapshot(
 	inspection: Inspection,
@@ -118,6 +164,7 @@ export function queueSnapshot(
 	filter: QueueFilter,
 	blockedPaths: readonly string[] = [],
 	readReceipt?: (reference: string) => InputReceipt,
+	causeCache: FailureCauseCache = createFailureCauseCache(),
 ) {
 	const damagedVersions = new Set(
 		inspection.versions.filter(v => Boolean(v.corrupt_reason)).map(v => v.version),
@@ -162,11 +209,16 @@ export function queueSnapshot(
 		for (const row of recent) {
 			if (row.disposition !== "settled" || (row.run_outcome !== "failed" && row.run_outcome !== "partial")) continue;
 			try {
-				const run = readReceipt(row.reference).runs?.find(item => item.attempt_id === row.attempt_id);
-				if (!run) continue;
-				const node = run.nodes?.find(node => node.failure && ["failed", "partial", "needs_attention"].includes(node.state));
-				const raw = node?.failure ? `${node.node_id}: ${node.failure.summary}` : run.error;
-				if (raw) recentCauses.set(row.input_id, sanitizeOperatorText(raw, 240, blockedPaths));
+				const attempt = inspection.queue.find(entry => entry.input_id === row.input_id)?.attempt;
+				const identity = JSON.stringify([factoryId, row.input_id, row.uncertain]);
+				const cause = causeCache(attempt, identity, () => {
+					const run = readReceipt(row.reference).runs?.find(item => item.attempt_id === row.attempt_id);
+					if (!run) return { keep: false };
+					const node = run.nodes?.find(node => node.failure && ["failed", "partial", "needs_attention"].includes(node.state));
+					const raw = node?.failure ? `${node.node_id}: ${node.failure.summary}` : run.error;
+					return { keep: run.evidence !== "unavailable", ...(raw ? { cause: sanitizeOperatorText(raw, 240, blockedPaths) } : {}) };
+				});
+				if (cause) recentCauses.set(row.input_id, cause);
 			} catch { /* Unavailable diagnostics do not make the queue unreadable. */ }
 		}
 	}

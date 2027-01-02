@@ -13,19 +13,39 @@ const GENERIC_PATH_RE = new RegExp(
 );
 const PEM_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g;
 const AUTH_HEADER_RE = /(["']?\bAuthorization\b["']?\s*:\s*["']?)(?:Bearer|Basic|Token)\s+[^\s"'`,;}\])]+/gi;
-const REJECTED_CREDENTIAL_RE = /(\b(?:invalid|incorrect|rejected) (?:credential|api key)(?: provided)?\s*:\s*)[A-Za-z0-9._~+\/-]+={0,2}/gi;
-const BEARER_TOKEN_RE = /(\bBearer\s+)[A-Za-z0-9._~+\/-]+={0,2}/gi;
+const REJECTED_CREDENTIAL_RE = /(\b(?:invalid|incorrect|rejected) (?:credential|api key)(?: provided)?\s*:\s*)([A-Za-z0-9._~+\/-]+={0,2})/gi;
+const BEARER_TOKEN_RE = /(\bBearer\s+)([A-Za-z0-9._~+\/-]+={0,2})/gi;
+/**
+ * The only words left readable after `Bearer` or "invalid api key:" outside an `Authorization` header.
+ * Anything else, however short or letters-only, is treated as the credential.
+ */
+const CREDENTIAL_CONTEXT_PROSE = new Set(("a an and are auth authentication authorization be check credential credentials does error expected expired "
+	+ "failed failure for from has header in invalid is key malformed missing must no not or please provided rejected required "
+	+ "scheme see set settings should the this to token tokens value verify was were with your").split(" "));
+// Redacted only when the value decodes to `user:password`, so "Basic authentication" stays readable.
+const BASIC_CREDENTIAL_RE = /(\bBasic\s+)([A-Za-z0-9+\/]{4,}={0,2})(?![A-Za-z0-9+\/=])/gi;
+const JWT_RE = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+){0,2}/g;
 const CREDENTIALED_URL_RE = /\b([a-z][a-z0-9+.-]*:\/\/)([^/\s:@?#]+:[^\s@?#]+)@/gi;
 const KNOWN_SECRET_TOKEN_RE = /\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{16,}|AIza[0-9A-Za-z_-]{30,})\b/g;
 const SENSITIVE_KV_RE = /((["']?)\b(?:[A-Z0-9_]*?(?:API_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_?KEY)|(?:api[_-]?key|secret|token|password|passwd|private[_-]?key))\b\2\s*[:=]\s*)(\[redacted-(?:secret|path)\]|"[^"\r\n]*"|'[^'\r\n]*'|[^\s"'`,;}\])]+)/gi;
+
+function redactUnlessProse(full: string, prefix: string, value: string): string {
+	return CREDENTIAL_CONTEXT_PROSE.has(value.replace(/\.+$/, "").toLowerCase()) ? full : `${prefix}[redacted-secret]`;
+}
+
+function redactBasicCredential(full: string, prefix: string, value: string): string {
+	return /^[^\x00-\x1f\x7f]*:[^\x00-\x1f\x7f]*$/.test(Buffer.from(value, "base64").toString("latin1")) ? `${prefix}[redacted-secret]` : full;
+}
 
 function scrubSecrets(text: string): string {
 	if (!text) return text;
 	return text
 		.replace(PEM_PRIVATE_KEY_RE, "[redacted-secret]")
 		.replace(AUTH_HEADER_RE, "$1[redacted-secret]")
-		.replace(BEARER_TOKEN_RE, "$1[redacted-secret]")
-		.replace(REJECTED_CREDENTIAL_RE, "$1[redacted-secret]")
+		.replace(BEARER_TOKEN_RE, redactUnlessProse)
+		.replace(REJECTED_CREDENTIAL_RE, redactUnlessProse)
+		.replace(BASIC_CREDENTIAL_RE, redactBasicCredential)
+		.replace(JWT_RE, "[redacted-secret]")
 		.replace(CREDENTIALED_URL_RE, "$1[redacted-secret]@")
 		.replace(KNOWN_SECRET_TOKEN_RE, "[redacted-secret]")
 		.replace(SENSITIVE_KV_RE, (full, prefix: string, _quote: string, rawVal: string) => {

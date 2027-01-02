@@ -365,6 +365,17 @@ test("settlement keeps the latest assistant text through a tool-only turn and sc
 	assert.doesNotMatch(JSON.stringify(error), /secret\.ts|synthetic-secret-value/);
 });
 
+test("a worker shut down before completing keeps its Failure trace", async t => {
+	const f = fixture(t);
+	await f.start();
+	await f.hooks.get("before_agent_start")!({ systemPrompt: "BASE" });
+	await f.hooks.get("message_end")!({ message: { role: "assistant", content: [{ type: "text", text: "Running the migration" }] } });
+	await f.hooks.get("session_shutdown")!({ reason: "quit" }, f.context);
+	const error = readJson<any>(join(f.root, `${f.config.instance_id}.error.json`));
+	assert.equal(error.error, "Worker exited before recording a result");
+	assert.equal(error.last_response, "Running the migration");
+});
+
 test("a Coms wake that arrives after the attempt was recorded as failed does not restart it", async t => {
 	// Coms hands over a held prompt once an aborted run settles, which is where the worker records the failure.
 	const f = fixture(t);

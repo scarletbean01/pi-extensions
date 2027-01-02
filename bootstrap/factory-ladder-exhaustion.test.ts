@@ -19,6 +19,7 @@ import {
 } from "./model-ladder.ts";
 import { atomicJson, readyPath, readJson, resultPath, type WorkerConfig } from "./session-store.ts";
 import { readNodeSuccessions, successionRecordPath } from "./succession-store.ts";
+import { formatAuthoritativeBriefWithMeta, parseTaskInput, taskInputPath } from "./contracts.ts";
 import { serviceFixture, workerFromConfig } from "./test-support/chain-fixture.ts";
 
 function assertFactoryMatchesViewerRequests(
@@ -584,6 +585,48 @@ test("unreachable rungs: all unreachable or last remaining unreachable allows Re
 			assert.equal(f.readRestartRows(pub.factory_id).length, 1);
 		}
 	}
+});
+
+// A plain Agent's crash reads `needs_attention`, which never restarts; a crash that uses up an unreachable Model ladder fails the run.
+test("a crashed Pi Agent's Failure trace reaches the automatic Restart's shared brief", async t => {
+	const f = makeFixture(t);
+	const pub = f.factory({
+		action: "publish",
+		name: "crash-restart",
+		draft: {
+			topology: "chain", task: "Crash", project_cwd: f.cwd, coms_extension: f.coms, restart: true,
+			agents: [{ node_id: "build", persona: "climber1", sub_task: "Build" }],
+		},
+	});
+	const auth = createManagerAuthority();
+	f.factory({ action: "resume", factory_id: pub.factory_id, authority: auth });
+	const inp = f.factory({ action: "submit", factory_id: pub.factory_id, authority: auth, reference: "crash", brief: "Work" });
+	const launch = await f.factory({ action: "launch", factory_id: pub.factory_id, input_id: inp.input_id, authority: auth });
+	const cfg = f.configs[0]!;
+	const worker = workerFromConfig(t, join(cfg.session_dir, `${cfg.instance_id}.config.json`), { model: { provider: "test-provider", id: "cheap-model" } });
+	await worker.start();
+	await worker.beforeStart();
+	await worker.hooks.get("message_end")!({ message: { role: "assistant", content: [{ type: "text", text: "Half-way through the migration" }] } });
+	await worker.hooks.get("agent_end")!({ messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "Connection error.: connect ECONNREFUSED 127.0.0.1:1" }] });
+	await worker.hooks.get("agent_settled")!({ aborted: false });
+	await worker.shutdown("quit");
+	markLeaseExited(f.cwd, launch.manifest.session_dir, cfg.instance_id);
+	markExitedReady(cfg);
+	await f.factory({ action: "advance_run", factory_id: pub.factory_id, authority: auth });
+	const settled = await f.factory({ action: "settle_run", factory_id: pub.factory_id, authority: auth });
+	assert.equal(settled.restart_pending?.restart_seq, 1, settled.reason);
+
+	const restarted = await f.factory({ action: "launch", factory_id: pub.factory_id, authority: auth });
+	const next = f.configs.at(-1)!;
+	assert.equal(next.task_id, restarted.task_id);
+	const input = parseTaskInput(readJson<unknown>(taskInputPath(next.session_dir, next.instance_id)), {
+		run_id: next.task_id, node_id: next.node_id, persona_name: next.persona_name,
+		instance_id: next.instance_id, attempt_id: next.attempt_id!,
+	});
+	const brief = formatAuthoritativeBriefWithMeta(next, input).text;
+	assert.match(brief, /Previous run report/);
+	assert.match(brief, /Last response: Half-way through the migration/);
+	assert.match(brief, /Provider error: Connection error\.: connect ECONNREFUSED/);
 });
 
 test("ladder cut short by run-wide max_total_attempts cap is treated as used up and blocks Restart", async t => {

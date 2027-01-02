@@ -6,12 +6,12 @@ Spec: `../spec.md` (stories 1–3, 15, 17, 18)
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Worker lifecycle hooks (`message_end`, `agent_end`, `agent_settled`, `session_shutdown`) track the current **Attempt**'s latest assistant text (falling back to the most recent non-empty assistant text block in that **Attempt** if the final turn was tool-call-only) and provider `errorMessage` when `stopReason` is `"error"`
-- [ ] Abnormal termination persists bounded, path- and credential-scrubbed `last_response` and `provider_error` (plus optional `captured_at`) on the attempt error record alongside existing `error` and `model_failure_cause` fields, without overwriting an existing **Attempt output** or an earlier more specific error record
-- [ ] Recognized `connection`, `authentication`, and `quota` failures preserve their existing `error` label and `model_failure_cause` while attaching the scrubbed **Failure trace**
-- [ ] `bootstrap_status` and `bootstrap_report` surface the **Failure trace** on failed and `needs_attention` **Nodes** alongside existing error fields
-- [ ] Active-run `pi-factory status <factory>` and viewer node output display the **Failure trace**, and attempts with both a non-executing disposition (`needs_attention` or `cancelled`) and a recorded error file still expose `error_message` and **Failure trace** fields in viewer output
-- [ ] ADR `0023` records the **Failure trace** capture and settled-run mounting trade-offs, and `bootstrap` documentation reflects scrubbed provider error capture
-- [ ] Covered via the Worker / Pi runtime seam and active-run CLI + viewer tests
+- [x] Worker lifecycle hooks (`message_end`, `agent_end`, `agent_settled`, `session_shutdown`) track the current **Attempt**'s latest assistant text (falling back to the most recent non-empty assistant text block in that **Attempt** if the final turn was tool-call-only) and provider `errorMessage` when `stopReason` is `"error"`
+- [x] Abnormal termination persists bounded, path- and credential-scrubbed `last_response` and `provider_error` (plus optional `captured_at`) on the attempt error record alongside existing `error` and `model_failure_cause` fields, without overwriting an existing **Attempt output** or an earlier more specific error record
+- [x] Recognized `connection`, `authentication`, and `quota` failures preserve their existing `error` label and `model_failure_cause` while attaching the scrubbed **Failure trace**
+- [x] `bootstrap_status` and `bootstrap_report` surface the **Failure trace** on failed and `needs_attention` **Nodes** alongside existing error fields
+- [x] Active-run `pi-factory status <factory>` and viewer node output display the **Failure trace**, and attempts with both a non-executing disposition (`needs_attention` or `cancelled`) and a recorded error file still expose `error_message` and **Failure trace** fields in viewer output
+- [x] ADR `0023` records the **Failure trace** capture and settled-run mounting trade-offs, and `bootstrap` documentation reflects scrubbed provider error capture
+- [x] Covered via the Worker / Pi runtime seam and active-run CLI + viewer tests

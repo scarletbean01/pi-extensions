@@ -2,7 +2,7 @@
 
 Non-blocking findings from ticket reviews. Blocking findings are not listed: each was fixed before its ticket was committed.
 
-Status is as of commit `f7cf6b8`, plus the findings from factory operations tickets 10 to 13 (BUG-236 to BUG-261), which were not rechecked when they were added, and from the factory error reporting review at `1500206` (BUG-262 to BUG-268): **75 open, 115 closed**.
+Status is as of commit `f7cf6b8`, plus the findings from factory operations tickets 10 to 13 (BUG-236 to BUG-261), which were not rechecked when they were added. BUG-262 to BUG-268, from the factory error reporting review at `1500206`, are fixed; its follow-up added BUG-269 to BUG-272, which are fixed too: **68 open, 126 closed**.
 
 Priorities:
 
@@ -57,40 +57,33 @@ In priority order, highest first. "Confirmed" says whether the problem was seen 
 | 39 | P3 | BUG-259 | A join with one failed source is not counted as starved | Behaviour | No |
 | 40 | P3 | BUG-260 | An ended holder with a pending request gets 15 s, not 60 s | Behaviour | No |
 | 41 | P3 | BUG-261 | The guide explains the 60 s limit only for nodes that cannot move | Messages, docs | No |
-| 42 | P3 | BUG-262 | Secret scrubbing hides ordinary words after "Bearer" | Behaviour | Yes |
-| 43 | P3 | BUG-263 | The Overview re-reads up to five failed inputs' Receipts on every poll | Behaviour | Yes |
-| 44 | P3 | BUG-264 | Viewer and README text about failures is out of date or broken | Messages, docs | Yes |
-| 45 | P3 | BUG-265 | `pi-factory status` does not show a Deleted factory's retained run | Behaviour | Yes |
-| 46 | P3 | BUG-266 | Viewer does not show the Restart report when the run directory is gone | Behaviour | Yes |
-| 47 | P3 | BUG-267 | The Restart report leaves out a failed command's stdout | Behaviour | Yes |
-| 48 | P3 | BUG-268 | Status can print a delegate API error twice | Behaviour | Yes |
-| 49 | P3 | BUG-206 | The settlement guards in cleanup have no test | Tests | No |
-| 50 | P3 | BUG-154 | Replacement error-file guard lacks loop coverage | Tests | No |
-| 51 | P3 | BUG-165 | Cancelled fallback exit guard lacks test | Tests | No |
-| 52 | P3 | BUG-133 | Duplicate builder review fallback is untested | Tests | No |
-| 53 | P3 | BUG-48 | Three fixes have no protecting test | Tests | No |
-| 54 | P3 | BUG-13 | Some readers of different attempt numbers have no test | Tests | No |
-| 55 | P3 | BUG-23 | The worker's forwarding of skip details is untested | Tests | No |
-| 56 | P3 | BUG-179 | Stats readable-runs sentence lacks test | Tests | No |
-| 57 | P3 | BUG-14 | One breakage is caught only by test timeouts | Tests | No |
-| 58 | P3 | BUG-230 | The "opens no checkout files" tests have no positive control | Tests | No |
-| 59 | P3 | BUG-244 | The stuck-run discard test accepts either exit status | Tests | No |
-| 60 | P3 | BUG-253 | The finished-but-held stop of `run` has no test | Tests | No |
-| 61 | P3 | BUG-254 | The "wait for it to finish before retrying" wording has no test | Tests | No |
-| 62 | P3 | BUG-257 | No test sends a signal at the `Proceed? [y/N]` prompt | Tests | No |
-| 63 | P3 | BUG-204 | Hard-to-read hold decision in subset cleanup | Tidying | Yes |
-| 64 | P3 | BUG-201 | Duplicate surviving-process-group hold block in the node runner | Tidying | Yes |
-| 65 | P3 | BUG-46 | The cancel branch of ladder finalizing is written twice | Tidying | No |
-| 66 | P3 | BUG-203 | Leftover parameters and a stale comment in the checkout observation policy | Tidying | Yes |
-| 67 | P3 | BUG-227 | The records-only lane reader claims more than it returns | Tidying | Yes |
-| 68 | P3 | BUG-225 | The visibility-or-plain status read is written out three times | Tidying | Yes |
-| 69 | P3 | BUG-226 | Status wrappers pass a long run of positional arguments | Tidying | Yes |
-| 70 | P3 | BUG-228 | `riskLaneParams` hides the parameter type's name | Tidying | Yes |
-| 71 | P3 | BUG-229 | A local import sits above the built-in ones | Tidying | Yes |
-| 72 | P3 | BUG-231 | Another copy of the module stub block | Tidying | Yes |
-| 73 | P3 | BUG-224 | Documents still say "verification evidence" where the glossary now says "Check evidence" | Tidying | Yes |
-| 74 | P3 | BUG-245 | Another copy of the worker-session refusal text | Tidying | No |
-| 75 | P3 | BUG-246 | `isDiscardChoices` does not require `attempt_id` on a running entry | Tidying | No |
+| 42 | P3 | BUG-206 | The settlement guards in cleanup have no test | Tests | No |
+| 43 | P3 | BUG-154 | Replacement error-file guard lacks loop coverage | Tests | No |
+| 44 | P3 | BUG-165 | Cancelled fallback exit guard lacks test | Tests | No |
+| 45 | P3 | BUG-133 | Duplicate builder review fallback is untested | Tests | No |
+| 46 | P3 | BUG-48 | Three fixes have no protecting test | Tests | No |
+| 47 | P3 | BUG-13 | Some readers of different attempt numbers have no test | Tests | No |
+| 48 | P3 | BUG-23 | The worker's forwarding of skip details is untested | Tests | No |
+| 49 | P3 | BUG-179 | Stats readable-runs sentence lacks test | Tests | No |
+| 50 | P3 | BUG-14 | One breakage is caught only by test timeouts | Tests | No |
+| 51 | P3 | BUG-230 | The "opens no checkout files" tests have no positive control | Tests | No |
+| 52 | P3 | BUG-244 | The stuck-run discard test accepts either exit status | Tests | No |
+| 53 | P3 | BUG-253 | The finished-but-held stop of `run` has no test | Tests | No |
+| 54 | P3 | BUG-254 | The "wait for it to finish before retrying" wording has no test | Tests | No |
+| 55 | P3 | BUG-257 | No test sends a signal at the `Proceed? [y/N]` prompt | Tests | No |
+| 56 | P3 | BUG-204 | Hard-to-read hold decision in subset cleanup | Tidying | Yes |
+| 57 | P3 | BUG-201 | Duplicate surviving-process-group hold block in the node runner | Tidying | Yes |
+| 58 | P3 | BUG-46 | The cancel branch of ladder finalizing is written twice | Tidying | No |
+| 59 | P3 | BUG-203 | Leftover parameters and a stale comment in the checkout observation policy | Tidying | Yes |
+| 60 | P3 | BUG-227 | The records-only lane reader claims more than it returns | Tidying | Yes |
+| 61 | P3 | BUG-225 | The visibility-or-plain status read is written out three times | Tidying | Yes |
+| 62 | P3 | BUG-226 | Status wrappers pass a long run of positional arguments | Tidying | Yes |
+| 63 | P3 | BUG-228 | `riskLaneParams` hides the parameter type's name | Tidying | Yes |
+| 64 | P3 | BUG-229 | A local import sits above the built-in ones | Tidying | Yes |
+| 65 | P3 | BUG-231 | Another copy of the module stub block | Tidying | Yes |
+| 66 | P3 | BUG-224 | Documents still say "verification evidence" where the glossary now says "Check evidence" | Tidying | Yes |
+| 67 | P3 | BUG-245 | Another copy of the worker-session refusal text | Tidying | No |
+| 68 | P3 | BUG-246 | `isDiscardChoices` does not require `attempt_id` on a running entry | Tidying | No |
 
 ## Details of bugs not fixed
 
@@ -304,41 +297,6 @@ In the same order as the table.
 - **What happens:** the minute for an ended holder is mentioned only in the bullet above.
 - **Fix:** mention both.
 
-#### BUG-262: Secret scrubbing hides ordinary words after "Bearer"
-- **Where:** `factory/viewer/sanitize.ts` (`BEARER_TOKEN_RE`, `REJECTED_CREDENTIAL_RE`). **Found:** factory error reporting review 1. **Owner:** none yet.
-- **What happens:** any word after "bearer" is treated as a secret, so "Bearer authentication failed" becomes "Bearer [redacted-secret] failed" and "invalid api key: check settings" loses "check". A bare JWT and a bare `Basic <value>` are still not scrubbed. Seen by running the sanitizer.
-- **Fix:** require a token-like value (length or digits) after the word, and add the JWT and `Basic` forms.
-
-#### BUG-263: The Overview re-reads up to five failed inputs' Receipts on every poll
-- **Where:** `factory/viewer/queue.ts` (`recentCauses`), `factory/viewer/server.ts` (`/queue?filter=all`). **Found:** factory error reporting review 1. **Owner:** none yet.
-- **What happens:** the Overview polls every 2 s, and each queue read loads the run evidence of every run of up to five recent failed inputs, although settled evidence rarely changes. By reading; the cost was not measured.
-- **Fix:** cache the cause per settled attempt, or read only the matching run.
-
-#### BUG-264: Viewer and README text about failures is out of date or broken
-- **Where:** `docs/factory-web-viewer.md` ("Returned fields"), `bootstrap/README.md` (Model failures), `factory/viewer/assets/safe.js` (`overview_steps_not_kept`). **Found:** factory error reporting review 1. **Owner:** none yet.
-- **What happens:** the viewer guide does not list `last_response` and `provider_error`; the README has a sentence joined as "`quota`); When an Agent"; the Overview still says the steps of a finished run are not kept, when they are now kept and only missing if the evidence is unavailable.
-- **Fix:** correct all three.
-
-#### BUG-265: `pi-factory status` does not show a Deleted factory's retained run
-- **Where:** `factory/status.ts` (`collectFactoryEvidence`, the `!inspection.deleted` guard). **Found:** factory error reporting review 1. **Owner:** none yet.
-- **What happens:** the viewer shows the last run's graph and failure for a Deleted factory, but the command shows neither. The spec asks for both. Seen by running it.
-- **Fix:** load the retained run for Deleted factories too, or record that the command leaves it out on purpose.
-
-#### BUG-266: Viewer does not show the Restart report when the run directory is gone
-- **Where:** `factory/viewer/live.ts` (ended state with unavailable evidence). **Found:** factory error reporting review 1. **Owner:** none yet.
-- **What happens:** the spec (story 12) asks for any saved Restart report summary to stay visible after the session directory is removed; only settlement details are shown. By reading.
-- **Fix:** show the saved report summary next to the unavailable message.
-
-#### BUG-267: The Restart report leaves out a failed command's stdout
-- **Where:** `factory/restart-report.ts` (`renderNodeBlock`). **Found:** factory error reporting fixes review. **Owner:** none yet.
-- **What happens:** the report carries the summary and stderr only, so a test failure printed on stdout does not reach the next run. By reading.
-- **Fix:** include a bounded excerpt of the result detail within the 8 KiB cap.
-
-#### BUG-268: Status can print a delegate API error twice
-- **Where:** `factory/status-view.ts` (`nodeRow`). **Found:** factory error reporting fixes review. **Owner:** none yet.
-- **What happens:** `Detail:` and `Provider error:` can carry the same message. By reading.
-- **Fix:** skip the detail when it only repeats the provider error.
-
 #### BUG-206: The settlement guards in cleanup have no test
 - **Where:** `bootstrap/repair-cleanup.ts` (`closeOwnedEntries`: `stillHeld`, `readyStopped`, `subsetInstanceIds`). **Found:** parallel-02 review 2, by removing each one.
 - **What happens:** the behaviour is correct today, but removing any of the three leaves the related tests passing. They keep a live writer from being marked settled.
@@ -481,7 +439,7 @@ In the same order as the table.
 
 ## Fixed
 
-The full text of each entry is in the git history of this file (last in `f7cf6b8`).
+The full text of each entry is in the git history of this file (last in `f7cf6b8`; for BUG-262 to BUG-268, in `4388d4f`). BUG-269 to BUG-272 were fixed before their entries were committed.
 
 | Bug | Problem | Status | Fixed in |
 |---|---|---|---|
@@ -600,6 +558,17 @@ The full text of each entry is in the git history of this file (last in `f7cf6b8
 | BUG-233 | Direction and alignment docs name the previous storage version | Fixed | Factory daemon ticket 08 |
 | BUG-236 | A failed inspection skips releasing the factory after `run` | Fixed | Factory operations ticket 12 |
 | BUG-239 | The killed-run test leaves a temporary directory | Fixed | Factory operations ticket 12 |
+| BUG-262 | Secret scrubbing hides ordinary words after "Bearer" | Fixed | Error reporting follow-up |
+| BUG-263 | The Overview re-reads up to five failed inputs' Receipts on every poll | Fixed | Error reporting follow-up |
+| BUG-264 | Viewer and README text about failures is out of date or broken | Fixed | Error reporting follow-up |
+| BUG-265 | `pi-factory status` does not show a Deleted factory's retained run | Fixed | Error reporting follow-up |
+| BUG-266 | Viewer does not show the Restart report when the run directory is gone | Fixed | Error reporting follow-up |
+| BUG-267 | The Restart report leaves out a failed command's stdout | Fixed | Error reporting follow-up |
+| BUG-268 | Status can print a delegate API error twice | Fixed | Error reporting follow-up |
+| BUG-269 | Receipt text can print a delegate API error twice | Fixed | Minor findings follow-up |
+| BUG-270 | `bootstrap_status` does not redact artifact paths in runner errors | Fixed | Minor findings follow-up |
+| BUG-271 | The deterministic suite ran close to its 360 s default time limit; it is now 900 s | Fixed | Minor findings follow-up |
+| BUG-272 | Viewer node output does not take a failed attempt's cause from the shared failure summary | Fixed | Minor findings follow-up |
 
 ### Notes by ticket
 

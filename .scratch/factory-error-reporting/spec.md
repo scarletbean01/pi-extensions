@@ -1,7 +1,6 @@
 # Surface Failure Traces and Attempt Outputs in Factory Status and Viewer
 
-Status: ready-for-agent
-Labels: ready-for-agent
+Status: done
 Prepared: 2027-01-01 from a grill-with-docs session. Vocabulary follows `GLOSSARY.md` (**Software factory**, **Factory input**, **Launch attempt**, **Run**, **Run outcome**, **Node**, **Command node**, **Delegate node**, **Agent**, **Attempt**, **Attempt output**, **Attempt status**, **Failure trace**, **Restart**, **Settlement**, **Attention item**, **Factory daemon**, **Host**).
 
 ## Problem Statement

@@ -920,7 +920,7 @@ function enrichNeedsYouAndAttention(params: {
 
 	const attention: StatusAttentionSummary | null = params.attention
 		? (() => {
-			if (synthesizedAttention.length === 0) {
+			if (synthesizedAttention.length === 0 || inspection.deleted) {
 				return { ...params.attention, items: existingItems };
 			}
 			return {
@@ -942,11 +942,13 @@ function enrichNeedsYouAndAttention(params: {
 		? { ...summary, attention_count: summary.attention_count + synthesizedAttention.length }
 		: summary;
 
+	// A Deleted factory's retained run stays readable, but nothing in it can wait for a person.
+	const waiting = inspection.deleted ? [] : needsYouItems;
 	return {
 		attention,
 		summary: nextSummary,
-		needsYou: needsYouItems.length > 0,
-		needsYouItems,
+		needsYou: waiting.length > 0,
+		needsYouItems: waiting,
 	};
 }
 
@@ -956,7 +958,7 @@ function collectFactoryEvidence(reader: ViewerReader, factoryId: string, daemon?
 	const queue = buildQueueView(inspection, false);
 	let runObservations: ReadonlyMap<string, ResolvedNodeObservation> | undefined;
 	let runBlockedPaths: readonly string[] = blockedPaths;
-	const retained = !inspection.deleted && releases.length === 0
+	const retained = releases.length === 0
 		? loadRetainedRunForOutput(factoryId, undefined, inspection, reader.indexRoot,
 			version => reader.op({ action: "inspect", factory_id: factoryId, version })) : undefined;
 	const live = liveSnapshot(inspection, releases, blockedPaths, resolved => {

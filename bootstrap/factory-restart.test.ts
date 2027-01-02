@@ -1308,6 +1308,34 @@ test("previous run report carries scrubbed errors from an attempt without output
 	assert.doesNotMatch(result.report.report_text, /synthetic-restart-token|factories\.sqlite/);
 });
 
+test("the saved Restart report stays visible after the settled run's directory is removed", async t => {
+	const f = restartFixture(t);
+	const fac = f.publish("removed-evidence", { ...f.draft, restart: true });
+	const authority = f.makeAuthority();
+	f.open()({ action: "resume", factory_id: fac.factory_id, authority });
+	f.open()({ action: "submit", factory_id: fac.factory_id, reference: "removed", brief: "Work", authority });
+	const run = await f.open()({ action: "launch", factory_id: fac.factory_id, authority });
+	await f.runWorkers(run.task_id, { builder: { status: "failure", summary: `SAVED_SUMMARY Bearer synthetic-live-token` } });
+	const settled = await f.open()({ action: "settle_run", factory_id: fac.factory_id, authority });
+	assert.equal(settled.settled, true, settled.reason);
+	const live = () => readFactoryStatusDetail(createViewerReader({ statePath: f.dbPath, coordinationPath: f.coordinationPath, env: { PI_BOOTSTRAP_STATE_DIR: f.stateDir }, home: f.home }), fac.factory_id).live as any;
+	assert.equal(live().graph.evidence, "available");
+	assert.equal(live().restart_report, undefined, "a readable run shows its own evidence");
+
+	rmSync(run.manifest.session_dir, { recursive: true });
+	const removed = live();
+	assert.equal(removed.graph.evidence, "unavailable");
+	assert.equal(removed.restart_report.restart_seq, 1);
+	assert.match(removed.restart_report.summary, /SAVED_SUMMARY/);
+	assert.doesNotMatch(removed.restart_report.summary, /synthetic-live-token/);
+	assert.ok(Array.from(removed.restart_report.summary as string).length <= 2000);
+	// The Receipt keeps the run's metadata and says its node evidence is gone.
+	const receipt = f.open()({ action: "receipt", factory_id: fac.factory_id, reference: "removed", includeRunDetails: true });
+	assert.equal(receipt.runs![0]!.outcome, "failed");
+	assert.equal(receipt.runs![0]!.evidence, "unavailable");
+	assert.equal(receipt.runs![0]!.nodes, undefined);
+});
+
 test("restarted run receives previous run's scrubbed, separated report without transcripts, logs, or brief drift", async t => {
 	const draft = {
 		topology: "graph",

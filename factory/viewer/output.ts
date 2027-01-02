@@ -29,6 +29,7 @@ import {
 	type ResolvedRunObservations,
 } from "./attempt-resolution.ts";
 import type { TypedAbsence } from "./inspect.ts";
+import { recordedCause } from "../failure-summary.ts";
 import {
 	collectArtifactPathTokens,
 	compileArtifactRedactionMatcher,
@@ -894,7 +895,8 @@ function projectAttemptFromObservation(
 	if (obs.has_disposition && obs.disposition_record) {
 		const disp = obs.disposition_record;
 		const dispositionReason = sanitizeOutputText(
-			disp.reason || `Recorded disposition: ${disp.state}.`,
+			// A failed attempt gives the same cause as status, even when its disposition records no reason.
+			recordedCause(obs, blockedPaths, causeArtifactMatcher) || disp.reason || `Recorded disposition: ${disp.state}.`,
 			OUTPUT_DISPOSITION_REASON_MAX_CHARS,
 			blockedPaths,
 			causeArtifactMatcher,
@@ -937,7 +939,7 @@ function projectAttemptFromObservation(
 		const artifactMatcher = sharedArtifactMatcher ?? compileArtifactRedactionMatcher(
 			collectArtifactPathTokens(res.artifacts, projectCwd),
 		);
-		const summary = sanitizeOutputText(res.summary, OUTPUT_SUMMARY_MAX_CHARS, blockedPaths, artifactMatcher);
+		const summary = sanitizeOutputText(res.summary || recordedCause(obs, blockedPaths, artifactMatcher) || "", OUTPUT_SUMMARY_MAX_CHARS, blockedPaths, artifactMatcher);
 		const rawDetail = typeof res.detail === "string" ? res.detail : "";
 		const detail = sanitizeOutputText(rawDetail, OUTPUT_DETAIL_MAX_CHARS, blockedPaths, artifactMatcher);
 		const verification = buildBoundedList(res.verification, OUTPUT_LIST_MAX_ITEMS, v =>

@@ -111,6 +111,8 @@ export interface AgentState extends FailureTrace {
 	working_directory?: string;
 	command_evidence?: CommandEvidence;
 	delegate_evidence?: DelegateEvidence;
+	/** Paths of the result's artifacts, kept only to redact them from runner errors. Not shown. */
+	artifact_paths?: string[];
 	model_failure_cause?: ModelFailureCause;
 	/** Current model for a ladder node (derived from durable records via `model-ladder.ts`). */
 	current_model?: string;
@@ -1732,6 +1734,7 @@ export function observeRunStatus(
 			state.result_status = completion.result.status; state.summary = completion.result.summary; state.delivery = completion.delivery;
 			if (completion.result.command_evidence) state.command_evidence = completion.result.command_evidence;
 			if (completion.delegate_evidence) state.delegate_evidence = completion.delegate_evidence;
+			if (completion.result.artifacts?.length) state.artifact_paths = completion.result.artifacts.flatMap(artifact => artifact.path ? [artifact.path] : []);
 			state.usage = readCompletionUsage(completion, entry.kind);
 			if (state.state !== "closed") state.state = "done";
 			let routes: Array<{ instance: string; attempt: number }> = outboundTargets.map(instance => ({ instance, attempt: 1 }));

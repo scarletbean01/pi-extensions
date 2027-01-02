@@ -14,7 +14,7 @@ import { resolveRunObservations, type ResolvedRunObservations } from "./attempt-
 import { enforceOutputResponseBudget, findRetainedEndedAttempt, loadRetainedRunForOutput, nodeOutputSnapshot, readVerifiedRetainedIndexManifest, type NodeOutputSnapshotOptions } from "./output.ts";
 import { absentProposalsSnapshot, proposalsSnapshot, unavailableProposalsSnapshot } from "./proposals.ts";
 import { viewerSteeringForHistoricalManifest, viewerSteeringForRelease, type ViewerSteeringSnapshot } from "./steering.ts";
-import { queueSnapshot, receiptSnapshot, unavailableQueueSnapshot } from "./queue.ts";
+import { createFailureCauseCache, queueSnapshot, receiptSnapshot, unavailableQueueSnapshot } from "./queue.ts";
 import { summarizeFactories, type FactorySummary, type SummaryBounds } from "./summary.ts";
 import { absentRequestsSnapshot, collectRequestBlockedPaths, createViewerDirectionReader, projectViewerDeletion, requestsSnapshot, sanitizeOperatorText, unavailableRequestsSnapshot } from "./requests.ts";
 
@@ -188,6 +188,7 @@ export async function startViewer(
     home: options.home,
   });
   let boundPort: number | undefined;
+  const failureCauses = createFailureCauseCache();
   type FactoriesPayload = {
     factories: Array<{ factory_id: string; name: string; current_version: string; management: string; summary?: FactorySummary }>;
     deleted: Array<{ factory_id: string; name: string; current_version: string; management: string; deleted: true; deletion?: ReturnType<typeof projectViewerDeletion> }>;
@@ -392,7 +393,7 @@ export async function startViewer(
             if (filter !== "open" && filter !== "all") { json(res, 400, { error: "Invalid queue filter" }); return; }
             const result = op({ action: "inspect", factory_id: id });
             json(res, 200, queueSnapshot(result, id, filter, blockedPaths,
-              reference => op({ action: "receipt", factory_id: id, reference, includeRunDetails: true }))); return;
+              reference => op({ action: "receipt", factory_id: id, reference, includeRunDetails: true }), failureCauses)); return;
           }
           if (view === "receipts") {
             let reference: string;

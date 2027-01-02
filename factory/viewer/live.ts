@@ -8,9 +8,11 @@ import {
   type ResolvedRunObservations,
 } from "./attempt-resolution.ts";
 import { headSummary, nodeLink, type TypedAbsence } from "./inspect.ts";
-import { deletionMarkerFields, sanitizeOperatorText } from "./sanitize.ts";
+import { deletionMarkerFields, sanitizeOperatorText, sanitizeOutputText } from "./sanitize.ts";
 
 export { assertRegularFileIfExists };
+
+const SAVED_REPORT_MAX_CHARS = 2000;
 
 function projectGraph(
   factoryId: string,
@@ -339,6 +341,12 @@ export function liveSnapshot(
       // A Deleted factory keeps its retained run inspectable, but has no queue head or launch blocker.
       ...(inspection.deleted ? { reason: `${deletedReason} ${baseReason}` } : endedHeadExtras(head_status, head, baseReason)),
       run: { run_id: ended.task_id, attempt_id: ended.attempt_id, bound_version: ended.bound_version, ...(ended.release_authorized_at ? { started_at: ended.release_authorized_at } : {}) },
+      // With the run's own evidence gone, the report saved for its Restart is what still says why it ended.
+      ...(!graph && inspection.ended_restart_report?.attempt_id === ended.attempt_id ? { restart_report: {
+        restart_seq: inspection.ended_restart_report.restart_seq,
+        max_restarts: inspection.ended_restart_report.max_restarts,
+        summary: sanitizeOutputText(inspection.ended_restart_report.report_text, SAVED_REPORT_MAX_CHARS, blockedPaths),
+      } } : {}),
       graph: graph ?? {
         evidence: "unavailable" as const,
         absence: "evidence unavailable" as const,

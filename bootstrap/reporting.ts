@@ -10,7 +10,7 @@ import { aggregateRun, executionFromResult, type CauseRef, type ExecutionState, 
 import { renderGraph } from "./graph-view.ts";
 import type { NonConvergenceSuspicion } from "./non-convergence.ts";
 import { projectRunnerFailure } from "../factory/failure-summary.ts";
-import { collectArtifactPathTokens } from "../factory/viewer/sanitize.ts";
+import { collectArtifactPathTokens, sanitizeOperatorText } from "../factory/viewer/sanitize.ts";
 import { nodeIdentity, nodeLabel, type BootstrapManifest, type CommandEvidence, type ReportEntry, type ReportEscalationSummary } from "./session-store.ts";
 import type { AgentState, CancelResult, PlanPreview, SteeringProjection } from "./lifecycle.ts";
 import type { HandoffView } from "./handoff.ts";
@@ -113,7 +113,18 @@ const exitSummary = (ev: CommandEvidence) => ev.spawn_error
 	? `signal=${ev.signal}`
 	: `exit=${ev.exit_code}`;
 
-function commandEvidenceBadge(ev?: CommandEvidence, cmd?: string, wd?: string): string {
+/** Command evidence whose error texts are safe to print: bounded, and without the result's artifact paths. */
+function printableEvidence(ev: CommandEvidence, artifactTokens: readonly string[] = []): CommandEvidence {
+	const safe = (text: string) => sanitizeOperatorText(text, 1024, [], artifactTokens);
+	return {
+		...ev,
+		...(ev.spawn_error ? { spawn_error: safe(ev.spawn_error) } : {}),
+		...(ev.termination_error ? { termination_error: safe(ev.termination_error) } : {}),
+	};
+}
+
+function commandEvidenceBadge(saved?: CommandEvidence, cmd?: string, wd?: string, artifactTokens: readonly string[] = []): string {
+	const ev = saved && printableEvidence(saved, artifactTokens);
 	if (!ev && !cmd) return "";
 	if (!ev) return ` [command=${clip(cmd!, 80)}${wd ? `; wd=${clip(wd, 80)}` : ""}]`;
 	const extras = [
@@ -276,8 +287,9 @@ export function formatAgentStates(agents: AgentState[], topology?: BootstrapMani
 		const unreviewed = agent.unreviewed_attempts?.length
 			? ` [unreviewed later result${agent.unreviewed_attempts.length > 1 ? "s" : ""}: ${agent.unreviewed_attempts.map(u => `${u.attempt_id} (${u.state}: ${clip(u.summary, 80)}, ${u.result_path})`).join("; ")}]`
 			: "";
+		const artifactTokens = collectArtifactPathTokens(agent.artifact_paths?.map(path => ({ path })));
 		const cmdBadge = agent.kind === "command" || agent.command_evidence
-			? commandEvidenceBadge(agent.command_evidence, agent.command, agent.working_directory)
+			? commandEvidenceBadge(agent.command_evidence, agent.command, agent.working_directory, artifactTokens)
 			: "";
 		const delegateBadge = agent.delegate_evidence ? delegateEvidenceBadge(agent.delegate_evidence) : "";
 		const laneBadge = agent.risk_lane ? ` [lane: ${formatRiskLaneSummary(agent.risk_lane)}]` : "";
@@ -300,7 +312,7 @@ export function formatAgentStates(agents: AgentState[], topology?: BootstrapMani
 			return ` [checkout wait: ${clip(detail, 240)}]`;
 		})();
 		const runnerFailure = ["failed", "partial", "blocked", "needs_attention"].includes(agent.execution)
-			? projectRunnerFailure(agent.command_evidence, agent.delegate_evidence) : undefined;
+			? projectRunnerFailure(agent.command_evidence, agent.delegate_evidence, [], artifactTokens) : undefined;
 		return `- ${agent.instance_id} (${nodeIdentity(agent)}): ${agent.state}${heartbeat}${liveness}${wait}${duration}${cancelling}${outcome}${delivery}${handoffs}${edgeStates}${joinSummary}${checks}${agent.error ? ` — ${clip(agent.error)}` : ""}${traceLabel({ ...runnerFailure, ...agent })}${commandLabel(runnerFailure)}${reason} [execution ${agent.execution}${why}]${cmdBadge}${delegateBadge}${ladderBadge}${evidence}${ownership}${attempt}${unreviewed}${agent.last_verdict ? ` [last verdict: ${clip(agent.last_verdict)}]` : ""}${laneBadge}${writeScopeBadge}${checkoutWaitText}${steeringBadge}`;
 	});
 	const sharedWriteScopeNotes = [...unknownWriteScopeGroups.values()]
@@ -509,14 +521,15 @@ export function formatReportDigest(results: ReportEntry[], options: { runOutcome
 			}
 			const reason = reportReason(result);
 			const causes = result.causes?.length ? ` (caused by ${result.causes.map(cause => `${cause.node_id} ${cause.state}`).join(", ")})` : "";
-			const cmdBadge = result.command_evidence ? commandEvidenceBadge(result.command_evidence) : "";
+			const artifactTokens = collectArtifactPathTokens("artifacts" in result ? result.artifacts : undefined);
+			const cmdBadge = result.command_evidence ? commandEvidenceBadge(result.command_evidence, undefined, undefined, artifactTokens) : "";
 			const delegateBadge = result.delegate_evidence ? delegateEvidenceBadge(result.delegate_evidence) : "";
 			const laneBadge = result.risk_lane ? ` [lane: ${formatRiskLaneSummary(result.risk_lane)}]` : "";
 			const writeScopeBadge = result.write_scope ? ` [write_scope: ${formatWriteScopeSummary(result.write_scope)}]` : "";
 			const skippedLadderNote = formatSkippedLadderRungs(result.skipped_ladder_rungs, true);
 			const skippedLadderBadge = skippedLadderNote ? ` [skipped as unavailable: ${skippedLadderNote}]` : "";
 			const runner = result.status !== "success" ? projectRunnerFailure(result.command_evidence, result.delegate_evidence,
-				[], collectArtifactPathTokens("artifacts" in result ? result.artifacts : undefined)) : undefined;
+				[], artifactTokens) : undefined;
 			return [`- ${resultLabel(result)}: ${reportStatus(result)} — ${clip(result.summary)}${traceLabel({ ...runner, ...result })}${commandLabel(runner)}${reason ? ` — ${clip(reason)}` : ""}${causes}${cmdBadge}${delegateBadge}${skippedLadderBadge}${undelivered}${next}${laneBadge}${writeScopeBadge}${auditBadge}`];
 		}),
 		...results.filter(result => result.review_history).flatMap(result => [
@@ -551,7 +564,7 @@ export function buildMarkdownReport(results: ReportEntry[], nodeCounts?: NodeAtt
 			if (result.risk_lane) lines.push(`Risk lane: ${formatRiskLaneSummary(result.risk_lane)}`);
 			if (result.write_scope) lines.push(`Write scope: ${formatWriteScopeSummary(result.write_scope)}`);
 			if (result.command_evidence) {
-				const ev = result.command_evidence;
+				const ev = printableEvidence(result.command_evidence);
 				lines.push(`Command: ${ev.command}${ev.args.length ? ` ${JSON.stringify(ev.args)}` : ""}`, `Working directory: ${ev.working_directory}`, `Exit result: ${exitSummary(ev)} (duration=${ev.duration_ms}ms, stdout=${ev.stdout_bytes}B, stderr=${ev.stderr_bytes}B${ev.process_group_killed ? `, pgid=${ev.process_group_id} killed` : ""}${ev.termination_error ? `, termination_error=${ev.termination_error}` : ""})`);
 			}
 			if (result.delegate_evidence) lines.push(...formatDelegateEvidenceLines(result.delegate_evidence));
@@ -577,7 +590,7 @@ export function buildMarkdownReport(results: ReportEntry[], nodeCounts?: NodeAtt
 		if (result.risk_lane) lines.push(`Risk lane: ${formatRiskLaneSummary(result.risk_lane)}`);
 		if (result.write_scope) lines.push(`Write scope: ${formatWriteScopeSummary(result.write_scope)}`);
 		if (result.command_evidence) {
-			const ev = result.command_evidence;
+			const ev = printableEvidence(result.command_evidence, collectArtifactPathTokens("artifacts" in result ? result.artifacts : undefined));
 			lines.push(`Command: ${ev.command}${ev.args.length ? ` ${JSON.stringify(ev.args)}` : ""}`, `Working directory: ${ev.working_directory}`, `Exit result: ${exitSummary(ev)} (duration=${ev.duration_ms}ms, stdout=${ev.stdout_bytes}B, stderr=${ev.stderr_bytes}B${ev.process_group_killed ? `, pgid=${ev.process_group_id} killed` : ""}${ev.termination_error ? `, termination_error=${ev.termination_error}` : ""})`);
 		}
 		if (result.delegate_evidence) lines.push(...formatDelegateEvidenceLines(result.delegate_evidence));

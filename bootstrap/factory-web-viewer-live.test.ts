@@ -1,6 +1,7 @@
+import { createFailureCauseCache, queueSnapshot } from "../factory/viewer/queue.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -2818,6 +2819,30 @@ test("Ticket 05: Live state covers closed set (idle, waiting, blocked, running, 
         const receipt = await (await fetch(`${viewer.url}/api/factories/${fac.factory_id}/receipts?reference=t05-ref-1`)).json() as any;
         assert.equal(receipt.runs?.[0]?.nodes?.[0]?.failure?.summary, "Build failed", JSON.stringify(receipt));
         assert.equal(queue.entries.find((row: any) => row.attempt_id === run1.attempt_id).failure_cause, "build: Build failed", JSON.stringify(queue));
+        // Polls reuse a settled run's cause until any of its evidence changes; an unreadable run is read again every time.
+        const cache = createFailureCauseCache();
+        let reads = 0;
+        const cause = () => (queueSnapshot(ops({ action: "inspect", factory_id: fac.factory_id }), fac.factory_id, "all", [], reference => {
+          reads++;
+          return ops({ action: "receipt", factory_id: fac.factory_id, reference, includeRunDetails: true });
+        }, cache).entries[0] as any).failure_cause;
+        assert.equal(cause(), "build: Build failed");
+        assert.equal(cause(), "build: Build failed");
+        assert.equal(reads, 1, "an unchanged settled run is read once");
+        const resultFile = join(run1.manifest.session_dir, readdirSync(run1.manifest.session_dir).find(name => name.endsWith(".result.json"))!);
+        const original = readFileSync(resultFile, "utf8");
+        writeFileSync(resultFile, original.replaceAll("Build failed", "Build broke!"));
+        assert.equal(cause(), "build: Build broke!");
+        assert.equal(reads, 2);
+        renameSync(resultFile, `${resultFile}.away`);
+        writeFileSync(resultFile, "not json");
+        assert.equal(cause(), undefined);
+        assert.equal(cause(), undefined);
+        assert.equal(reads, 4, "an unavailable read is not kept");
+        renameSync(`${resultFile}.away`, resultFile);
+        writeFileSync(resultFile, original);
+        assert.equal(cause(), "build: Build failed");
+        assert.equal(reads, 5);
         assert.equal(live.head_status.eligible, false);
         assert.equal(live.head_status.blocking_kind, "empty");
         assert.equal(live.head_status.input.absence, "no records");

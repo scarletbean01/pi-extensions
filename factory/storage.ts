@@ -650,6 +650,8 @@ export type Inspection = {
 	/** Report-only error when `factory_input_outcomes` is missing or unreadable in a v14+ store. */
 	outcome_evidence_error?: string;
 	queue: InputReceipt[];
+	/** The Restart report saved when the latest settled or cleared run ended, if that run has one. */
+	ended_restart_report?: { attempt_id: string; restart_seq: number; max_restarts: number; report_text: string };
 	/** Durable stop fence; absent when unmanaged or the control evidence is unreadable. */
 	stopped?: boolean;
 	/** Active managing process ID when managed; absent when unmanaged. */
