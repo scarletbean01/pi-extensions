@@ -1,7 +1,7 @@
 /** Shared fixture of the `pi-factory run` tests: scratch state, the fake `hc` on PATH and the CLI as a process. */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -74,8 +74,12 @@ export function setupRun(t: TestContext) {
 	copyFileSync(fakeHc.executablePath, `${fakeHc.executablePath}.real`);
 	chmodSync(`${fakeHc.executablePath}.real`, 0o755);
 	/** Put shell lines in front of the fake `hc`; they may refuse a call or change what it does. */
-	const interceptHc = (lines: string) =>
-		writeFileSync(hcPath, `#!/bin/sh\n${lines}\nexec ${JSON.stringify(`${fakeHc.executablePath}.real`)} "$@"\n`);
+	const interceptHc = (lines: string) => {
+		// Replace the script rather than rewrite it: the daemon may be running it, which a write makes fail with ETXTBSY.
+		const next = `${hcPath}.next`;
+		writeFileSync(next, `#!/bin/sh\n${lines}\nexec ${JSON.stringify(`${fakeHc.executablePath}.real`)} "$@"\n`, { mode: 0o755 });
+		renameSync(next, hcPath);
+	};
 	const restoreHc = () => interceptHc("");
 	/** Make the Host refuse to start nodes, so that a launch attempt fails before release. */
 	const breakLaunches = ({ once = false } = {}) => {

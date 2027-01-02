@@ -1486,10 +1486,10 @@ test("killing only the wrapped Pi process restarts it and takes factories back w
 	}, `daemon did not restart wrapped Pi process\nstderr:\n${daemon.stderr()}`, 30_000);
 
 	assert.equal(daemon.child.exitCode, null, "daemon parent process must stay alive when only wrapped Pi exits");
-	assert.match(
-		daemon.stderr(),
-		new RegExp(`Wrapped pi process \\(PID ${oldPiPid}\\) exited \\(signal=SIGKILL\\); restarting`),
-	);
+	// `runCli` blocks the event loop, so the line may still be unread in the daemon's stderr pipe.
+	const restartLine = new RegExp(`Wrapped pi process \\(PID ${oldPiPid}\\) exited \\(signal=SIGKILL\\); restarting`);
+	await waitFor(() => restartLine.test(daemon.stderr()), `daemon did not log the restart\nstderr:\n${daemon.stderr()}`, 5_000);
+	assert.match(daemon.stderr(), restartLine);
 
 	// Release gate and confirm the restarted Pi took the factory back and finished both runs.
 	writeFileSync(gateFile, "go");

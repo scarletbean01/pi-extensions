@@ -340,6 +340,24 @@ function stuckStop(context: WaitContext, observation: Observation, watching: boo
 	};
 }
 
+/**
+ * The report of a timeout from the state as it is now. Releasing the factory lets a launch that was under way finish,
+ * so what the wait saw last may no longer hold. Without a newer observation `stop` stands.
+ */
+export function refreshTimedOutStop(context: WaitContext, stop: RunStop): RunStop {
+	let observation: Observation | undefined;
+	try {
+		observation = observe(context);
+	} catch {
+		return stop;
+	}
+	if (!observation) return stop;
+	const { seconds } = context.deadline!;
+	// An input that became final and holds nothing has nothing left to say it is "still" doing.
+	const over = isInputFinal(observation.input) && !holdsCapacity(observation.view, context.inputId);
+	return timedOutStop(context, over ? undefined : observation, seconds);
+}
+
 function timedOutStop(context: WaitContext, observation: Observation | undefined, seconds: number): RunStop {
 	const { factoryId, inputId } = context;
 	const after = `Timed out after ${seconds} s.`;

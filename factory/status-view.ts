@@ -873,7 +873,7 @@ export function formatStatusList(result: StatusListResult, options: ViewOptions 
 		? [
 			...(actionGroups.length > 0
 				? [
-					{ text: `Action needed (${actionGroups.length})`, marks: [[`Action needed (${actionGroups.length})`, "warning" as Tone]] },
+					{ text: `Action needed (${actionGroups.length})`, marks: [[`Action needed (${actionGroups.length})`, "warning"]] } satisfies Row,
 					...actionGroups.flat(),
 					...(otherGroups.length > 0 ? [{ text: "" }] : []),
 				]

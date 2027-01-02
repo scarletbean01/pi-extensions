@@ -29,7 +29,7 @@ import type { Inspection } from "./operations.ts";
 import type { ApplyResult } from "./publication.ts";
 import { RUN_MANAGER_ENV } from "./run-manager.ts";
 import { askDirection } from "./run-prompt.ts";
-import { holdsCapacity, inputOutcome, waitForStop, type ManagerState, type RunState, type RunStop } from "./run-wait.ts";
+import { holdsCapacity, inputOutcome, refreshTimedOutStop, waitForStop, type ManagerState, type RunState, type RunStop, type WaitContext } from "./run-wait.ts";
 import type { WatcherState } from "./scheduler.ts";
 import { FactoryStatusNotFoundError, resolveFactoryTarget, stripTerminalControl, type ViewerReader } from "./status.ts";
 import { createViewerReader } from "./viewer/server.ts";
@@ -500,11 +500,12 @@ async function runOneInput(context: RunCommandContext, { target, reference, brie
 				: "The private manager did not return the accepted input.");
 			const cancellation = createCancellation(manager, factoryId, started.input_id, interrupts);
 			let stop: RunStop | undefined;
+			let wait: WaitContext | undefined;
 			let released = false;
 			try {
 				process.stderr.write(`Accepted input ${started.input_id} (reference ${stripTerminalControl(started.reference)}); waiting until it is final.\n`);
 				const terminal = process.stdin.isTTY && process.stderr.isTTY && !process.stdin.readableEnded;
-				stop = await waitForStop({
+				wait = {
 					reader,
 					factoryId,
 					inputId: started.input_id,
@@ -524,7 +525,8 @@ async function runOneInput(context: RunCommandContext, { target, reference, brie
 						process.stderr.write(`${stripTerminalControl(notice)}\n`);
 					} } : {}),
 					...(terminal ? { answer: answerAtTerminal(context, manager, factoryId, interrupts, deadline?.at) } : {}),
-				});
+				};
+				stop = await waitForStop(wait);
 				if (stop && privateManager) {
 					const over = stop.state === "finished" ? "The input is final" : "The wait is over";
 					void interrupts.signalled.then(() => {
@@ -550,6 +552,7 @@ async function runOneInput(context: RunCommandContext, { target, reference, brie
 				} catch { /* the message on stderr stands */ }
 				throw new Interrupted(behind.message, RUN_EXIT_CODES.stillHeld, result);
 			}
+			if (stop.state === "timed_out") stop = refreshTimedOutStop(wait!, stop);
 			if (cancelled !== "none" && stop.state !== "finished") stop = { ...stop, reason: [stop.reason, CANCELLATION[cancelled]].filter(Boolean).join(" ") };
 			const view = inspectFactory(reader, factoryId);
 			return { result: buildResult(view, started.input_id, stop), held: holdsCapacity(view, started.input_id) };

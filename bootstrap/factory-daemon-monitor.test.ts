@@ -122,6 +122,10 @@ def receive(wait):
             chunk = connection.recv(65536)
             if not chunk: break
             request_bytes += chunk
+        # A monitor that is signalled aborts its probe, possibly before this side has served it.
+        if b"\n" not in request_bytes:
+            connection.close()
+            return True
         request = json.loads(request_bytes.splitlines()[0])
         daemon_pings += 1
         if slow_probe and daemon_pings > 1:
@@ -131,7 +135,8 @@ def receive(wait):
             if mode == "takeover": data["takeover_failures"] = json.loads(os.environ["PI_FACTORY_TEST_TAKEOVER_FAILURES"])
             if mode == "advance-error": data["advance_errors"] = json.loads(os.environ["PI_FACTORY_TEST_ADVANCE_ERRORS"])
             response = {"id": request["id"], "ok": True, "data": data, "messages": []}
-            connection.sendall(json.dumps(response).encode() + b"\n")
+            try: connection.sendall(json.dumps(response).encode() + b"\n")
+            except BrokenPipeError: pass
             connection.close()
             if mode == "daemon-transition":
                 daemon_listener.close()

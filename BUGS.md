@@ -2,7 +2,7 @@
 
 Non-blocking findings from ticket reviews. Blocking findings are not listed: each was fixed before its ticket was committed.
 
-Status is as of commit `f7cf6b8`, plus the findings from factory operations tickets 10 to 13 (BUG-236 to BUG-261), which were not rechecked when they were added. BUG-262 to BUG-268, from the factory error reporting review at `1500206`, are fixed; its follow-up added BUG-269 to BUG-272, which are fixed too: **68 open, 126 closed**.
+Status is as of commit `f7cf6b8`, plus the findings from factory operations tickets 10 to 13 (BUG-236 to BUG-261), which were not rechecked when they were added. BUG-262 to BUG-268, from the factory error reporting review at `1500206`, are fixed; its follow-up added BUG-269 to BUG-272, which are fixed too. BUG-273, from the review of the `run --timeout` report fix, and BUG-274 and BUG-275, from its full suite runs, are open: **71 open, 126 closed**.
 
 Priorities:
 
@@ -84,6 +84,9 @@ In priority order, highest first. "Confirmed" says whether the problem was seen 
 | 66 | P3 | BUG-224 | Documents still say "verification evidence" where the glossary now says "Check evidence" | Tidying | Yes |
 | 67 | P3 | BUG-245 | Another copy of the worker-session refusal text | Tidying | No |
 | 68 | P3 | BUG-246 | `isDiscardChoices` does not require `attempt_id` on a running entry | Tidying | No |
+| 69 | P3 | BUG-273 | No test forces a launch to finish while a timed-out `run` releases the factory | Tests | Yes |
+| 70 | P3 | BUG-274 | The steering lock timeout test can fail under load | Tests | No |
+| 71 | P3 | BUG-275 | Three daemon tests can fail while the machine is busy | Tests | No |
 
 ## Details of bugs not fixed
 
@@ -429,6 +432,21 @@ In the same order as the table.
 - **Where:** `factory/queue.ts`. **Found:** `pi-factory discard` ticket 10 review 1. **Owner:** none yet.
 - **What happens:** without one the CLI would send no pick and the daemon would treat the request as a plain input ID. Not reachable today.
 - **Fix:** require it in the guard.
+
+#### BUG-273: No test forces a launch to finish while a timed-out `run` releases the factory
+- **Where:** `refreshTimedOutStop` in `factory/run-wait.ts`; `bootstrap/factory-run-stops.test.ts`. **Found:** `run --timeout` report fix review (2027-01-02).
+- **What happens:** the `--timeout 8` test reaches this path only when the machine is slow enough that the launch has not happened when the time runs out. Normally it times out on a released run.
+- **Fix:** add a case with a very short `--timeout`, so the wait ends before the launch and the report has to come from the newer state.
+
+#### BUG-274: The steering lock timeout test can fail under load
+- **Where:** "steering lock timeout does not fail delegate attempt or consume pending note" in `bootstrap/delegate-runner.test.ts`. **Found:** one of two full deterministic runs on 2027-01-02; it passed alone and in the other run.
+- **What happens:** the attempt ends as `failure` instead of `success`. The cause is not confirmed; its 2 s inactivity limit may be too short for the fake delegate to start on a loaded machine.
+- **Fix:** confirm the cause first.
+
+#### BUG-275: Three daemon tests can fail while the machine is busy
+- **Where:** "fake hc preflight failure reports bounded scrubbed advance error…" and "running-run advance error uses neutral wording…" in `bootstrap/factory-daemon-control.test.ts`; "daemon logs how each succeeded and failed run ended once…" in `bootstrap/factory-daemon-submit.test.ts`. **Found:** one full deterministic run on 2027-01-02 beside a release build of another project. All three passed twice alone and in three earlier full runs.
+- **What happens:** the first two capture an empty `monitor` frame. In the third, the daemon warns once that a run "has surviving local execution processes" just before it settles as succeeded, and the test allows no warning.
+- **Fix:** make the frame capture wait for a drawn frame. For the third, decide whether the daemon should warn about a process that is only just exiting.
 
 ## Known limits (no fix requested)
 

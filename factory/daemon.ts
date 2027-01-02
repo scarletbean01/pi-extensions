@@ -18,7 +18,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { processIncarnation } from "./authority.ts";
-import type { Inspection } from "./inspection.ts";
+import type { Inspection } from "./storage.ts";
 import { SERVICE_ENABLE_COMMAND, SERVICE_INSTALL_COMMAND } from "./service.ts";
 import { sanitizeOperatorText } from "./viewer/sanitize.ts";
 
